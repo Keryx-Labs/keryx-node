@@ -604,8 +604,8 @@ impl VirtualStateProcessor {
             info!("  ▶ NEW LINEUP — seven tiers");
             info!("    Tier 0 (8 GB)    — Kev-4B");
             info!("    Tier 1 (12 GB)   — Qwen3.5-9B Q8_0");
-            info!("    Tier 2 (16 GB)   — MiniCPM-V-4.7-35B-A3B");
-            info!("    Tier 3 (24 GB)   — Gemma-4-31B");
+            info!("    Tier 2 (16 GB)   — Gemma-4-26B-A4B");
+            info!("    Tier 3 (24 GB)   — Inkling-2-Mini");
             info!("    Tier 4 (32 GB)   — Qwen3.8-27B TURBO");
             info!("    Tier 5 (96 GB)   — GLM-5.3-Flash");
             info!("    Tier 6 (141 GB)  — DeepSeek-V4.1-Flash");
