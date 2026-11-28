@@ -1365,6 +1365,11 @@ pub fn is_decision_model(model_id: &[u8; 32]) -> bool {
 
 const KEV_PREFIX: TracePrefix = TracePrefix { offset: 1, embd_entry: 250, norm_entry: 251, ..QWEN3_5_PREFIX };
 
+const GEMMA_4_26B_A4B_PREFIX: TracePrefix = match TRACE_PREFIXES {
+    [_, _, Some(p), ..] => TracePrefix { embd_entry: 266, norm_entry: 267, embd_scale: 53.06599807739258, ..p },
+    _ => panic!(),
+};
+
 /// Layer 0 reads the embedding normed twice.
 const INKLING_2_MINI_PREFIX: TracePrefix = TracePrefix { offset: 5, embd_entry: 737, norm_entry: 739, pre_norm: 1047, ..QWEN3_5_PREFIX };
 
@@ -1515,7 +1520,56 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
         },
         decision: None,
     }),
-    None,
+    Some(TraceTierH18 {
+        prefix_manifest: TraceManifest {
+            m_t: [
+                0x2c, 0x26, 0xc4, 0x2d, 0xe0, 0xd2, 0xee, 0x50, 0xe1, 0x65, 0xc8, 0x66, 0xba, 0x27, 0x43, 0xbc,
+                0x25, 0x7b, 0xb4, 0xcf, 0xad, 0xe3, 0x2f, 0xbb, 0x26, 0x53, 0x46, 0x0e, 0x14, 0x77, 0x09, 0x39,
+            ],
+            n_entries: 268,
+            n_products: 266,
+        },
+        chain: TraceChain {
+            manifest: TraceManifest {
+                m_t: [
+                    0x31, 0xf0, 0x75, 0x9e, 0x0a, 0xd1, 0xc4, 0x13, 0xdf, 0xc7, 0x44, 0x77, 0xdc, 0x7f, 0xf1, 0xbd,
+                    0x97, 0xb5, 0x08, 0x0b, 0xad, 0x7f, 0xad, 0x80, 0x03, 0x5e, 0xe8, 0xbc, 0xda, 0x71, 0x7a, 0x02,
+                ],
+                n_entries: 598,
+                n_products: 266,
+            },
+            ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30,
+                n_layers: 30,
+                layer_base: 568,
+                embd_entry: 266,
+                eps: 9.999999974752427e-07,
+                embd_scale: 53.06599807739258,
+                trim_last: true,
+                n_used: 8,
+                n_attn: 0,
+                n_recur: 0,
+                seq_heads: 0,
+            },
+            prefix: GEMMA_4_26B_A4B_PREFIX,
+        },
+        attn: TraceNext {
+            manifest: TraceManifest {
+                m_t: [
+                    0xba, 0x8d, 0x48, 0x7d, 0x2e, 0x83, 0x70, 0xc6, 0xfb, 0x68, 0x2e, 0xcc, 0xcf, 0xaa, 0xc4, 0xfe,
+                    0xe8, 0x05, 0x1b, 0x00, 0x0e, 0x71, 0x51, 0xf4, 0x9f, 0x2f, 0x46, 0x56, 0xbc, 0x5f, 0xcd, 0x71,
+                ],
+                n_entries: 659,
+                n_products: 266,
+            },
+            n_attn: 30,
+            n_recur: 0,
+            seq_heads: 8,
+            n_sel: 0,
+            n_comp: 0,
+            n_engram: 0,
+        },
+        decision: None,
+    }),
     Some(TraceTierH18 {
         prefix_manifest: TraceManifest {
             m_t: [
@@ -3854,10 +3908,17 @@ mod pad_table_tests {
     }
 
     #[test]
-    #[ignore = "tier 2 moves to Gemma-4-26B-A4B: its manifests are not built yet"]
     fn h18_tier_2_traces_gemma_4_26b_a4b() {
         assert_eq!(POM_TIERS_H18[2].model_id, GEMMA_4_26B_A4B_MODEL_ID);
-        assert!(trace_rules(2, true, true, true, true, Lineup::H18).is_some());
+        let t2 = TRACE_TIERS_H18[2].as_ref().unwrap();
+        let attn = trace_rules(2, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[2].root, POM_TIERS_H18[2].chunks));
+        assert_eq!(attn.ctx.m_t, t2.attn.manifest.m_t);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_layers, ch.layer_base, ch.n_used, ch.n_attn, ch.n_recur, ch.seq_heads, ch.trim_last, ch.n_moe_out), (30, 568, 8, 30, 0, 8, true, 30));
+        let p = attn.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table), (7, 266, 267, TRACE_PREFIXES[2].as_ref().unwrap().table));
+        assert!(attn.decision.is_none());
     }
 
     #[test]
