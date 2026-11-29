@@ -210,7 +210,7 @@ pub const TESTNET_H17_ACTIVATION_DAA: u64 = 1;
 pub const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
 
 /// Number of tiers of the H18 lineup.
-pub const H18_TIER_COUNT: usize = 7;
+pub const H18_TIER_COUNT: usize = 8;
 
 /// Chain-anchor checkpoint (LOCAL PEERING POLICY, not a consensus rule — patched and unpatched
 /// nodes accept exactly the same blocks): a selected-chain block of the relaunched (bubble)
@@ -416,8 +416,17 @@ pub const QWEN3_8_27B_TURBO_MODEL_ID: [u8; 32] = [
     0xa9, 0x9f, 0xe9, 0x45, 0xbb, 0x26, 0x7c, 0x15,
 ];
 
+/// Ling-3.2-air abliterated IQ4_XS (mrfakename GGUF, arch bailingmoe3), its F32 products requantized to
+/// Q8_0. H18 tier 5. `model_id` = CIDv0[2..34] of the pinned GGUF (IPFS QmPBSiJvWZazvGVLLd2AFBHzsak8FUp7S9b5t3xZgyeG4n).
+pub const LING_3_2_AIR_MODEL_ID: [u8; 32] = [
+    0x0c, 0x7f, 0xe5, 0x29, 0x5e, 0xcd, 0x0b, 0x8d,
+    0x03, 0x59, 0x6d, 0x87, 0x92, 0x13, 0xa7, 0x3a,
+    0x7f, 0x64, 0x7c, 0x8c, 0x5f, 0xda, 0xee, 0x59,
+    0x3e, 0x84, 0xcb, 0xa4, 0xc5, 0xd9, 0xee, 0x1f,
+];
+
 /// GLM-5.3-Flash Uncensored IQ2_XXS (orcarouter abliteration, BoldingBuilds GGUF, arch glm5-next), its BF16
-/// tensors and `indexer.proj` requantized to Q8_0. H18 tier 5. `model_id` = CIDv0[2..34] of the
+/// tensors and `indexer.proj` requantized to Q8_0. H18 tier 6. `model_id` = CIDv0[2..34] of the
 /// pinned GGUF (IPFS QmRzv32qPfEb7G3Be3ZCPr5rDJoRb5fQE1bouYdv7R2SYv).
 pub const GLM_5_3_FLASH_MODEL_ID: [u8; 32] = [
     0x36, 0x60, 0x76, 0x06, 0x59, 0xdf, 0x7f, 0x17,
@@ -428,7 +437,7 @@ pub const GLM_5_3_FLASH_MODEL_ID: [u8; 32] = [
 
 /// DeepSeek-V4.1-Flash-1017 Uncensored IQ2_XXS (ISTA-DASLab GSQ-RCO, Abiray abliteration) with its hyper-connection
 /// mixes, compressor and indexer requantized to Q8_0; the Engram tables are a separate file committed by the
-/// manifest. H18 tier 6. `model_id` = CIDv0[2..34] of the pinned GGUF
+/// manifest. H18 tier 7. `model_id` = CIDv0[2..34] of the pinned GGUF
 /// (IPFS QmUVDi26TQFWwTdsiyXkRT5spb2poP7LYTmNEKeQDaLuBS).
 pub const DEEPSEEK_V4_1_FLASH_MODEL_ID: [u8; 32] = [
     0x5b, 0x58, 0x14, 0x5d, 0xac, 0xfc, 0x85, 0x65,
@@ -445,6 +454,7 @@ pub const INFERENCE_REWARD_MINIMUMS_H18: &[([u8; 32], u64)] = &[
     (GEMMA_4_26B_A4B_MODEL_ID,         150_000_000), // 1.5 KRX
     (INKLING_2_MINI_MODEL_ID,          200_000_000), // 2.0 KRX
     (QWEN3_8_27B_TURBO_MODEL_ID,       250_000_000), // 2.5 KRX
+    (LING_3_2_AIR_MODEL_ID,            275_000_000), // 2.75 KRX
     (GLM_5_3_FLASH_MODEL_ID,           300_000_000), // 3.0 KRX
     (DEEPSEEK_V4_1_FLASH_MODEL_ID,     400_000_000), // 4.0 KRX
     (QWEN3_5_9B_ABLITERATED_MODEL_ID,  u64::MAX),
@@ -769,6 +779,14 @@ pub const POM_TIERS_H18: &[crate::pom::PomTier] = &[
         chunks: 930_522_048,
     },
     crate::pom::PomTier {
+        model_id: LING_3_2_AIR_MODEL_ID,
+        root: [
+            0x77, 0x75, 0xaf, 0x86, 0x43, 0x7d, 0xca, 0x75, 0xcb, 0x61, 0x43, 0xa2, 0xb2, 0x96, 0x5e, 0x98,
+            0x9f, 0xf2, 0xfb, 0xb4, 0xe4, 0x09, 0xad, 0xbf, 0x7e, 0xa0, 0x32, 0x31, 0x2b, 0xbf, 0x5c, 0xb2,
+        ],
+        chunks: 2_221_571_676,
+    },
+    crate::pom::PomTier {
         model_id: GLM_5_3_FLASH_MODEL_ID,
         root: [
             0x01, 0xe1, 0x5d, 0xd4, 0xd9, 0x3d, 0xbc, 0x76, 0x87, 0xcc, 0xa2, 0xc1, 0xa5, 0xb8, 0x2e, 0xbf,
@@ -787,7 +805,7 @@ pub const POM_TIERS_H18: &[crate::pom::PomTier] = &[
 ];
 
 /// Context pad tiles of each `POM_TIERS_H18` tier.
-pub const POM_V5_PAD_TILES_H18: &[u64] = &[2_345_984, 1_618_944, 1_019_904, 4_113_408, 1_979_392, 2_621_440, 2_621_440];
+pub const POM_V5_PAD_TILES_H18: &[u64] = &[2_345_984, 1_618_944, 1_019_904, 4_113_408, 1_979_392, 2_621_440, 2_621_440, 2_621_440];
 
 const _: () = assert!(
     POM_V5_PAD_TILES_H14.len() == POM_TIERS_H14.len()
@@ -1401,6 +1419,8 @@ const INKLING_2_MINI_PREFIX: TracePrefix = TracePrefix { offset: 5, embd_entry: 
 
 const QWEN3_8_TURBO_PREFIX: TracePrefix = TracePrefix { embd_entry: 496, norm_entry: 497, ..QWEN3_5_PREFIX };
 
+const LING_3_2_AIR_PREFIX: TracePrefix = TracePrefix { embd_entry: 569, norm_entry: 570, ..QWEN3_5_PREFIX };
+
 /// No norm weight: the first product of the layer-0 half reads the repeated embedding normed without weight.
 const GLM5_3_FLASH_PREFIX: TracePrefix = TracePrefix {
     offset: 13,
@@ -1704,6 +1724,56 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
     Some(TraceTierH18 {
         prefix_manifest: TraceManifest {
             m_t: [
+                0x24, 0xb8, 0x3b, 0x71, 0xc7, 0x5d, 0xaf, 0x0c, 0x83, 0x15, 0x71, 0xa7, 0x6b, 0xf8, 0x2c, 0x64,
+                0xf8, 0x53, 0xf3, 0x9b, 0xf0, 0x71, 0xef, 0x79, 0xe5, 0x88, 0x1e, 0x40, 0x65, 0xf0, 0x2d, 0x87,
+            ],
+            n_entries: 571,
+            n_products: 534,
+        },
+        chain: TraceChain {
+            manifest: TraceManifest {
+                m_t: [
+                    0x07, 0x97, 0x49, 0x5c, 0x73, 0x69, 0xb6, 0x0d, 0x3b, 0x9d, 0x84, 0x15, 0x8d, 0x18, 0xcf, 0x44,
+                    0x24, 0x60, 0xca, 0xba, 0x54, 0x07, 0x01, 0xa3, 0x07, 0x4d, 0x9d, 0x24, 0x5c, 0xa7, 0x55, 0x0e,
+                ],
+                n_entries: 777,
+                n_products: 534,
+            },
+            ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+                n_layers: 42,
+                layer_base: 735,
+                embd_entry: 569,
+                eps: 9.999999974752427e-07,
+                embd_scale: 1.0,
+                trim_last: true,
+                n_used: 8,
+                n_attn: 0,
+                n_recur: 0,
+                seq_heads: 0,
+            },
+            prefix: LING_3_2_AIR_PREFIX,
+        },
+        attn: TraceNext {
+            manifest: TraceManifest {
+                m_t: [
+                    0x95, 0xb4, 0xb9, 0x71, 0xd8, 0xb4, 0x4c, 0x1a, 0x7c, 0x0b, 0x34, 0x4e, 0xf4, 0x9f, 0x1d, 0xb1,
+                    0x4a, 0xbc, 0x4a, 0x16, 0x5f, 0xd9, 0xaa, 0xab, 0xf2, 0x0d, 0x22, 0x63, 0x67, 0x67, 0x65, 0x96,
+                ],
+                n_entries: 994,
+                n_products: 534,
+            },
+            n_attn: 7,
+            n_recur: 35,
+            seq_heads: 32,
+            n_sel: 0,
+            n_comp: 0,
+            n_engram: 0,
+        },
+        decision: None,
+    }),
+    Some(TraceTierH18 {
+        prefix_manifest: TraceManifest {
+            m_t: [
                 0xc8, 0x5f, 0x9f, 0x00, 0xc1, 0xad, 0x0b, 0xb3, 0xce, 0x65, 0x20, 0xa5, 0x05, 0xed, 0xef, 0x75,
                 0xbb, 0x24, 0x94, 0xf3, 0xcf, 0x3f, 0x3c, 0xed, 0x43, 0xa3, 0x82, 0x7b, 0xdb, 0xa1, 0x77, 0xc2,
             ],
@@ -1886,7 +1956,7 @@ pub fn trace_rules(tier: u8, prefix: bool, audit_all: bool, chain: bool, attenti
 pub const CONTEXT_FLOORS_H14: [u32; 5] = [8_192, 32_768, 32_768, 32_768, 32_768];
 
 /// Context floor of each `POM_TIERS_H18` tier, in tokens.
-pub const CONTEXT_FLOORS_H18: &[u32] = &[32_768, 32_768, 32_768, 32_768, 32_768, 32_768, 32_768];
+pub const CONTEXT_FLOORS_H18: &[u32] = &[32_768, 32_768, 32_768, 32_768, 32_768, 32_768, 32_768, 32_768];
 
 const _: () = assert!(CONTEXT_FLOORS_H18.len() == POM_TIERS_H18.len());
 
@@ -1999,9 +2069,9 @@ pub const TIER_REWARD_BPS_H2: [u64; 5] = [6_800, 7_600, 8_400, 9_200, 10_000];
 ///   4  Kimi-48B        0%
 pub const TIER_REWARD_BPS_H6: [u64; 5] = [6_000, 7_000, 8_000, 9_000, 10_000];
 
-/// H18 (7-tier) tier-reward schedule, gated by `h18_activation`. A value above the divisor pays
+/// H18 (8-tier) tier-reward schedule, gated by `h18_activation`. A value above the divisor pays
 /// its excess from the tier reserve, which collects the shortfall of the values below it.
-pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [6_000, 7_000, 8_000, 9_000, 10_000, 20_000, 58_000];
+pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [3_500, 5_000, 6_500, 8_000, 9_500, 15_000, 20_000, 58_000];
 
 /// Ceiling of the tier reserve, in sompi (about one hour of inflow); inflow above it is burned.
 pub const TIER_RESERVE_CAP_SOMPI: u64 = 38_000 * crate::constants::SOMPI_PER_KASPA;
@@ -3873,7 +3943,7 @@ mod pad_table_tests {
 
     #[test]
     fn h18_traces_tiers_0_and_1() {
-        for t in (0..H18_TIER_COUNT as u8).filter(|t| *t > 6) {
+        for t in (0..H18_TIER_COUNT as u8).filter(|t| *t > 7) {
             assert!(trace_rules(t, true, true, true, true, Lineup::H18).is_none());
             assert!(trace_rules(t, true, true, false, false, Lineup::H18).is_none());
         }
@@ -3917,11 +3987,12 @@ mod pad_table_tests {
     }
 
     #[test]
-    fn h18_tier_6_traces_deepseek_v4_1_flash() {
-        let t6 = TRACE_TIERS_H18[6].as_ref().unwrap();
-        let attn = trace_rules(6, true, true, true, true, Lineup::H18).unwrap();
-        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[6].root, POM_TIERS_H18[6].chunks));
-        assert_eq!(attn.ctx.m_t, t6.attn.manifest.m_t);
+    fn h18_tier_7_traces_deepseek_v4_1_flash() {
+        assert_eq!(POM_TIERS_H18[7].model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        let t7 = TRACE_TIERS_H18[7].as_ref().unwrap();
+        let attn = trace_rules(7, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[7].root, POM_TIERS_H18[7].chunks));
+        assert_eq!(attn.ctx.m_t, t7.attn.manifest.m_t);
         let ch = attn.chain.unwrap();
         assert_eq!((ch.n_layers, ch.n_attn, ch.seq_heads, ch.n_sel, ch.n_comp, ch.n_engram), (40, 40, 1, 9, 4, 2));
         let p = attn.prefix.unwrap();
@@ -3929,15 +4000,32 @@ mod pad_table_tests {
     }
 
     #[test]
-    fn h18_tier_5_traces_glm_5_3_flash() {
+    fn h18_tier_5_traces_ling_3_2_air() {
+        assert_eq!(POM_TIERS_H18[5].model_id, LING_3_2_AIR_MODEL_ID);
         let t5 = TRACE_TIERS_H18[5].as_ref().unwrap();
         let attn = trace_rules(5, true, true, true, true, Lineup::H18).unwrap();
         assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[5].root, POM_TIERS_H18[5].chunks));
         assert_eq!(attn.ctx.m_t, t5.attn.manifest.m_t);
         let ch = attn.chain.unwrap();
-        assert_eq!((ch.n_layers, ch.n_attn, ch.n_recur, ch.seq_heads, ch.n_sel, ch.trim_last), (45, 11, 34, 64, 11, false));
+        assert_eq!((ch.n_layers, ch.layer_base, ch.n_used, ch.n_attn, ch.n_recur, ch.seq_heads, ch.trim_last), (42, 735, 8, 7, 35, 32, true));
         let base = trace_rules(5, true, true, true, false, Lineup::H18).unwrap();
-        assert_eq!((base.ctx.m_t, base.chain.unwrap().n_sel), (t5.chain.manifest.m_t, 0));
+        assert_eq!((base.ctx.m_t, base.chain.unwrap().n_attn), (t5.chain.manifest.m_t, 0));
+        let p = attn.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table), (6, 569, 570, QWEN3_5_PREFIX.table));
+        assert!(attn.decision.is_none());
+    }
+
+    #[test]
+    fn h18_tier_6_traces_glm_5_3_flash() {
+        assert_eq!(POM_TIERS_H18[6].model_id, GLM_5_3_FLASH_MODEL_ID);
+        let t6 = TRACE_TIERS_H18[6].as_ref().unwrap();
+        let attn = trace_rules(6, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[6].root, POM_TIERS_H18[6].chunks));
+        assert_eq!(attn.ctx.m_t, t6.attn.manifest.m_t);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_layers, ch.n_attn, ch.n_recur, ch.seq_heads, ch.n_sel, ch.trim_last), (45, 11, 34, 64, 11, false));
+        let base = trace_rules(6, true, true, true, false, Lineup::H18).unwrap();
+        assert_eq!((base.ctx.m_t, base.chain.unwrap().n_sel), (t6.chain.manifest.m_t, 0));
         let p = attn.prefix.unwrap();
         assert_eq!((p.offset, p.embd_entry, p.norm_entry), (13, 802, keryx_verifiable_inference::manifest::NONE));
         assert_eq!(p.table, QWEN3_5_PREFIX.table);
@@ -3999,7 +4087,7 @@ mod pad_table_tests {
         assert_eq!(tier_reward_bps(true, true, true), &TIER_REWARD_BPS_H18);
         assert_eq!(tier_reward_bps(true, true, false), &TIER_REWARD_BPS_H6);
         assert!(TIER_REWARD_BPS_H18.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(TIER_REWARD_BPS_H18[4], TIER_REWARD_BPS_DIVISOR);
+        assert!(TIER_REWARD_BPS_H18[..5].iter().all(|b| *b < TIER_REWARD_BPS_DIVISOR));
         assert!(TIER_REWARD_BPS_H18[5..].iter().all(|b| *b > TIER_REWARD_BPS_DIVISOR));
         assert_eq!(anchors(pom_tiers(true, true, true, true, true, true)), anchors(POM_TIERS_H18));
         assert_eq!(anchors(service_tiers(true, true)), anchors(POM_TIERS_H18));

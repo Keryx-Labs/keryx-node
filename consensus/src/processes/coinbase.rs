@@ -868,8 +868,9 @@ mod tests {
         let none = BlockHashSet::new();
         let mut tier_bps = BlockHashMap::new();
         tier_bps.insert(small, TIER_REWARD_BPS_H18[0]);
-        tier_bps.insert(mid, TIER_REWARD_BPS_H18[4]);
-        tier_bps.insert(big, TIER_REWARD_BPS_H18[6]);
+        tier_bps.insert(mid, TIER_REWARD_BPS_DIVISOR);
+        let top = TIER_REWARD_BPS_H18[TIER_REWARD_BPS_H18.len() - 1];
+        tier_bps.insert(big, top);
         let coinbase = |reserve: u64, ratio: &BlockHashMap<u64>, suspended: &BlockHashSet| {
             cbm.expected_coinbase_transaction(
                 0,
@@ -891,7 +892,7 @@ mod tests {
         let burned = |t: &CoinbaseTransactionTemplate| {
             t.tx.outputs.iter().filter(|o| o.script_public_key == cbm.burn_script_public_key).map(|o| o.value).sum::<u64>()
         };
-        let wanted = cut * (TIER_REWARD_BPS_H18[6] - TIER_REWARD_BPS_DIVISOR) / TIER_REWARD_BPS_DIVISOR;
+        let wanted = cut * (top - TIER_REWARD_BPS_DIVISOR) / TIER_REWARD_BPS_DIVISOR;
         let inflow = cut - cut * TIER_REWARD_BPS_H18[0] / TIER_REWARD_BPS_DIVISOR;
 
         // A full reserve pays the whole bonus; the small blue's shortfall is kept, nothing burned.
