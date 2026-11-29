@@ -1468,7 +1468,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
             n_comp: 0,
             n_engram: 0,
         },
-        decision: Some(keryx_verifiable_inference::decision::DecisionCtx { head_rank: 248, marker_tok: 248_050, pointer_tok: 248_062 }),
+        decision: Some(keryx_verifiable_inference::decision::DecisionCtx { head_rank: 248, marker_tok: 248_050, pointer_tok: 248_062, labels: &[] }),
     }),
     Some(TraceTierH18 {
         prefix_manifest: TraceManifest {
