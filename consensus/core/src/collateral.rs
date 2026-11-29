@@ -5970,9 +5970,10 @@ mod tests {
             );
             assert_eq!(
                 required_pieces(trace_rules(1, true, true, true, true, Lineup::H18).as_ref()),
-                PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID
+                PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID | crate::collateral::PIECE_DECISION
             );
             let mut sparse = trace_rules(1, true, true, true, true, Lineup::H18).unwrap();
+            sparse.decision = None;
             sparse.chain.as_mut().unwrap().n_sel = 1;
             assert_eq!(required_pieces(Some(&sparse)), PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID | crate::collateral::PIECE_SEL);
             sparse.chain.as_mut().unwrap().n_comp = 4;

@@ -363,6 +363,32 @@ pub const GLIDE_9B_MODEL_ID: [u8; 32] = [
     0x9c, 0x47, 0xcd, 0x67, 0x99, 0x5f, 0x71, 0x81,
 ];
 
+/// Label token of each GLiDE-9B option code (`A`..`Z`, then the single-token `AA`..`ZZ`), in option order.
+pub const GLIDE_9B_LABELS: [u32; 255] = [
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+    44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+    56, 57, 5840, 1803, 1646, 1745, 13276, 8018, 1825, 28946, 15015, 29595,
+    11568, 939, 1354, 1058, 18183, 2456, 88898, 905, 1846, 802, 33869, 7839,
+    14006, 2860, 2926, 22828, 6844, 9798, 4738, 9265, 11261, 19278, 36513, 93801,
+    8335, 14544, 85266, 9110, 28000, 15137, 4525, 25261, 12717, 7116, 17078, 14497,
+    57339, 74909, 52072, 19305, 4887, 12607, 3580, 6281, 2036, 9362, 8533, 2080,
+    10911, 2925, 3040, 9690, 27731, 8023, 6901, 8702, 6211, 1123, 16307, 18990,
+    64045, 63037, 33380, 6151, 3392, 5449, 3967, 1113, 5095, 51923, 49600, 17099,
+    51483, 17756, 16037, 8135, 30237, 5683, 9992, 7444, 5751, 10284, 20887, 59884,
+    52396, 16103, 67547, 18535, 8006, 7263, 1425, 6878, 14453, 9097, 44072, 76089,
+    68720, 2662, 2629, 923, 6548, 8924, 52194, 622, 1515, 1300, 37523, 44473,
+    36530, 3152, 93924, 3505, 15731, 6542, 14176, 11091, 1686, 11660, 80440, 18836,
+    26132, 5934, 24794, 40229, 3660, 11361, 10191, 8225, 3860, 78413, 17680, 15900,
+    78138, 15653, 5213, 22150, 39500, 10460, 35131, 21563, 43194, 27127, 3697, 20011,
+    24368, 15058, 23658, 8362, 16035, 24583, 52857, 38403, 60456, 81519, 40097, 16522,
+    29722, 21756, 18567, 1736, 48043, 87013, 22456, 23165, 55523, 13097, 50397, 41741,
+    23073, 6401, 86538, 16585, 11622, 2464, 84982, 75516, 36984, 58795, 47217, 59675,
+    5681, 3151, 1271, 887, 5203, 2685, 1849, 72470, 5370, 74063, 27629, 1655,
+    1728, 669, 3682, 3191, 59865, 2712, 1580, 922, 77243, 2990, 78493, 5228,
+    2750, 42711, 44568, 56402, 48236, 38993, 43559, 61250, 32942, 86302, 25310, 26313,
+    81770, 12185, 78382,
+];
+
 /// Gemma-4-26B-A4B abliterated IQ4_XS (Huihui abliteration, mradermacher i1 GGUF, arch gemma4). H18 tier 2.
 /// `model_id` = CIDv0[2..34] of the pinned GGUF (IPFS QmNU23SBh466V5pBQNxq2nmmu3iKBohVxkoXeMo3XHt46j).
 pub const GEMMA_4_26B_A4B_MODEL_ID: [u8; 32] = [
@@ -1355,8 +1381,8 @@ pub struct TraceTierH18 {
     pub decision: Option<keryx_verifiable_inference::decision::DecisionCtx>,
 }
 
-/// Models whose requests are decisions (`max_tokens` = 0, answered by a pointer head).
-pub const DECISION_MODELS_H18: &[[u8; 32]] = &[KEV_4B_MODEL_ID];
+/// Models whose requests are decisions (`max_tokens` = 0, answered without generation).
+pub const DECISION_MODELS_H18: &[[u8; 32]] = &[KEV_4B_MODEL_ID, GLIDE_9B_MODEL_ID];
 
 /// Whether `model_id` is a decision model.
 pub fn is_decision_model(model_id: &[u8; 32]) -> bool {
@@ -1518,7 +1544,12 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
             n_comp: 0,
             n_engram: 0,
         },
-        decision: None,
+        decision: Some(keryx_verifiable_inference::decision::DecisionCtx {
+            head_rank: 248,
+            marker_tok: keryx_verifiable_inference::manifest::NONE,
+            pointer_tok: 271,
+            labels: &GLIDE_9B_LABELS,
+        }),
     }),
     Some(TraceTierH18 {
         prefix_manifest: TraceManifest {
@@ -3864,7 +3895,12 @@ mod pad_table_tests {
         for r in [&attn, &base, &pre] {
             assert_eq!(r.prefix.as_ref(), TRACE_PREFIXES[0].as_ref());
             assert_ne!(r.ctx.m_t, trace_rules(1, true, true, true, true, Lineup::H14).unwrap().ctx.m_t);
-            assert!(r.decision.is_none());
+        }
+        assert!(pre.decision.is_none());
+        for r in [&attn, &base] {
+            let d = r.decision.unwrap();
+            assert_eq!((d.head_rank, d.pointer_tok, d.labels.len(), d.labels[0], d.labels[25]), (248, 271, 255, 32, 57));
+            assert!(d.head_rank < r.ctx.n_products as u32);
         }
     }
 
@@ -3937,7 +3973,7 @@ mod pad_table_tests {
 
     #[test]
     fn h18_tier_0_is_the_traced_decision_model() {
-        assert!(is_decision_model(&KEV_4B_MODEL_ID) && !is_decision_model(&GEMMA_4_26B_A4B_MODEL_ID));
+        assert!(is_decision_model(&KEV_4B_MODEL_ID) && is_decision_model(&GLIDE_9B_MODEL_ID) && !is_decision_model(&GEMMA_4_26B_A4B_MODEL_ID));
         assert_eq!(POM_TIERS_H18[0].model_id, KEV_4B_MODEL_ID);
         let t0 = TRACE_TIERS_H18[0].as_ref().unwrap();
         let attn = trace_rules(0, true, true, true, true, Lineup::H18).unwrap();
