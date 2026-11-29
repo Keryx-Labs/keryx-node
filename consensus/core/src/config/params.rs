@@ -2084,7 +2084,7 @@ pub const TIER_RESERVE_AVERAGE_BLOCKS: u64 = 3_000;
 /// Chain blocks of average excess the reserve must hold for draws to be paid in full.
 pub const TIER_RESERVE_HORIZON_BLOCKS: u64 = 600;
 
-/// Tier-reward schedule for a block at `daa_score`: 7-tier H18 once `h18_activation` is live,
+/// Tier-reward schedule for a block at `daa_score`: 8-tier H18 once `h18_activation` is live,
 /// 5-tier H6 once `pom_v3_activation` is live, 5-tier H2 once `very_light_activation`, legacy
 /// 4-tier before. Chosen per block from that block's own DAA (never frozen) — same gating
 /// discipline as `pom_tiers`, so archival/IBD recomputation of older blocks stays canonical.
@@ -2848,7 +2848,7 @@ pub struct Params {
     pub pad_margin_activation: ForkActivation,
     /// H17: ratio-reward production of an address on probation, see `ratio_probation_production`.
     pub ratio_probation_activation: ForkActivation,
-    /// H18: the 7-tier lineup (`POM_TIERS_H18`) and its per-tier rules.
+    /// H18: the 8-tier lineup (`POM_TIERS_H18`) and its per-tier rules.
     pub h18_activation: ForkActivation,
     /// DAA window during which an escrow claim stays burnable (`collateral::SERVICE_BURNABLE_WINDOW_DAA`
     /// on mainnet; shrunk on test networks together with the depths).

@@ -601,7 +601,7 @@ impl VirtualStateProcessor {
             && H18_BANNER_LOGGED.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed).is_ok()
         {
             info!("════════════════ KERYX HARDFORK H18 · DAA {} ════════════════", self.h18_activation.daa_score());
-            info!("  ▶ NEW LINEUP — seven tiers");
+            info!("  ▶ NEW LINEUP — eight tiers");
             info!("    Tier 0 (8 GB)    — Kev-4B");
             info!("    Tier 1 (12 GB)   — Qwen3.5-9B Q8_0");
             info!("    Tier 2 (16 GB)   — Gemma-4-26B-A4B");
