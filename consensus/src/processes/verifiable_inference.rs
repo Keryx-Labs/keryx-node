@@ -143,6 +143,18 @@ mod tests {
     }
 
     #[test]
+    fn a_seeded_decision_piece_waits_for_the_h18_gate() {
+        use keryx_verifiable_inference::opening::{DecisionOpening, seeded};
+        let (gate, never, h18) = (ForkActivation::new(GATE), ForkActivation::never(), ForkActivation::new(2 * GATE));
+        let body = DecisionOpening { response_txid: [5; 32], roots: Some(([1; 32], [2; 32])), answer: vec![1, 2, 3], ..Default::default() }.encode();
+        let mut p = seeded(&body, &[9; 32]).unwrap();
+        p.extend_from_slice(&[6u8; 96]);
+        let t = tx(SUBNETWORK_ID_AI_OPENING, p);
+        assert_eq!(check_verifiable_inference_era(&t, 2 * GATE - 1, gate, gate, gate, gate, h18), Err(VerifiableEraViolation::MalformedOpening));
+        assert!(check_verifiable_inference_era(&t, 2 * GATE, gate, gate, gate, gate, h18).is_ok());
+    }
+
+    #[test]
     fn recurrent_openings_and_split_roots_wait_for_the_attention_gate() {
         use keryx_verifiable_inference::opening::{EntryOpening, LeafChunk, PrefixPoint, ResidAdd, ResidPoint, ResidSrc};
         let (gate, never, attn) = (ForkActivation::new(GATE), ForkActivation::never(), ForkActivation::new(2 * GATE));
