@@ -1067,7 +1067,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 347,
             n_products: 249,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 32,
             layer_base: 315,
             embd_entry: 249,
@@ -1113,7 +1113,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 563,
             n_products: 241,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 40,
             layer_base: 523,
             embd_entry: 361,
@@ -1159,7 +1159,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 571,
             n_products: 329,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 48,
             layer_base: 523,
             embd_entry: 329,
@@ -1205,7 +1205,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 691,
             n_products: 497,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 64,
             layer_base: 627,
             embd_entry: 497,
@@ -1251,7 +1251,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 530,
             n_products: 375,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 27,
             layer_base: 503,
             embd_entry: 395,
@@ -1484,7 +1484,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 348,
                 n_products: 249,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 32,
                 layer_base: 316,
                 embd_entry: 250,
@@ -1534,7 +1534,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 347,
                 n_products: 249,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 32,
                 layer_base: 315,
                 embd_entry: 249,
@@ -1589,7 +1589,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 598,
                 n_products: 266,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30,
                 n_layers: 30,
                 layer_base: 568,
                 embd_entry: 266,
@@ -1639,7 +1639,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 1120,
                 n_products: 737,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48,
                 n_layers: 48,
                 layer_base: 1072,
                 embd_entry: 737,
@@ -1689,7 +1689,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 690,
                 n_products: 496,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 64,
                 layer_base: 626,
                 embd_entry: 496,
@@ -1739,7 +1739,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 777,
                 n_products: 534,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 42,
                 layer_base: 735,
                 embd_entry: 569,
@@ -1790,6 +1790,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_products: 768,
             },
             ctx: keryx_verifiable_inference::chain::ChainCtx {
+                recur_out_f16: true,
                 n_layers: 45,
                 layer_base: 1079,
                 embd_entry: 802,
@@ -1845,6 +1846,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_products: 546,
             },
             ctx: keryx_verifiable_inference::chain::ChainCtx {
+                recur_out_f16: true,
                 n_layers: 40,
                 layer_base: 832,
                 embd_entry: 546,
@@ -3997,6 +3999,23 @@ mod pad_table_tests {
         assert_eq!((ch.n_layers, ch.n_attn, ch.seq_heads, ch.n_sel, ch.n_comp, ch.n_engram), (40, 40, 1, 9, 4, 2));
         let p = attn.prefix.unwrap();
         assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table[0], p.table[0xff]), (5, 546, keryx_verifiable_inference::manifest::NONE, 191, 190));
+    }
+
+    #[test]
+    fn recurrent_output_f16_slack_is_h18_only() {
+        for t in 0..H18_TIER_COUNT as u8 {
+            for attn in [true, false] {
+                assert!(trace_rules(t, true, true, true, attn, Lineup::H18).unwrap().chain.unwrap().recur_out_f16);
+            }
+        }
+        let mut pre = 0;
+        for t in 0..5u8 {
+            if let Some(ch) = trace_rules(t, true, true, true, true, Lineup::H14).and_then(|r| r.chain) {
+                assert!(!ch.recur_out_f16);
+                pre += 1;
+            }
+        }
+        assert!(pre > 0);
     }
 
     #[test]
