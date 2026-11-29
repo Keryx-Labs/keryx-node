@@ -354,13 +354,13 @@ pub const KEV_4B_MODEL_ID: [u8; 32] = [
     0x61, 0x81, 0x94, 0x0e, 0x5c, 0xeb, 0x52, 0x51,
 ];
 
-/// Qwen3.5-9B-abliterated Q8_0 (huihui-ai abliteration, mradermacher GGUF). H18 tier 1. `model_id` =
-/// CIDv0[2..34] of the pinned GGUF (IPFS QmQtTFMQYvnoZ1ZxNsuth8zzLWoBVKnCDVoW2ViCn8H6na).
-pub const QWEN3_5_9B_Q8_MODEL_ID: [u8; 32] = [
-    0x25, 0xdd, 0x00, 0x1c, 0xa8, 0x01, 0x70, 0x8f,
-    0xa8, 0x2a, 0x9d, 0x2a, 0x77, 0xe7, 0xba, 0xec,
-    0x4f, 0x27, 0x43, 0xae, 0xbe, 0xe9, 0x9d, 0xc6,
-    0x04, 0xc3, 0xbf, 0xbc, 0xf6, 0x71, 0x64, 0x57,
+/// GLiDE-9B Q8_0 (arch qwen35, decision model `pplx-decider`). H18 tier 1. `model_id` =
+/// CIDv0[2..34] of the pinned GGUF (IPFS QmciZXM4qf2b73krJvibAsn3CeTH4HxVnW3VPTvcbU4N9N).
+pub const GLIDE_9B_MODEL_ID: [u8; 32] = [
+    0xd5, 0xa0, 0x88, 0x0f, 0x9f, 0x32, 0x92, 0x33,
+    0xf2, 0xe2, 0x1d, 0xcf, 0x1d, 0xc9, 0xcc, 0x43,
+    0x81, 0x04, 0x80, 0x03, 0x20, 0x09, 0x61, 0xbb,
+    0x9c, 0x47, 0xcd, 0x67, 0x99, 0x5f, 0x71, 0x81,
 ];
 
 /// Gemma-4-26B-A4B abliterated IQ4_XS (Huihui abliteration, mradermacher i1 GGUF, arch gemma4). H18 tier 2.
@@ -415,7 +415,7 @@ pub const DEEPSEEK_V4_1_FLASH_MODEL_ID: [u8; 32] = [
 /// keep an entry no request can meet.
 pub const INFERENCE_REWARD_MINIMUMS_H18: &[([u8; 32], u64)] = &[
     (KEV_4B_MODEL_ID,                   50_000_000), // 0.5 KRX
-    (QWEN3_5_9B_Q8_MODEL_ID,           100_000_000), // 1.0 KRX
+    (GLIDE_9B_MODEL_ID,                100_000_000), // 1.0 KRX
     (GEMMA_4_26B_A4B_MODEL_ID,         150_000_000), // 1.5 KRX
     (INKLING_2_MINI_MODEL_ID,          200_000_000), // 2.0 KRX
     (QWEN3_8_27B_TURBO_MODEL_ID,       250_000_000), // 2.5 KRX
@@ -711,10 +711,10 @@ pub const POM_TIERS_H18: &[crate::pom::PomTier] = &[
         chunks: 139_775_936,
     },
     crate::pom::PomTier {
-        model_id: QWEN3_5_9B_Q8_MODEL_ID,
+        model_id: GLIDE_9B_MODEL_ID,
         root: [
-            0x8d, 0x78, 0x1a, 0xd6, 0x29, 0x21, 0x77, 0xe4, 0x37, 0xae, 0x23, 0xc8, 0x42, 0x4e, 0xc3, 0x05,
-            0x73, 0x03, 0x69, 0x78, 0x26, 0x9f, 0xbb, 0x3b, 0x57, 0x55, 0x2c, 0xa1, 0xe4, 0x3d, 0x67, 0x65,
+            0xa8, 0x06, 0xde, 0xa3, 0xde, 0x48, 0x9d, 0x0b, 0x1c, 0xf0, 0xd4, 0x1c, 0x90, 0x8c, 0x38, 0x05,
+            0xd4, 0x90, 0x47, 0xd3, 0x7c, 0xbb, 0x3a, 0x4f, 0x02, 0x56, 0xec, 0x91, 0xe4, 0xb5, 0x99, 0x76,
         ],
         chunks: 297_391_680,
     },
@@ -3937,7 +3937,7 @@ mod pad_table_tests {
 
     #[test]
     fn h18_tier_0_is_the_traced_decision_model() {
-        assert!(is_decision_model(&KEV_4B_MODEL_ID) && !is_decision_model(&QWEN3_5_9B_Q8_MODEL_ID));
+        assert!(is_decision_model(&KEV_4B_MODEL_ID) && !is_decision_model(&GEMMA_4_26B_A4B_MODEL_ID));
         assert_eq!(POM_TIERS_H18[0].model_id, KEV_4B_MODEL_ID);
         let t0 = TRACE_TIERS_H18[0].as_ref().unwrap();
         let attn = trace_rules(0, true, true, true, true, Lineup::H18).unwrap();
