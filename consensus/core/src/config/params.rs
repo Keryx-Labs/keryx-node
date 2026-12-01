@@ -805,7 +805,7 @@ pub const POM_TIERS_H18: &[crate::pom::PomTier] = &[
 ];
 
 /// Context pad tiles of each `POM_TIERS_H18` tier.
-pub const POM_V5_PAD_TILES_H18: &[u64] = &[2_345_984, 1_618_944, 1_019_904, 4_113_408, 1_979_392, 2_621_440, 2_621_440, 2_621_440];
+pub const POM_V5_PAD_TILES_H18: &[u64] = &[2_345_984, 1_465_344, 1_019_904, 4_113_408, 1_979_392, 2_621_440, 2_621_440, 2_621_440];
 
 const _: () = assert!(
     POM_V5_PAD_TILES_H14.len() == POM_TIERS_H14.len()
