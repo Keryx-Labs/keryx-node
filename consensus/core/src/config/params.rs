@@ -2075,8 +2075,8 @@ pub const TIER_REWARD_BPS_H6: [u64; 5] = [6_000, 7_000, 8_000, 9_000, 10_000];
 /// its excess from the tier reserve, which collects the shortfall of the values below it.
 pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [3_500, 6_000, 7_500, 8_500, 9_500, 25_000, 28_000, 54_000];
 
-/// Ceiling of the tier reserve, in sompi (about one hour of inflow); inflow above it is burned.
-pub const TIER_RESERVE_CAP_SOMPI: u64 = 38_000 * crate::constants::SOMPI_PER_KASPA;
+/// Ceiling of the tier reserve, in sompi (about six hours of inflow); inflow above it is burned.
+pub const TIER_RESERVE_CAP_SOMPI: u64 = 360_000 * crate::constants::SOMPI_PER_KASPA;
 
 /// Chain blocks over which the tier excess average of the reserve is taken.
 pub const TIER_RESERVE_AVERAGE_BLOCKS: u64 = 3_000;
