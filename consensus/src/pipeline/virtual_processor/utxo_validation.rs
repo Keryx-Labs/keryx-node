@@ -2068,9 +2068,9 @@ impl VirtualStateProcessor {
                 // semantics — only the logging is gated, so this is consensus-neutral.
                 let already_known = self.ai_response_store.has(response_hash).unwrap_or(false);
                 if let Err(e) = self.ai_response_store.set(response_hash, record) {
-                    warn!("OPoI: failed to register AiResponse in DB: {}", e);
+                    warn!("inference: failed to register AiResponse in DB: {}", e);
                 } else if !already_known {
-                    info!("OPoI: registered AiResponse response_hash={}", hex::encode(response_hash_bytes));
+                    info!("inference: registered AiResponse response_hash={}", hex::encode(response_hash_bytes));
                 }
             }
         }
