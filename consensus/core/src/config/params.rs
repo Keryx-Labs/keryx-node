@@ -206,6 +206,9 @@ pub const H17_ACTIVATION_DAA: u64 = 153_085_000;
 /// Testnet H17 gate.
 pub const TESTNET_H17_ACTIVATION_DAA: u64 = 1;
 
+/// Mainnet H18 gate. Node and miner.
+pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
+
 /// Testnet H18 gate. Node and miner.
 pub const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
 
@@ -3375,7 +3378,7 @@ pub const MAINNET_PARAMS: Params = Params {
     audit_queue_activation: ForkActivation::new(H16_ACTIVATION_DAA),
     pad_margin_activation: ForkActivation::new(H16_ACTIVATION_DAA),
     ratio_probation_activation: ForkActivation::new(H17_ACTIVATION_DAA),
-    h18_activation: ForkActivation::never(),
+    h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: Some((CHAIN_ANCHOR_HASH, CHAIN_ANCHOR_DAA)),
     service_state_checkpoint: Some((SERVICE_STATE_CHECKPOINT_DAA, SERVICE_STATE_CHECKPOINT)),
@@ -4123,6 +4126,17 @@ mod pad_table_tests {
         }
         assert_eq!(pom_v5_pad_tiles(POM_TIERS_H18.len() as u8, true, Lineup::H18), 0);
         assert!(!lineup_tier_replaced(0, Lineup::H14, Lineup::H14));
+    }
+
+    #[test]
+    fn h18_gate_is_scheduled() {
+        assert_eq!(MAINNET_PARAMS.h18_activation.daa_score(), H18_ACTIVATION_DAA);
+        assert_eq!(TESTNET_PARAMS.h18_activation.daa_score(), TESTNET_H18_ACTIVATION_DAA);
+        assert!(H18_ACTIVATION_DAA > H17_ACTIVATION_DAA);
+        assert_eq!(H18_ACTIVATION_DAA, 171_205_000);
+        for p in [&SIMNET_PARAMS, &DEVNET_PARAMS] {
+            assert_eq!(p.h18_activation, ForkActivation::never());
+        }
     }
 
     #[test]
