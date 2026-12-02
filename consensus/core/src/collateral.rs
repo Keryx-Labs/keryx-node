@@ -2,6 +2,7 @@ use keryx_hashes::{Hash, Hasher, TransactionHash};
 use keryx_utils::mem_size::MemSizeEstimator;
 use serde::{Deserialize, Serialize};
 
+use crate::config::params::Lineup;
 use crate::tx::ScriptPublicKey;
 
 /// Fraction of each accepted block subsidy held in escrow as miner collateral (basis points).
@@ -190,6 +191,8 @@ pub struct TraceResponseEvent {
     pub answer_len: u32,
     pub stage: u8,
     pub tokens: bool,
+    /// Root of the generated tokens, or of the answer of a decision response.
+    pub tokens_root: Option<[u8; 32]>,
 }
 
 /// An opening the ledger awaits: who signs it, its seed, its deadline, the pieces still owed and
@@ -274,11 +277,17 @@ struct EarlyTrace {
     trace_root: [u8; 32],
     stage: u8,
     tokens: bool,
+    /// `tokens_root` of the response, kept from the H18 lineup.
+    answer_root: Option<[u8; 32]>,
 }
 
-fn trace_shape_ok(req: &PendingRequest, shape: &TraceShape, prefix_offset: Option<u32>) -> bool {
-    keryx_verifiable_inference::shape::shape_ok(req.prompt_len, shape.answer_len, req.max_tokens, shape.n_prompt, shape.n_pos)
-        && prefix_offset.is_none_or(|o| keryx_verifiable_inference::prefix::fits(shape.n_prompt, o))
+fn trace_shape_ok(req: &PendingRequest, shape: &TraceShape, rules: Option<&crate::config::params::TraceRules>) -> bool {
+    let fits = match rules.and_then(|r| r.decision) {
+        Some(_) => keryx_verifiable_inference::decision::shape_ok,
+        None => keryx_verifiable_inference::shape::shape_ok,
+    };
+    fits(req.prompt_len, shape.answer_len, req.max_tokens, shape.n_prompt, shape.n_pos)
+        && rules.and_then(|r| r.prefix.as_ref()).is_none_or(|p| keryx_verifiable_inference::prefix::fits(shape.n_prompt, p.offset))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,8 +309,15 @@ struct TraceAudit {
     pieces: u8,
     /// Progress of an attention opening of several phases.
     attn: Option<AttnProgress>,
+    /// Parts of a stage-2 trace piece already proven: bit `2i` for the weight rows of drawn point
+    /// `i`, bit `2i + 1` for the link of its input, bit `2 * POINTS` for the prefix point.
+    trace_parts: u8,
+    /// Halves of a selection piece already proven: bit 0 the selected pools, bit 1 the others.
+    sel_parts: u8,
     /// Deadline on its escrow key's chain before the network backlog; 0 when unset.
     chain_start: u64,
+    /// `tokens_root` of the response, kept from the H18 lineup.
+    answer_root: Option<[u8; 32]>,
 }
 
 /// Accepted phases of an attention opening still short of its last.
@@ -348,16 +364,28 @@ const PIECE_ATTN: u8 = 2;
 const PIECE_RECUR: u8 = 4;
 /// The residual opening of a stage-2 audit is proven.
 const PIECE_RESID: u8 = 8;
-const PIECE_ALL: u8 = PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID;
+/// The decision opening of a decision response is proven.
+const PIECE_DECISION: u8 = 16;
+/// The selection opening of a sparse attention tier is proven.
+const PIECE_SEL: u8 = 32;
+/// The compressed row opening of a compressed attention tier is proven.
+const PIECE_COMP: u8 = 64;
+/// The n-gram lookup opening of a tier with n-gram lookups is proven.
+const PIECE_ENGRAM: u8 = 128;
+const PIECE_ALL: u8 = PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID | PIECE_DECISION | PIECE_SEL | PIECE_COMP | PIECE_ENGRAM;
 
 /// Pieces an audit under `rules` needs.
 pub fn required_pieces(rules: Option<&crate::config::params::TraceRules>) -> u8 {
     let Some(r) = rules else { return PIECE_TRACE };
     let resid = if r.chain.is_some() { PIECE_RESID } else { 0 };
+    let decision = if r.chain.is_some() && r.decision.is_some() { PIECE_DECISION } else { 0 };
     if r.attention {
-        PIECE_TRACE | PIECE_ATTN | resid | if r.chain.as_ref().is_some_and(|c| c.n_recur > 0) { PIECE_RECUR } else { 0 }
+        let sel = if r.chain.as_ref().is_some_and(|c| c.n_sel > 0) { PIECE_SEL } else { 0 };
+        let comp = if r.chain.as_ref().is_some_and(|c| c.n_comp > 0) { PIECE_COMP } else { 0 };
+        let engram = if r.chain.as_ref().is_some_and(|c| c.n_engram > 0) { PIECE_ENGRAM } else { 0 };
+        PIECE_TRACE | PIECE_ATTN | resid | decision | sel | comp | engram | if r.chain.as_ref().is_some_and(|c| c.n_recur > 0) { PIECE_RECUR } else { 0 }
     } else {
-        PIECE_TRACE | resid
+        PIECE_TRACE | resid | decision
     }
 }
 
@@ -424,14 +452,97 @@ fn trace_opening_valid(
     }
 }
 
+/// Whether `body`, seeded or not, is a stage-2 trace part.
+fn is_chain_part(body: &[u8]) -> bool {
+    keryx_verifiable_inference::opening::inner_body(body).and_then(|b| b.first().copied()) == Some(keryx_verifiable_inference::opening::VERSION_CHAIN_PART)
+}
+
+/// Bits of the stage-2 trace parts a trace part body proves; `None` for another body or a part
+/// with a duplicate or out-of-range point index.
+pub fn chain_part_bits(body: &[u8]) -> Option<u8> {
+    use keryx_verifiable_inference::{
+        draw::POINTS,
+        opening::{inner_body, ChainPart, HALF_LINK, HALF_PRODUCT, HALF_WHOLE},
+    };
+    let part = ChainPart::decode(&inner_body(body)?)?;
+    let mut bits = 0u8;
+    for p in &part.points {
+        if p.index as u32 >= POINTS {
+            return None;
+        }
+        let b = match p.half {
+            HALF_WHOLE => 0b11,
+            HALF_PRODUCT => 0b01,
+            HALF_LINK => 0b10,
+            _ => return None,
+        } << (2 * p.index);
+        if bits & b != 0 {
+            return None;
+        }
+        bits |= b;
+    }
+    if part.prefix.is_some() {
+        bits |= 1 << (2 * POINTS);
+    }
+    (bits != 0).then_some(bits)
+}
+
+/// Bits of the selection half a selection part body proves; `None` for another body.
+pub fn sel_part_bits(body: &[u8]) -> Option<u8> {
+    use keryx_verifiable_inference::opening::{inner_body, SelOpeningPoint, VERSION_SEL_PART};
+    let b = inner_body(body)?;
+    if b.first() != Some(&VERSION_SEL_PART) {
+        return None;
+    }
+    SelOpeningPoint::decode(&b).map(|op| op.part)
+}
+
+/// Bits of a complete selection piece sent in halves.
+const SEL_PARTS_ALL: u8 = 0b11;
+
+/// Bits of a complete stage-2 trace piece.
+const TRACE_PARTS_ALL: u8 = (1 << (2 * keryx_verifiable_inference::draw::POINTS + 1)) - 1;
+
+/// Checks that a trace part body proves its drawn points, and the prefix point when it carries it,
+/// of `audit` under `seed`.
+fn trace_part_valid(
+    rules: &crate::config::params::TraceRules,
+    audit: &TraceAudit,
+    seed: &[u8; 32],
+    txid: &[u8; 32],
+    body: &[u8],
+) -> Result<(), &'static str> {
+    use keryx_verifiable_inference::{chain, opening::{inner_body, ChainPart}, verify};
+    let (Some(cc), Some(pc), true) = (&rules.chain, &rules.prefix, rules.chain_parts) else { return Err("trace part before its rule") };
+    let Some(part) = inner_body(body).and_then(|b| ChainPart::decode(&b)) else { return Err("malformed body") };
+    if &part.response_txid != txid {
+        return Err("response id mismatch");
+    }
+    let trace_root = split_trace_root(rules, audit, &part.roots)?;
+    let resp = verify::ResponseCtx { trace_root, n_prompt: audit.n_prompt, n_pos: audit.n_pos };
+    for p in &part.points {
+        if chain::verify_chain_point_half(&rules.ctx, cc, &resp, seed, p.index as u32, &p.point, p.tok, &p.link, p.experts.as_ref(), p.half).is_err() {
+            return Err(if p.index == 0 { "point 0" } else { "point 1" });
+        }
+    }
+    match &part.prefix {
+        Some(pp) => chain::verify_chain_prefix_point(&rules.ctx, cc, pc, &resp, seed, &audit.request_hash, pp).map(|_| ()).map_err(|_| "prefix point"),
+        None => Ok(()),
+    }
+}
+
 /// The piece an opening body, seeded or not, proves.
 /// Piece an opening body proves.
 pub fn opening_body_piece(body: &[u8]) -> u8 {
-    use keryx_verifiable_inference::opening::{VERSION_ATTN, VERSION_RECUR, VERSION_RESID, inner_body};
+    use keryx_verifiable_inference::opening::{VERSION_ATTN, VERSION_DECISION, VERSION_RECUR, VERSION_RESID, VERSION_SEL, VERSION_SEL_PART, VERSION_COMP, VERSION_ATTN_COMP, VERSION_COMP_SEL, VERSION_ENGRAM, inner_body};
     match inner_body(body).and_then(|b| b.first().copied()) {
-        Some(VERSION_ATTN) => PIECE_ATTN,
+        Some(VERSION_ATTN | VERSION_ATTN_COMP) => PIECE_ATTN,
         Some(VERSION_RECUR) => PIECE_RECUR,
         Some(VERSION_RESID) => PIECE_RESID,
+        Some(VERSION_DECISION) => PIECE_DECISION,
+        Some(VERSION_SEL | VERSION_SEL_PART | VERSION_COMP_SEL) => PIECE_SEL,
+        Some(VERSION_COMP) => PIECE_COMP,
+        Some(VERSION_ENGRAM) => PIECE_ENGRAM,
         _ => PIECE_TRACE,
     }
 }
@@ -493,6 +604,87 @@ fn recur_opening_valid(
     recur::verify_recur_point(&rules.ctx, cc, &resp, seed, &op).map_err(|_| "recurrent point")
 }
 
+/// Checks that a decision opening body proves the answer `audit` committed and its drawn score.
+fn decision_opening_valid(
+    rules: &crate::config::params::TraceRules,
+    audit: &TraceAudit,
+    seed: &[u8; 32],
+    txid: &[u8; 32],
+    body: &[u8],
+) -> Result<(), &'static str> {
+    use keryx_verifiable_inference::{decision, opening::{DecisionOpening, inner_body}, verify};
+    let op = inner_body(body).as_deref().and_then(DecisionOpening::decode).ok_or("malformed decision body")?;
+    if &op.response_txid != txid {
+        return Err("response id mismatch");
+    }
+    let (Some(cc), Some(dc)) = (rules.chain.as_ref(), rules.decision.as_ref()) else { return Err("decision without its rules") };
+    let answer_root = audit.answer_root.ok_or("no committed answer")?;
+    let trace_root = split_trace_root(rules, audit, &op.roots)?;
+    let resp = verify::ResponseCtx { trace_root, n_prompt: audit.n_prompt, n_pos: audit.n_pos };
+    decision::verify_decision_opening(&rules.ctx, cc, dc, &resp, seed, &answer_root, &op).map_err(|_| "decision point")
+}
+
+/// Checks that a selection opening body proves the selection point of `audit` under `seed`.
+fn sel_opening_valid(
+    rules: &crate::config::params::TraceRules,
+    audit: &TraceAudit,
+    seed: &[u8; 32],
+    txid: &[u8; 32],
+    body: &[u8],
+) -> Result<(), &'static str> {
+    use keryx_verifiable_inference::{dsa, dsv41, opening::{CompSelOpening, SelOpeningPoint, inner_body}, verify};
+    let inner = inner_body(body).ok_or("malformed selection body")?;
+    let cc = rules.chain.as_ref().ok_or("selection without its rules")?;
+    let resp = verify::ResponseCtx { trace_root: audit.trace_root, n_prompt: audit.n_prompt, n_pos: audit.n_pos };
+    if let Some(op) = CompSelOpening::decode(&inner) {
+        if &op.response_txid != txid {
+            return Err("response id mismatch");
+        }
+        return dsv41::verify_comp_sel_point(&rules.ctx, cc, &resp, seed, &op).map_err(|_| "selection point");
+    }
+    let op = SelOpeningPoint::decode(&inner).ok_or("malformed selection body")?;
+    if &op.response_txid != txid {
+        return Err("response id mismatch");
+    }
+    dsa::verify_sel_point(&rules.ctx, cc, &resp, seed, &op).map_err(|_| "selection point")
+}
+
+/// Checks that a compressed row opening body proves the compressed row point of `audit` under `seed`.
+fn comp_opening_valid(
+    rules: &crate::config::params::TraceRules,
+    audit: &TraceAudit,
+    seed: &[u8; 32],
+    txid: &[u8; 32],
+    body: &[u8],
+) -> Result<(), &'static str> {
+    use keryx_verifiable_inference::{dsv41, opening::{CompOpeningPoint, inner_body}, verify};
+    let op = inner_body(body).as_deref().and_then(CompOpeningPoint::decode).ok_or("malformed compressed row body")?;
+    if &op.response_txid != txid {
+        return Err("response id mismatch");
+    }
+    let cc = rules.chain.as_ref().ok_or("compressed row without its rules")?;
+    let resp = verify::ResponseCtx { trace_root: audit.trace_root, n_prompt: audit.n_prompt, n_pos: audit.n_pos };
+    dsv41::verify_comp_point(&rules.ctx, cc, &resp, seed, &op).map_err(|_| "compressed row point")
+}
+
+/// Checks that an n-gram lookup opening body proves the lookup point of `audit` under `seed`.
+fn engram_opening_valid(
+    rules: &crate::config::params::TraceRules,
+    audit: &TraceAudit,
+    seed: &[u8; 32],
+    txid: &[u8; 32],
+    body: &[u8],
+) -> Result<(), &'static str> {
+    use keryx_verifiable_inference::{engram, opening::{EngramOpening, inner_body}, verify};
+    let op = inner_body(body).as_deref().and_then(EngramOpening::decode).ok_or("malformed n-gram lookup body")?;
+    if &op.response_txid != txid {
+        return Err("response id mismatch");
+    }
+    let cc = rules.chain.as_ref().ok_or("n-gram lookup without its rules")?;
+    let resp = verify::ResponseCtx { trace_root: audit.trace_root, n_prompt: audit.n_prompt, n_pos: audit.n_pos };
+    engram::verify_engram_point(&rules.ctx, cc, &resp, seed, &op).map_err(|_| "n-gram lookup point")
+}
+
 /// Checks that an attention opening body proves the phase `audit` awaits of its attention point
 /// under `seed`.
 fn attn_opening_valid(
@@ -502,15 +694,24 @@ fn attn_opening_valid(
     txid: &[u8; 32],
     body: &[u8],
 ) -> Result<keryx_verifiable_inference::chain::AttnStep, &'static str> {
-    use keryx_verifiable_inference::{chain, opening::{AttnOpening, inner_body}, verify};
-    let op = inner_body(body).as_deref().and_then(AttnOpening::decode).ok_or("malformed attention body")?;
-    if &op.response_txid != txid {
-        return Err("response id mismatch");
-    }
+    use keryx_verifiable_inference::{chain, dsv41, opening::{AttnOpening, CompAttnOpening, inner_body}, verify};
+    let inner = inner_body(body).ok_or("malformed attention body")?;
     let (path, root) = match &audit.attn {
         Some(p) => (&p.path[..], Some(&p.root)),
         None => (&[][..], None),
     };
+    if let Some(op) = CompAttnOpening::decode(&inner) {
+        if &op.response_txid != txid {
+            return Err("response id mismatch");
+        }
+        let cc = rules.chain.as_ref().ok_or("attention without stage-2 rules")?;
+        let resp = verify::ResponseCtx { trace_root: audit.trace_root, n_prompt: audit.n_prompt, n_pos: audit.n_pos };
+        return dsv41::verify_comp_attn_phase(&rules.ctx, cc, &resp, seed, path, root, &op).map_err(|_| "attention point");
+    }
+    let op = AttnOpening::decode(&inner).ok_or("malformed attention body")?;
+    if &op.response_txid != txid {
+        return Err("response id mismatch");
+    }
     #[cfg(test)]
     if let Some(r) = ATTN_ORACLE.with(|o| o.borrow().as_ref().map(|f| f(path, root, &op))) {
         return r;
@@ -685,25 +886,39 @@ pub const SERVICE_WINDOW_BASE_DAA_V3: u64 = 150;
 /// Per-tier generation allowance of the v3 window, in hundredths of a DAA per generated token.
 pub const SERVICE_WINDOW_RATE_V3: [u64; 5] = [90, 180, 85, 70, 35];
 
+/// The same allowance for each `POM_TIERS_H18` tier.
+pub const SERVICE_WINDOW_RATE_H18: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35];
+
+const _: () = assert!(SERVICE_WINDOW_RATE_H18.len() == crate::config::params::POM_TIERS_H18.len());
+
 /// Requests queued ahead of a request at one responder beyond which no lateness is imputed to
 /// it on that request. Must equal the miner's request queue size.
 pub const SERVICE_QUEUE_CAP: usize = 64;
 
 /// Serving work of one request under the v3 window, in DAA: `n_prompt` prompt tokens (or
 /// sealed bytes, which bound them) and `generated` generated tokens.
-pub fn service_work_daa(tier: u8, n_prompt: u32, generated: u32) -> u64 {
-    let rate = SERVICE_WINDOW_RATE_V3[(tier as usize).min(SERVICE_WINDOW_RATE_V3.len() - 1)];
+pub fn service_work_daa(tier: u8, n_prompt: u32, generated: u32, lineup: Lineup) -> u64 {
+    let rates: &[u64] = match lineup {
+        Lineup::H14 => &SERVICE_WINDOW_RATE_V3,
+        Lineup::H18 => SERVICE_WINDOW_RATE_H18,
+    };
+    let rate = rates[(tier as usize).min(rates.len() - 1)];
     2 * (n_prompt as u64).div_ceil(100) + (rate * generated.min(AI_REQUEST_MAX_TOKENS_CAP) as u64).div_ceil(100)
 }
 
 /// Service window of one request under `service_window_v3_activation`, queue excluded.
-pub fn service_window_daa_v3(tier: u8, n_prompt: u32, generated: u32) -> u64 {
-    SERVICE_WINDOW_BASE_DAA_V3 + service_work_daa(tier, n_prompt, generated)
+pub fn service_window_daa_v3(tier: u8, n_prompt: u32, generated: u32, lineup: Lineup) -> u64 {
+    SERVICE_WINDOW_BASE_DAA_V3 + service_work_daa(tier, n_prompt, generated, lineup)
 }
 
 /// Length of the reward draw of a request: half its v3 window at full budget.
-pub fn reward_draw_window_daa(tier: u8, prompt_len: u32, max_tokens: u32) -> u64 {
-    service_window_daa_v3(tier, prompt_len, max_tokens).div_ceil(2)
+pub fn reward_draw_window_daa(tier: u8, prompt_len: u32, max_tokens: u32, lineup: Lineup) -> u64 {
+    service_window_daa_v3(tier, prompt_len, max_tokens, lineup).div_ceil(2)
+}
+
+/// Lineup of a request accepted at `accepted_daa` under an H18 gate at `h18`.
+fn lineup_from(h18: Option<u64>, accepted_daa: u64) -> Lineup {
+    if h18.is_some_and(|a| accepted_daa >= a) { Lineup::H18 } else { Lineup::H14 }
 }
 
 /// Domain separator of the reward draw seed.
@@ -926,9 +1141,9 @@ impl PendingRequest {
         (p, g)
     }
 
-    fn reference_work(&self) -> u64 {
+    fn reference_work(&self, lineup: Lineup) -> u64 {
         let (p, g) = self.reference_shape();
-        service_work_daa(self.tier, p, g)
+        service_work_daa(self.tier, p, g, lineup)
     }
 }
 
@@ -1127,6 +1342,8 @@ pub struct ServiceLedger {
     /// Activation daa of the v2 service windows; `None` = not armed. Configuration, not folded
     /// state — installed on every fold entry, untouched by snapshots.
     window_v2_activation_daa: Option<u64>,
+    /// Activation daa of the H18 lineup; `None` = not armed. Configuration, not folded state.
+    h18_activation_daa: Option<u64>,
     /// Burnable window override (test networks); `None` = `SERVICE_BURNABLE_WINDOW_DAA`.
     burnable_window_daa: Option<u64>,
     /// Activation daa of vault reward routing (requests accepted at or after it mint their
@@ -1396,13 +1613,13 @@ impl ServiceLedger {
                 draw: None,
             });
             if let Some(tr) = traces.filter(|tr| tr.shape) {
-                let prefix_offset = (tr.tier)(entry.tier, daa).and_then(|r| r.prefix.map(|p| p.offset));
+                let rules = (tr.tier)(entry.tier, daa);
                 let shapes: Vec<(Hash, TraceShape)> = self
                     .early_shapes
                     .range((*rh, Hash::from_bytes([0u8; 32]))..=(*rh, Hash::from_bytes([0xffu8; 32])))
                     .map(|((_, key), shape)| (*key, *shape))
                     .collect();
-                early.retain(|key| shapes.iter().find(|(k, _)| k == key).is_none_or(|(_, shape)| trace_shape_ok(entry, shape, prefix_offset)));
+                early.retain(|key| shapes.iter().find(|(k, _)| k == key).is_none_or(|(_, shape)| trace_shape_ok(entry, shape, rules.as_ref())));
                 // Under the context rule and the v3 window the well-formed early shapes wait for
                 // the arming, where cohort membership is known.
                 let keep = tr.context || tr.window_v3;
@@ -1427,6 +1644,7 @@ impl ServiceLedger {
                             answer_len: shape.answer_len,
                             stage: t.stage,
                             tokens: t.tokens,
+                            tokens_root: t.answer_root,
                         }),
                         _ => early.retain(|k| *k != key),
                     }
@@ -1450,6 +1668,7 @@ impl ServiceLedger {
         let trace_responses: Vec<&TraceResponseEvent> = traces
             .map(|tr| tr.responses.iter().filter(|ev| !tr.dedup || seen_txids.insert(ev.response_txid)).collect())
             .unwrap_or_default();
+        let h18_now = self.lineup_at(daa) == Lineup::H18;
         if let Some(tr) = traces.filter(|tr| tr.shape) {
             for ev in trace_responses.iter() {
                 let answer_len = if ev.tokens {
@@ -1461,9 +1680,8 @@ impl ServiceLedger {
                 match self.pending.get(&ev.request_hash) {
                     Some(req) => {
                         let rules = (tr.tier)(req.tier, daa);
-                        let prefix_offset = rules.as_ref().and_then(|r| r.prefix.as_ref().map(|p| p.offset));
                         let stage_ok = rules.as_ref().is_none_or(|r| r.chain.is_none() || (ev.stage == keryx_verifiable_inference::chain::STAGE_CHAIN && ev.tokens));
-                        if !stage_ok || !trace_shape_ok(req, &shape, prefix_offset) {
+                        if !stage_ok || !trace_shape_ok(req, &shape, rules.as_ref()) {
                             misshaped.push((ev.request_hash, ev.responder));
                         } else if (tr.context || tr.window_v3) && req.audit.is_none() {
                             self.early_shapes.insert((ev.request_hash, ev.responder), shape);
@@ -1487,6 +1705,7 @@ impl ServiceLedger {
                                     trace_root: ev.trace_root,
                                     stage: ev.stage,
                                     tokens: ev.tokens,
+                                    answer_root: ev.tokens_root.filter(|_| h18_now),
                                 };
                                 self.early_traces.insert((ev.request_hash, ev.responder), t);
                             }
@@ -1502,6 +1721,7 @@ impl ServiceLedger {
         // identity that delegated to it as having served this audit and resets their streak.
         // Anyone else's response is ignored by the ledger. A response landing before the audit
         // arms is parked on the request and credited when it does.
+        let h18 = self.h18_activation_daa;
         for (rh, responder) in responses {
             let Some(r) = responder else { continue };
             if misshaped.contains(&(*rh, *r)) {
@@ -1558,7 +1778,14 @@ impl ServiceLedger {
                     && traces.is_some_and(|tr| {
                         tr.context
                             && tr.responses.iter().any(|ev| {
-                                ev.request_hash == *rh && ev.responder == *r && crate::config::params::prompt_fits_floor(req_tier, ev.n_prompt, req_max_tokens)
+                                ev.request_hash == *rh
+                                    && ev.responder == *r
+                                    && crate::config::params::prompt_fits_floor(
+                                        req_tier,
+                                        ev.n_prompt,
+                                        req_max_tokens,
+                                        lineup_from(h18, req_accepted),
+                                    )
                             })
                     })
                 {
@@ -1632,13 +1859,23 @@ impl ServiceLedger {
         let mut armed_v3: Vec<[u8; 32]> = Vec::new();
         for rh in hashes {
             let req = self.pending.get(&rh).unwrap();
+            // A request whose tier serves another model past the gate cannot be served there: it
+            // is dropped, armed or not, and nobody is struck.
+            if daa > req.accepted_daa
+                && crate::config::params::lineup_tier_replaced(req.tier, self.lineup_at(req.accepted_daa), self.lineup_at(daa))
+            {
+                self.pending.remove(&rh);
+                self.early_shapes.retain(|(h, _), _| *h != rh);
+                continue;
+            }
             match &req.audit {
                 Some(a) if daa > a.window_end_daa => {
                     let audit = a.clone();
                     let late: Vec<Hash> = match &audit.v3 {
                         Some(w) => {
                             let (p, g) = req.reference_shape();
-                            let reference = service_window_daa_v3(req.tier, p, g);
+                            let lineup = lineup_from(self.h18_activation_daa, req.accepted_daa);
+                            let reference = service_window_daa_v3(req.tier, p, g, lineup);
                             let own_shape = traces.is_some_and(|tr| tr.own_shape);
                             w.answers
                                 .iter()
@@ -1646,7 +1883,7 @@ impl ServiceLedger {
                                     let window = match shape.filter(|_| own_shape) {
                                         Some((sp, sg)) => {
                                             let sp = if req.prompt_len > 0 { sp.min(req.prompt_len) } else { sp };
-                                            reference.max(service_window_daa_v3(req.tier, sp, sg.min(req.max_tokens)))
+                                            reference.max(service_window_daa_v3(req.tier, sp, sg.min(req.max_tokens), lineup))
                                         }
                                         None => reference,
                                     };
@@ -1665,7 +1902,12 @@ impl ServiceLedger {
                     };
                     let excused = traces.is_some_and(|tr| tr.context)
                         && !req.fit_proven
-                        && crate::config::params::safe_prompt_len(req.tier, req.max_tokens).is_some_and(|safe| req.prompt_len > safe);
+                        && crate::config::params::safe_prompt_len(
+                            req.tier,
+                            req.max_tokens,
+                            lineup_from(self.h18_activation_daa, req.accepted_daa),
+                        )
+                        .is_some_and(|safe| req.prompt_len > safe);
                     self.drop_draw_candidates(&rh, &late);
                     if let Some(tr) = traces {
                         self.close_or_hold_draw(&rh, &tr.chain_hash, &awaiting, warmup, &mut outcome);
@@ -1751,6 +1993,7 @@ impl ServiceLedger {
                         // as the live path, so an early answer and a late one are worth the same.
                         let req_tier = req.tier;
                         let req_max_tokens = req.max_tokens;
+                        let req_lineup = lineup_from(self.h18_activation_daa, req.accepted_daa);
                         let audit_rule = traces.is_some_and(|tr| (tr.tier)(req_tier, req.accepted_daa).is_some_and(|rules| rules.audit_all));
                         let early = std::mem::take(&mut self.pending.get_mut(&rh).unwrap().early_responders);
                         let mut drawable: Vec<Hash> = Vec::new();
@@ -1779,7 +2022,11 @@ impl ServiceLedger {
                                     }
                                 }
                             }
-                            if member && self.early_shapes.get(&(rh, *key)).is_some_and(|s| crate::config::params::prompt_fits_floor(req_tier, s.n_prompt, req_max_tokens)) {
+                            if member
+                                && self.early_shapes.get(&(rh, *key)).is_some_and(|s| {
+                                    crate::config::params::prompt_fits_floor(req_tier, s.n_prompt, req_max_tokens, req_lineup)
+                                })
+                            {
                                 fit = true;
                             }
                         }
@@ -1871,6 +2118,7 @@ impl ServiceLedger {
     ) {
         let mut audited: std::collections::HashSet<([u8; 32], Hash)> =
             if tr.sanction { self.trace_audits.values().map(|a| (a.request_hash, a.responder)).collect() } else { Default::default() };
+        let h18_now = self.lineup_at(daa) == Lineup::H18;
         for ev in tr.responses.iter().chain(parked) {
             if self.trace_audits.contains_key(&ev.response_txid)
                 || self.trace_roots.contains_key(&ev.response_txid)
@@ -1895,7 +2143,10 @@ impl ServiceLedger {
                 deadline_daa: 0,
                 pieces: 0,
                 attn: None,
+                trace_parts: 0,
+                sel_parts: 0,
                 chain_start: 0,
+                answer_root: ev.tokens_root.filter(|_| h18_now),
             };
             self.resolve_trace_audit(&mut a, tr.one_miss);
             self.trace_audits.insert(ev.response_txid, a);
@@ -1926,7 +2177,8 @@ impl ServiceLedger {
             if rules.as_ref().is_some_and(|r| r.audit_all || keryx_verifiable_inference::draw::audited(&seed)) {
                 let prompt = if rules.as_ref().is_some_and(|r| r.attention) { attn_first_prompt_daa(a.n_prompt) } else { 0 };
                 let own = daa + service_window_daa_at(a.tier, a.max_tokens, self.v2_at(daa)) + prompt;
-                let work = OPEN_AUDIT_WORK_PASSES * service_work_daa(a.tier, a.n_prompt, a.n_pos.saturating_sub(a.n_prompt));
+                let work = OPEN_AUDIT_WORK_PASSES
+                    * service_work_daa(a.tier, a.n_prompt, a.n_pos.saturating_sub(a.n_prompt), self.lineup_at(a.accepted_daa));
                 let start = chain_end.get(&a.escrow_pubkey).map_or(own, |&end| own.max(end + work));
                 self.trace_roots.insert(txid, daa);
                 if tr.sanction {
@@ -1988,6 +2240,15 @@ impl ServiceLedger {
             if piece & required == 0 || a.pieces & piece != 0 {
                 continue;
             }
+            let is_part = piece == PIECE_TRACE && is_chain_part(&op.body);
+            let part_bits = if is_part { chain_part_bits(&op.body) } else { None };
+            if is_part && (!rules.as_ref().is_some_and(|r| r.chain_parts) || part_bits.is_some_and(|b| a.trace_parts & b != 0)) {
+                continue;
+            }
+            let sel_bits = if piece == PIECE_SEL { sel_part_bits(&op.body) } else { None };
+            if sel_bits.is_some_and(|b| a.sel_parts & b != 0 || !rules.as_ref().is_some_and(|r| r.chain_parts)) {
+                continue;
+            }
             if piece == PIECE_ATTN
                 && let Some(path) = keryx_verifiable_inference::opening::attn_path(&op.body)
                 && Some(&path[..]) != a.attn.as_ref().map_or(Some(&[][..]), AttnProgress::awaited)
@@ -2004,6 +2265,12 @@ impl ServiceLedger {
                 }),
                 Some(r) if piece == PIECE_RECUR => recur_opening_valid(r, &a, &seed, &op.response_txid, &op.body),
                 Some(r) if piece == PIECE_RESID => resid_opening_valid(r, &a, &seed, &op.response_txid, &op.body),
+                Some(r) if piece == PIECE_DECISION => decision_opening_valid(r, &a, &seed, &op.response_txid, &op.body),
+                Some(r) if piece == PIECE_SEL => sel_opening_valid(r, &a, &seed, &op.response_txid, &op.body),
+                Some(r) if piece == PIECE_COMP => comp_opening_valid(r, &a, &seed, &op.response_txid, &op.body),
+                Some(r) if piece == PIECE_ENGRAM => engram_opening_valid(r, &a, &seed, &op.response_txid, &op.body),
+                Some(_) if is_part && part_bits.is_none() => Err("trace part indices"),
+                Some(r) if is_part => trace_part_valid(r, &a, &seed, &op.response_txid, &op.body),
                 Some(r) => trace_opening_valid(r, &a, &seed, &op.response_txid, &op.body),
                 None => Err("no rules"),
             };
@@ -2015,6 +2282,22 @@ impl ServiceLedger {
                 if tr.sanction {
                     a.deadline_daa = a.deadline_daa.min(a.accepted_daa + AUDIT_SPAN_DAA);
                 }
+                self.trace_audits.insert(op.response_txid, a);
+                continue;
+            }
+            if let Some(bits) = part_bits
+                && verdict.is_ok()
+                && (a.trace_parts | bits) != TRACE_PARTS_ALL
+            {
+                a.trace_parts |= bits;
+                self.trace_audits.insert(op.response_txid, a);
+                continue;
+            }
+            if let Some(bits) = sel_bits
+                && verdict.is_ok()
+                && (a.sel_parts | bits) != SEL_PARTS_ALL
+            {
+                a.sel_parts |= bits;
                 self.trace_audits.insert(op.response_txid, a);
                 continue;
             }
@@ -2203,6 +2486,16 @@ impl ServiceLedger {
 
     /// Path of the attention phase a drawn response awaits; `None` while a child is still to
     /// draw or when no attention opening is awaited.
+    /// Stage-2 trace parts already proven of a drawn audit whose trace piece is still owed.
+    pub fn awaited_trace_parts(&self, response_txid: &[u8; 32]) -> Option<u8> {
+        self.trace_audits.get(response_txid).filter(|a| a.seed.is_some() && a.pieces & PIECE_TRACE == 0).map(|a| a.trace_parts)
+    }
+
+    /// Selection halves already proven of a drawn audit whose selection piece is still owed.
+    pub fn awaited_sel_parts(&self, response_txid: &[u8; 32]) -> Option<u8> {
+        self.trace_audits.get(response_txid).filter(|a| a.seed.is_some() && a.pieces & PIECE_SEL == 0).map(|a| a.sel_parts)
+    }
+
     pub fn awaited_attention_path(&self, response_txid: &[u8; 32]) -> Option<Vec<u64>> {
         let a = self.trace_audits.get(response_txid).filter(|a| a.seed.is_some() && a.pieces & PIECE_ATTN == 0)?;
         match &a.attn {
@@ -2272,6 +2565,16 @@ impl ServiceLedger {
         self.reward_routing_daa = Some(daa);
     }
 
+    /// Installs the H18 lineup activation daa.
+    pub fn set_h18_activation(&mut self, daa: u64) {
+        self.h18_activation_daa = Some(daa);
+    }
+
+    /// Lineup of a request accepted at `accepted_daa`.
+    fn lineup_at(&self, accepted_daa: u64) -> Lineup {
+        lineup_from(self.h18_activation_daa, accepted_daa)
+    }
+
     /// Awards `rh` to `identity` if the request is routed, unawarded, and carries a reward.
     /// A warmup fold sets the winner without emitting — the reward row is already persisted.
     fn maybe_award(&mut self, rh: &[u8; 32], identity: Hash, warmup: bool, outcome: &mut FoldOutcome) {
@@ -2293,6 +2596,7 @@ impl ServiceLedger {
     /// Credits `served` on the reward of `rh`. An open draw takes them as candidates until it
     /// closes; otherwise the first credit opens a draw under the draw rule, or wins outright.
     fn credit_reward(&mut self, rh: &[u8; 32], served: &[Hash], daa: u64, draw_rule: bool, warmup: bool, outcome: &mut FoldOutcome) {
+        let h18 = self.h18_activation_daa;
         let Some(&first) = served.first() else { return };
         let Some(routed_from) = self.reward_routing_daa else { return };
         let Some(req) = self.pending.get_mut(rh) else { return };
@@ -2310,7 +2614,7 @@ impl ServiceLedger {
             return;
         }
         if draw_rule {
-            let close_daa = daa + reward_draw_window_daa(req.tier, req.prompt_len, req.max_tokens);
+            let close_daa = daa + reward_draw_window_daa(req.tier, req.prompt_len, req.max_tokens, lineup_from(h18, req.accepted_daa));
             req.draw = Some(RewardDraw { open_daa: daa, close_daa, candidates: served.iter().map(|id| (*id, daa)).collect() });
             return;
         }
@@ -2396,7 +2700,7 @@ impl ServiceLedger {
     /// up to [`AUDIT_SPAN_DAA`] after each one's acceptance.
     fn push_open_audits(&mut self, armed: &TraceAudit, daa: u64) {
         let generated = armed.n_pos.saturating_sub(armed.n_prompt).min(armed.max_tokens);
-        let push = AUDIT_QUEUE_PASSES * service_work_daa(armed.tier, armed.n_prompt, generated);
+        let push = AUDIT_QUEUE_PASSES * service_work_daa(armed.tier, armed.n_prompt, generated, self.lineup_at(armed.accepted_daa));
         for o in self.trace_audits.values_mut() {
             if o.escrow_pubkey == armed.escrow_pubkey && o.seed.is_some() && o.deadline_daa >= daa {
                 o.deadline_daa = o.deadline_daa.saturating_add(push).min(o.accepted_daa + AUDIT_SPAN_DAA).max(o.deadline_daa);
@@ -2419,18 +2723,21 @@ impl ServiceLedger {
                     .filter(|(h, j)| {
                         *h != rh && j.audit.as_ref().is_some_and(|ja| ja.cohort.binary_search(m).is_ok() && !ja.responded.contains(m))
                     })
-                    .map(|(_, j)| j.reference_work())
+                    .map(|(_, j)| j.reference_work(self.lineup_at(j.accepted_daa)))
                     .collect();
                 let audits: u64 = self
                     .trace_audits
                     .values()
                     .filter(|a| a.identities.contains(m))
-                    .map(|a| OPEN_AUDIT_WORK_PASSES * service_work_daa(a.tier, a.n_prompt, a.n_pos.saturating_sub(a.n_prompt)))
+                    .map(|a| {
+                        OPEN_AUDIT_WORK_PASSES
+                            * service_work_daa(a.tier, a.n_prompt, a.n_pos.saturating_sub(a.n_prompt), self.lineup_at(a.accepted_daa))
+                    })
                     .sum();
                 (ahead.iter().sum::<u64>() + audits, ahead.len() > SERVICE_QUEUE_CAP)
             })
             .collect();
-        let own = service_window_daa_v3(req.tier, req.prompt_len, req.max_tokens);
+        let own = service_window_daa_v3(req.tier, req.prompt_len, req.max_tokens, self.lineup_at(req.accepted_daa));
         let horizon_end = req.accepted_daa + SERVICE_LEDGER_HORIZON_DAA - 2;
         let end = (daa + own + queue.iter().map(|(q, _)| *q).max().unwrap_or(0)).min(horizon_end);
         let audit = self.pending.get_mut(rh).unwrap().audit.as_mut().unwrap();
@@ -2558,6 +2865,8 @@ pub struct ServiceLedgerSnapshot {
     early_traces: std::collections::BTreeMap<([u8; 32], Hash), EarlyTrace>,
     trace_roots: std::collections::BTreeMap<[u8; 32], u64>,
     held_draws: std::collections::BTreeMap<[u8; 32], HeldDraw>,
+    /// Tier reserve state after the snapshot block, once the reserve rule applies.
+    pub tier_reserve: Option<crate::coinbase::TierReserve>,
 }
 
 const SNAPSHOT_ENCODING_VERSION: u8 = 1;
@@ -2604,6 +2913,20 @@ const SNAPSHOT_ENCODING_VERSION_EARLY: u8 = 12;
 /// Sections of version 12 (possibly empty) followed by the chain deadlines of the drawn audits
 /// (`[n: u32] n × [response_txid: 32] [chain_start: u64]`, key order).
 const SNAPSHOT_ENCODING_VERSION_CHAIN: u8 = 13;
+/// Sections of version 13 (possibly empty) followed by the tier reserve after the snapshot block
+/// (`[reserve: u64]`).
+const SNAPSHOT_ENCODING_VERSION_RESERVE: u8 = 14;
+/// Sections of version 14 followed by the kept `tokens_root` of the trace audits
+/// (`[n: u32] n × [response_txid: 32] [root: 32]`, key order) and of the early traces
+/// (`[m: u32] m × [request_hash: 32] [responder: 32] [root: 32]`, key order), not both empty.
+const SNAPSHOT_ENCODING_VERSION_ANSWER: u8 = 15;
+/// Sections of version 15 (the answer section possibly empty) followed by the stage-2 trace parts
+/// already proven of the drawn audits (`[n: u32] n × [response_txid: 32] [parts: u8]`, key order),
+/// not empty.
+const SNAPSHOT_ENCODING_VERSION_PARTS: u8 = 16;
+/// Version 16 with the selection halves already proven after each entry's trace parts
+/// (`[n: u32] n × [response_txid: 32] [parts: u8] [selection halves: u8]`).
+const SNAPSHOT_ENCODING_VERSION_SEL_PARTS: u8 = 17;
 /// Children an attention phase may commit.
 const MAX_ATTN_CHILDREN: u64 = 1 << 16;
 
@@ -2691,7 +3014,20 @@ impl ServiceLedgerSnapshot {
         let halves: Vec<(&[u8; 32], u8)> = self.trace_audits.iter().filter(|(_, a)| a.pieces != 0).map(|(k, a)| (k, a.pieces)).collect();
         let phased: Vec<(&[u8; 32], &AttnProgress)> = self.trace_audits.iter().filter_map(|(k, a)| a.attn.as_ref().map(|p| (k, p))).collect();
         let chained: Vec<(&[u8; 32], u64)> = self.trace_audits.iter().filter(|(_, a)| a.chain_start != 0).map(|(k, a)| (k, a.chain_start)).collect();
-        let version = if !chained.is_empty() {
+        let answered: Vec<(&[u8; 32], &[u8; 32])> = self.trace_audits.iter().filter_map(|(k, a)| a.answer_root.as_ref().map(|r| (k, r))).collect();
+        let early_answered: Vec<(&([u8; 32], Hash), &[u8; 32])> =
+            self.early_traces.iter().filter_map(|(k, t)| t.answer_root.as_ref().map(|r| (k, r))).collect();
+        let parted: Vec<(&[u8; 32], u8, u8)> =
+            self.trace_audits.iter().filter(|(_, a)| a.trace_parts != 0 || a.sel_parts != 0).map(|(k, a)| (k, a.trace_parts, a.sel_parts)).collect();
+        let version = if parted.iter().any(|&(_, _, sel)| sel != 0) {
+            SNAPSHOT_ENCODING_VERSION_SEL_PARTS
+        } else if !parted.is_empty() {
+            SNAPSHOT_ENCODING_VERSION_PARTS
+        } else if !answered.is_empty() || !early_answered.is_empty() {
+            SNAPSHOT_ENCODING_VERSION_ANSWER
+        } else if self.tier_reserve.is_some() {
+            SNAPSHOT_ENCODING_VERSION_RESERVE
+        } else if !chained.is_empty() {
             SNAPSHOT_ENCODING_VERSION_CHAIN
         } else if !self.early_traces.is_empty() {
             SNAPSHOT_ENCODING_VERSION_EARLY
@@ -2948,6 +3284,34 @@ impl ServiceLedgerSnapshot {
                 out.extend_from_slice(&start.to_le_bytes());
             }
         }
+        if version >= SNAPSHOT_ENCODING_VERSION_RESERVE {
+            let reserve = self.tier_reserve.unwrap_or_default();
+            out.extend_from_slice(&reserve.reserve.to_le_bytes());
+            out.extend_from_slice(&reserve.ask_average.to_le_bytes());
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_ANSWER {
+            out.extend_from_slice(&(answered.len() as u32).to_le_bytes());
+            for (txid, root) in answered {
+                out.extend_from_slice(txid);
+                out.extend_from_slice(root);
+            }
+            out.extend_from_slice(&(early_answered.len() as u32).to_le_bytes());
+            for ((rh, key), root) in early_answered {
+                out.extend_from_slice(rh);
+                out.extend_from_slice(&key.as_bytes());
+                out.extend_from_slice(root);
+            }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_PARTS {
+            out.extend_from_slice(&(parted.len() as u32).to_le_bytes());
+            for (txid, parts, sel) in parted {
+                out.extend_from_slice(txid);
+                out.push(parts);
+                if version >= SNAPSHOT_ENCODING_VERSION_SEL_PARTS {
+                    out.push(sel);
+                }
+            }
+        }
         out
     }
 
@@ -2969,6 +3333,10 @@ impl ServiceLedgerSnapshot {
                 | SNAPSHOT_ENCODING_VERSION_HELD
                 | SNAPSHOT_ENCODING_VERSION_EARLY
                 | SNAPSHOT_ENCODING_VERSION_CHAIN
+                | SNAPSHOT_ENCODING_VERSION_RESERVE
+                | SNAPSHOT_ENCODING_VERSION_ANSWER
+                | SNAPSHOT_ENCODING_VERSION_PARTS
+                | SNAPSHOT_ENCODING_VERSION_SEL_PARTS
         ) {
             return Err("unsupported snapshot encoding".into());
         }
@@ -3132,7 +3500,10 @@ impl ServiceLedgerSnapshot {
                     deadline_daa: 0,
                     pieces: 0,
                     attn: None,
+                    trace_parts: 0,
+                    sel_parts: 0,
                     chain_start: 0,
+                    answer_root: None,
                 };
                 match r.u8()? {
                     0 => {}
@@ -3331,6 +3702,7 @@ impl ServiceLedgerSnapshot {
                         1 => true,
                         _ => return Err("malformed early trace".into()),
                     },
+                    answer_root: None,
                 };
                 if snap.early_traces.insert((rh, key), t).is_some() {
                     return Err("malformed early trace section".into());
@@ -3339,7 +3711,7 @@ impl ServiceLedgerSnapshot {
         }
         if version >= SNAPSHOT_ENCODING_VERSION_CHAIN {
             let n = r.u32()?;
-            if n == 0 {
+            if n == 0 && version == SNAPSHOT_ENCODING_VERSION_CHAIN {
                 return Err("empty chain section".into());
             }
             for _ in 0..n {
@@ -3348,6 +3720,61 @@ impl ServiceLedgerSnapshot {
                 match snap.trace_audits.get_mut(&txid) {
                     Some(a) if a.seed.is_some() && a.chain_start == 0 && start != 0 => a.chain_start = start,
                     _ => return Err("malformed chain section".into()),
+                }
+            }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_RESERVE {
+            let reserve = r.u64()?;
+            snap.tier_reserve = Some(crate::coinbase::TierReserve { reserve, ask_average: r.u64()? });
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_ANSWER {
+            let n = r.u32()?;
+            for _ in 0..n {
+                let txid = r.key()?;
+                let root = r.key()?;
+                match snap.trace_audits.get_mut(&txid) {
+                    Some(a) if a.answer_root.is_none() => a.answer_root = Some(root),
+                    _ => return Err("malformed answer section".into()),
+                }
+            }
+            let m = r.u32()?;
+            if n == 0 && m == 0 && version == SNAPSHOT_ENCODING_VERSION_ANSWER {
+                return Err("empty answer section".into());
+            }
+            for _ in 0..m {
+                let rh = r.key()?;
+                let key = r.hash()?;
+                let root = r.key()?;
+                match snap.early_traces.get_mut(&(rh, key)) {
+                    Some(t) if t.answer_root.is_none() => t.answer_root = Some(root),
+                    _ => return Err("malformed answer section".into()),
+                }
+            }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_PARTS {
+            let n = r.u32()?;
+            if n == 0 {
+                return Err("empty trace parts section".into());
+            }
+            for _ in 0..n {
+                let txid = r.key()?;
+                let parts = r.u8()?;
+                let sel = if version >= SNAPSHOT_ENCODING_VERSION_SEL_PARTS { r.u8()? } else { 0 };
+                match snap.trace_audits.get_mut(&txid) {
+                    Some(a)
+                        if a.seed.is_some()
+                            && a.trace_parts == 0
+                            && a.sel_parts == 0
+                            && (parts != 0 || sel != 0)
+                            && parts < TRACE_PARTS_ALL
+                            && (parts == 0 || a.pieces & PIECE_TRACE == 0)
+                            && sel < SEL_PARTS_ALL
+                            && (sel == 0 || a.pieces & PIECE_SEL == 0) =>
+                    {
+                        a.trace_parts = parts;
+                        a.sel_parts = sel;
+                    }
+                    _ => return Err("malformed trace parts section".into()),
                 }
             }
         }
@@ -3616,6 +4043,7 @@ impl ServiceLedger {
             early_traces: self.early_traces.clone(),
             trace_roots: self.trace_roots.clone(),
             held_draws: self.held_draws.clone(),
+            tier_reserve: None,
         }
     }
 
@@ -3640,6 +4068,26 @@ impl ServiceLedger {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn snapshot_carries_the_tier_reserve_only_when_set() {
+        let empty = super::ServiceLedger::default().snapshot();
+        let bytes = empty.to_bytes();
+        assert_eq!(bytes[0], super::SNAPSHOT_ENCODING_VERSION, "no reserve keeps the historical encoding");
+        let reserved = super::ServiceLedgerSnapshot {
+            tier_reserve: Some(crate::coinbase::TierReserve { reserve: 9_000_000_000_000, ask_average: 5 }),
+            ..empty.clone()
+        };
+        let rbytes = reserved.to_bytes();
+        assert_eq!(rbytes[0], super::SNAPSHOT_ENCODING_VERSION_RESERVE);
+        assert_eq!(super::ServiceLedgerSnapshot::from_bytes(&rbytes).unwrap(), reserved);
+        assert_ne!(super::ServiceLedgerSnapshot::hash_of_bytes(&rbytes), super::ServiceLedgerSnapshot::hash_of_bytes(&bytes));
+        assert_eq!(super::ServiceLedgerSnapshot::from_bytes(&bytes).unwrap().tier_reserve, None);
+        // A v13 snapshot with an empty chain section stays rejected.
+        let mut v13 = rbytes[..rbytes.len() - 16].to_vec();
+        v13[0] = super::SNAPSHOT_ENCODING_VERSION_CHAIN;
+        assert!(super::ServiceLedgerSnapshot::from_bytes(&v13).is_err());
+    }
 
     #[test]
     fn snapshot_encodes_private_recipients_in_a_versioned_trailer() {
@@ -3823,6 +4271,27 @@ mod tests {
 
     // Identity == escrow key in most tests; the delegation mapping itself is covered by
     // `response_credits_the_delegating_identity`.
+    #[test]
+    fn requests_of_a_replaced_tier_are_dropped_at_the_gate_without_strikes() {
+        let mut ledger = ServiceLedger::default();
+        ledger.set_h18_activation(200);
+        let a = Hash::from_bytes([1u8; 32]);
+        let (r0, r2) = ([0x10u8; 32], [0x12u8; 32]);
+        ledger.on_chain_block(100, &[(r0, 0, 64), (r2, 2, 64)], &[], &[], |_| true, cohort_of(&[a]));
+        ledger.on_chain_block(101, &[], &[], &[], |_| true, cohort_of(&[a]));
+        assert_eq!(ledger.pending_len(), 2);
+        assert!(ledger.pending.values().all(|r| r.audit.is_some()));
+        let out = ledger.on_chain_block(201, &[], &[], &[], |_| true, cohort_of(&[a]));
+        assert!(out.misses.is_empty());
+        assert_eq!(ledger.pending_len(), 0);
+
+        let mut ledger = ServiceLedger::default();
+        ledger.set_h18_activation(200);
+        ledger.on_chain_block(201, &[(r0, 0, 64)], &[], &[], |_| true, cohort_of(&[a]));
+        ledger.on_chain_block(202, &[], &[], &[], |_| true, cohort_of(&[a]));
+        assert_eq!(ledger.pending_len(), 1);
+    }
+
     fn cohort_of(set: &[Hash]) -> impl FnMut(u8) -> Vec<(Hash, Hash)> + '_ {
         move |_tier| set.iter().map(|m| (*m, *m)).collect()
     }
@@ -4883,8 +5352,9 @@ mod tests {
 
     mod traces {
         use super::super::{ServiceLedger, ServiceLedgerSnapshot, TraceInputs, TraceOpeningEvent, TraceResponseEvent, trace_seed};
-        use keryx_hashes::Hash;
+        use crate::config::params::Lineup;
         use crate::config::params::TraceRules;
+        use keryx_hashes::Hash;
         use keryx_verifiable_inference::{
             draw,
             testkit::{Model, Response},
@@ -5012,6 +5482,8 @@ mod tests {
                         chain: None,
                         audit_all: self.audit_all,
                         attention: self.attention,
+                        decision: None,
+                        chain_parts: false,
                     })
                 };
                 let lens = [(RH, self.shape.map_or(0, |(p, _)| p))];
@@ -5076,6 +5548,7 @@ mod tests {
                     answer_len: self.shape.map_or(0, |(_, a)| a),
                     stage: 1,
                     tokens: false,
+                    tokens_root: None,
                 };
                 (r, ev)
             }
@@ -5478,11 +5951,41 @@ mod tests {
             use crate::collateral::{PIECE_ATTN, PIECE_RECUR, PIECE_RESID, PIECE_TRACE, required_pieces};
             use crate::config::params::trace_rules;
             assert_eq!(required_pieces(None), PIECE_TRACE);
-            assert_eq!(required_pieces(trace_rules(1, true, true, false, false).as_ref()), PIECE_TRACE);
-            assert_eq!(required_pieces(trace_rules(1, true, true, true, false).as_ref()), PIECE_TRACE | PIECE_RESID);
-            assert_eq!(required_pieces(trace_rules(1, true, true, true, true).as_ref()), PIECE_TRACE | PIECE_ATTN | PIECE_RESID);
-            assert_eq!(required_pieces(trace_rules(0, true, true, true, true).as_ref()), PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID);
-            assert_eq!(required_pieces(trace_rules(4, true, true, true, true).as_ref()), PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID);
+            assert_eq!(required_pieces(trace_rules(1, true, true, false, false, Lineup::H14).as_ref()), PIECE_TRACE);
+            assert_eq!(required_pieces(trace_rules(1, true, true, true, false, Lineup::H14).as_ref()), PIECE_TRACE | PIECE_RESID);
+            assert_eq!(
+                required_pieces(trace_rules(1, true, true, true, true, Lineup::H14).as_ref()),
+                PIECE_TRACE | PIECE_ATTN | PIECE_RESID
+            );
+            assert_eq!(
+                required_pieces(trace_rules(0, true, true, true, true, Lineup::H14).as_ref()),
+                PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID
+            );
+            assert_eq!(
+                required_pieces(trace_rules(4, true, true, true, true, Lineup::H14).as_ref()),
+                PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID
+            );            assert_eq!(
+                required_pieces(trace_rules(0, true, true, true, true, Lineup::H18).as_ref()),
+                PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID | crate::collateral::PIECE_DECISION
+            );
+            assert_eq!(
+                required_pieces(trace_rules(1, true, true, true, true, Lineup::H18).as_ref()),
+                PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID | crate::collateral::PIECE_DECISION
+            );
+            let mut sparse = trace_rules(1, true, true, true, true, Lineup::H18).unwrap();
+            sparse.decision = None;
+            sparse.chain.as_mut().unwrap().n_sel = 1;
+            assert_eq!(required_pieces(Some(&sparse)), PIECE_TRACE | PIECE_ATTN | PIECE_RECUR | PIECE_RESID | crate::collateral::PIECE_SEL);
+            sparse.chain.as_mut().unwrap().n_comp = 4;
+            assert_eq!(required_pieces(Some(&sparse)) & crate::collateral::PIECE_COMP, crate::collateral::PIECE_COMP);
+            sparse.chain.as_mut().unwrap().n_engram = 2;
+            assert_eq!(required_pieces(Some(&sparse)) & crate::collateral::PIECE_ENGRAM, crate::collateral::PIECE_ENGRAM);
+            let eng = keryx_verifiable_inference::opening::EngramOpening::default().encode();
+            assert_eq!(crate::collateral::opening_body_piece(&eng), crate::collateral::PIECE_ENGRAM);
+            let comp = keryx_verifiable_inference::opening::CompOpeningPoint::default().encode();
+            assert_eq!(crate::collateral::opening_body_piece(&comp), crate::collateral::PIECE_COMP);
+            let body = keryx_verifiable_inference::opening::SelOpeningPoint::default().encode();
+            assert_eq!(crate::collateral::opening_body_piece(&body), crate::collateral::PIECE_SEL);
         }
 
         #[test]
@@ -5507,7 +6010,10 @@ mod tests {
                 deadline_daa: 0,
                 pieces: 0,
                 attn: None,
+                trace_parts: 0,
+                sel_parts: 0,
                 chain_start: 0,
+                answer_root: None,
             };
             let resid = ResidPoint {
                 n_ubatch: 1,
@@ -5532,7 +6038,10 @@ mod tests {
                 }
                 .encode()
             };
-            let (with, without) = (trace_rules(1, true, true, true, true).unwrap(), trace_rules(1, true, true, true, false).unwrap());
+            let (with, without) = (
+                trace_rules(1, true, true, true, true, Lineup::H14).unwrap(),
+                trace_rules(1, true, true, true, false, Lineup::H14).unwrap(),
+            );
             let check = |r, roots| trace_opening_valid(r, &audit, &[9; 32], &TXID, &body(roots, None));
             assert_eq!(check(&with, None), Err("sequence root missing"));
             assert_eq!(check(&with, Some(([0x12; 32], seq_root))), Err("trace root split"));
@@ -5571,6 +6080,7 @@ mod tests {
             tier: keryx_verifiable_inference::chainkit::Tier,
             trace: keryx_verifiable_inference::chainkit::Trace,
             seed: [u8; 32],
+            parts: bool,
         }
 
         impl Stage2 {
@@ -5591,8 +6101,9 @@ mod tests {
                     answer_len: 0,
                     stage: STAGE_CHAIN,
                     tokens: true,
+                    tokens_root: None,
                 };
-                let mut run = Self { ledger: ServiceLedger::default(), tier, trace, seed: [0; 32] };
+                let mut run = Self { ledger: ServiceLedger::default(), tier, trace, seed: [0; 32], parts: false };
                 let h0 = Hash::from_bytes([0u8; 32]);
                 assert!(run.fold(100, h0, &[], &[]).0.is_empty());
                 assert!(run.fold(102, h0, &[ev], &[]).0.is_empty());
@@ -5609,6 +6120,8 @@ mod tests {
                     chain: Some(self.tier.chain_ctx()),
                     audit_all: true,
                     attention: false,
+                    decision: None,
+                    chain_parts: self.parts,
                 };
                 let tier = |t: u8, _at: u64| (t == 0).then(|| rules.clone());
                 let lens = [(RH, 0)];
@@ -5649,6 +6162,43 @@ mod tests {
                 Opening { response_txid: TXID, points, prefix, experts: vec![None; links.len()], links, resid: None, roots: None }.encode()
             }
 
+            /// Trace piece in two parts: point 0, then point 1 with the prefix point.
+            fn part_bodies(&self, tamper: bool) -> [Vec<u8>; 2] {
+                use keryx_verifiable_inference::opening::{ChainPart, PartPoint};
+                let point = |i: u32| {
+                    let (mut p, tok, link) = self.tier.open_point(&self.trace, &self.seed, i);
+                    if tamper && i == 1 {
+                        p.x[0] ^= 1;
+                    }
+                    PartPoint { index: i as u8, half: keryx_verifiable_inference::opening::HALF_WHOLE, point: p, tok, link, experts: None }
+                };
+                let prefix = Some(self.tier.open_prefix(&self.trace, &self.seed, 0));
+                let a = ChainPart { response_txid: TXID, roots: None, points: vec![point(0)], prefix: None };
+                let b = ChainPart { response_txid: TXID, roots: None, points: vec![point(1)], prefix };
+                [a.encode(), b.encode()]
+            }
+
+            /// Trace piece in three parts: point 0 whole, the weight rows of point 1, then the link
+            /// of point 1 with the prefix point.
+            fn half_bodies(&self, tamper_link: bool) -> [Vec<u8>; 3] {
+                use keryx_verifiable_inference::opening::{ChainPart, LinkOpening, PartPoint, Point, HALF_LINK, HALF_PRODUCT, HALF_WHOLE};
+                let (p0, tok0, link0) = self.tier.open_point(&self.trace, &self.seed, 0);
+                let (p1, tok1, link1) = self.tier.open_point(&self.trace, &self.seed, 1);
+                let mut input = Point { rows: Vec::new(), bias: None, ..p1.clone() };
+                if tamper_link {
+                    input.x[0] ^= 1;
+                }
+                let part = |points: Vec<PartPoint>, prefix| ChainPart { response_txid: TXID, roots: None, points, prefix }.encode();
+                [
+                    part(vec![PartPoint { index: 0, half: HALF_WHOLE, point: p0, tok: tok0, link: link0, experts: None }], None),
+                    part(vec![PartPoint { index: 1, half: HALF_PRODUCT, point: p1, tok: tok1, link: LinkOpening::None, experts: None }], None),
+                    part(
+                        vec![PartPoint { index: 1, half: HALF_LINK, point: input, tok: tok1, link: link1, experts: None }],
+                        Some(self.tier.open_prefix(&self.trace, &self.seed, 0)),
+                    ),
+                ]
+            }
+
             fn resid_body(&self, tamper: bool) -> Vec<u8> {
                 let mut r = self.tier.open_resid_piece(&self.trace, &self.seed);
                 r.response_txid = TXID;
@@ -5682,6 +6232,128 @@ mod tests {
             assert_eq!(run.pieces(), Some(PIECE_TRACE));
             let (misses, verdicts) = run.fold(204, h, &[], &[opening(ESCROW_PK, run.resid_body(false))]);
             assert!(misses.is_empty() && verdicts == vec![None]);
+            assert!(run.ledger.trace_audits.is_empty());
+        }
+
+        #[test]
+        fn a_stage2_trace_piece_in_parts_closes_the_audit_in_any_order() {
+            use crate::collateral::{PIECE_RESID, PIECE_TRACE};
+            let h = Hash::from_bytes([3u8; 32]);
+            for order in [[0usize, 1], [1, 0]] {
+                let mut run = Stage2::drawn();
+                run.parts = true;
+                let parts = run.part_bodies(false);
+                let (misses, verdicts) = run.fold(203, h, &[], &[opening(ESCROW_PK, parts[order[0]].clone())]);
+                assert!(misses.is_empty() && verdicts.is_empty());
+                assert_eq!(run.pieces(), Some(0));
+                let (misses, verdicts) = run.fold(204, h, &[], &[opening(ESCROW_PK, parts[order[0]].clone())]);
+                assert!(misses.is_empty() && verdicts.is_empty(), "a repeated part is ignored");
+                let (misses, verdicts) = run.fold(205, h, &[], &[opening(ESCROW_PK, parts[order[1]].clone())]);
+                assert!(misses.is_empty() && verdicts.is_empty());
+                assert_eq!(run.pieces(), Some(PIECE_TRACE));
+                let (misses, verdicts) = run.fold(206, h, &[], &[opening(ESCROW_PK, run.resid_body(false))]);
+                assert!(misses.is_empty(), "{misses:?}");
+                assert_eq!(verdicts, vec![None]);
+                assert!(run.ledger.trace_audits.is_empty());
+            }
+
+            let mut run = Stage2::drawn();
+            run.parts = true;
+            assert!(run.fold(203, h, &[], &[opening(ESCROW_PK, run.resid_body(false))]).0.is_empty());
+            assert_eq!(run.pieces(), Some(PIECE_RESID));
+            let parts = run.part_bodies(false);
+            let (misses, verdicts) = run.fold(204, h, &[], &[opening(ESCROW_PK, parts[0].clone()), opening(ESCROW_PK, parts[1].clone())]);
+            assert!(misses.is_empty() && verdicts == vec![None]);
+            assert!(run.ledger.trace_audits.is_empty());
+        }
+
+        #[test]
+        fn a_point_in_two_halves_closes_the_trace_piece_and_a_forged_half_strikes() {
+            use crate::collateral::PIECE_TRACE;
+            let h = Hash::from_bytes([3u8; 32]);
+            let mut run = Stage2::drawn();
+            run.parts = true;
+            let parts = run.half_bodies(false);
+            for (k, b) in [2usize, 0, 1].into_iter().enumerate() {
+                let (misses, verdicts) = run.fold(203 + k as u64, h, &[], &[opening(ESCROW_PK, parts[b].clone())]);
+                assert!(misses.is_empty() && verdicts.is_empty(), "part {b}: {verdicts:?}");
+            }
+            assert_eq!(run.pieces(), Some(PIECE_TRACE));
+
+            let mut run = Stage2::drawn();
+            run.parts = true;
+            let parts = run.half_bodies(true);
+            assert!(run.fold(203, h, &[], &[opening(ESCROW_PK, parts[1].clone())]).0.is_empty());
+            let (misses, verdicts) = run.fold(204, h, &[], &[opening(ESCROW_PK, parts[2].clone())]);
+            assert_eq!(verdicts, vec![Some("point 1")]);
+            assert_eq!(misses.iter().map(|m| m.0).collect::<Vec<_>>(), vec![miner()]);
+        }
+
+        #[test]
+        fn trace_parts_proven_before_a_snapshot_survive_its_round_trip() {
+            use crate::collateral::{ServiceLedgerSnapshot, PIECE_TRACE};
+            let h = Hash::from_bytes([3u8; 32]);
+            let mut run = Stage2::drawn();
+            run.parts = true;
+            let parts = run.part_bodies(false);
+            assert!(run.fold(203, h, &[], &[opening(ESCROW_PK, parts[0].clone())]).0.is_empty());
+            let bytes = run.ledger.snapshot().to_bytes();
+            let snap = ServiceLedgerSnapshot::from_bytes(&bytes).unwrap();
+            assert_eq!(snap.to_bytes(), bytes);
+            let mut restored = ServiceLedger::default();
+            restored.restore_snapshot(&snap);
+            assert_eq!(restored.trace_audits.get(&TXID).map(|a| a.trace_parts), run.ledger.trace_audits.get(&TXID).map(|a| a.trace_parts));
+            run.ledger = restored;
+            let (misses, verdicts) = run.fold(204, h, &[], &[opening(ESCROW_PK, parts[0].clone())]);
+            assert!(misses.is_empty() && verdicts.is_empty(), "a part proven before the snapshot is still ignored");
+            assert!(run.fold(205, h, &[], &[opening(ESCROW_PK, parts[1].clone())]).0.is_empty());
+            assert_eq!(run.pieces(), Some(PIECE_TRACE));
+
+            let mut bad = bytes.clone();
+            *bad.last_mut().unwrap() = crate::collateral::TRACE_PARTS_ALL;
+            assert!(ServiceLedgerSnapshot::from_bytes(&bad).is_err());
+        }
+
+        #[test]
+        fn selection_halves_proven_before_a_snapshot_survive_its_round_trip() {
+            use crate::collateral::ServiceLedgerSnapshot;
+            let h = Hash::from_bytes([3u8; 32]);
+            let mut run = Stage2::drawn();
+            run.parts = true;
+            let parts = run.part_bodies(false);
+            assert!(run.fold(203, h, &[], &[opening(ESCROW_PK, parts[0].clone())]).0.is_empty());
+            assert_eq!(run.ledger.snapshot().to_bytes()[0], 16);
+            run.ledger.trace_audits.get_mut(&TXID).unwrap().sel_parts = 1;
+            let bytes = run.ledger.snapshot().to_bytes();
+            assert_eq!(bytes[0], 17);
+            let snap = ServiceLedgerSnapshot::from_bytes(&bytes).unwrap();
+            assert_eq!(snap.to_bytes(), bytes);
+            let mut restored = ServiceLedger::default();
+            restored.restore_snapshot(&snap);
+            let a = restored.trace_audits.get(&TXID).unwrap();
+            assert_eq!((a.trace_parts, a.sel_parts), (run.ledger.trace_audits[&TXID].trace_parts, 1));
+            assert_eq!(restored.awaited_sel_parts(&TXID), Some(1));
+            let mut bad = bytes.clone();
+            *bad.last_mut().unwrap() = 3;
+            assert!(ServiceLedgerSnapshot::from_bytes(&bad).is_err());
+        }
+
+        #[test]
+        fn a_trace_part_is_ignored_before_its_rule_and_a_forged_one_strikes() {
+            let h = Hash::from_bytes([3u8; 32]);
+            let mut run = Stage2::drawn();
+            let parts = run.part_bodies(false);
+            let (misses, verdicts) = run.fold(203, h, &[], &[opening(ESCROW_PK, parts[0].clone()), opening(ESCROW_PK, parts[1].clone())]);
+            assert!(misses.is_empty() && verdicts.is_empty());
+            assert_eq!(run.ledger.trace_audits.get(&TXID).map(|a| (a.pieces, a.trace_parts)), Some((0, 0)));
+
+            let mut run = Stage2::drawn();
+            run.parts = true;
+            let parts = run.part_bodies(true);
+            assert!(run.fold(203, h, &[], &[opening(ESCROW_PK, parts[0].clone())]).0.is_empty());
+            let (misses, verdicts) = run.fold(204, h, &[], &[opening(ESCROW_PK, parts[1].clone())]);
+            assert_eq!(verdicts, vec![Some("point 1")]);
+            assert_eq!(misses.iter().map(|m| m.0).collect::<Vec<_>>(), vec![miner()]);
             assert!(run.ledger.trace_audits.is_empty());
         }
 
@@ -5910,7 +6582,8 @@ mod tests {
             assert_eq!(run.ledger.trace_audits.len(), 2);
             let first = run.ledger.trace_audits.values().map(|a| a.deadline_daa).min().unwrap();
             let second = run.ledger.trace_audits.values().max_by_key(|a| a.deadline_daa).unwrap();
-            let work = super::super::OPEN_AUDIT_WORK_PASSES * super::super::service_work_daa(0, second.n_prompt, second.n_pos - second.n_prompt);
+            let work = super::super::OPEN_AUDIT_WORK_PASSES
+                * super::super::service_work_daa(0, second.n_prompt, second.n_pos - second.n_prompt, Lineup::H14);
             let last = second.deadline_daa;
             assert_eq!(last, first + work + super::super::OPENING_BACKLOG_DAA, "the second draw of one key chains behind the first");
             (run, first, last)
@@ -5969,7 +6642,7 @@ mod tests {
             let (_, before, after, second_q) = queued_second_draw(true, ESCROW_PK, |_| {});
             assert_eq!(second_q, second, "the armed audit itself is unchanged by the rule");
             let generated = (second.n_pos - second.n_prompt).min(second.max_tokens);
-            let push = super::super::AUDIT_QUEUE_PASSES * super::super::service_work_daa(0, second.n_prompt, generated);
+            let push = super::super::AUDIT_QUEUE_PASSES * super::super::service_work_daa(0, second.n_prompt, generated, Lineup::H14);
             assert!(push > 0);
             assert_eq!(after, before + push);
         }
@@ -6413,6 +7086,8 @@ mod tests {
                         chain: None,
                         audit_all: true,
                         attention: false,
+                        decision: None,
+                        chain_parts: false,
                     })
                 };
                 let events: Vec<TraceResponseEvent> = answers
@@ -6432,6 +7107,7 @@ mod tests {
                                 answer_len: 0,
                                 stage: 1,
                                 tokens: false,
+                                tokens_root: None,
                             }
                         })
                     })
@@ -6582,12 +7258,12 @@ mod tests {
 
         #[test]
         fn v3_work_matches_the_measured_coefficients() {
-            assert_eq!(service_work_daa(2, 5_000, 2_048), 100 + 1_741);
-            assert_eq!(service_window_daa_v3(2, 5_000, 2_048), 1_991);
-            assert_eq!(reward_draw_window_daa(2, 5_000, 2_048), 996);
-            assert_eq!(service_window_daa_v3(4, 5_000, 2_048), 150 + 100 + 717);
-            assert_eq!(reward_draw_window_daa(4, 5_000, 2_048), 484);
-            assert_eq!(service_work_daa(1, 0, 4_096), service_work_daa(1, 0, 10_000));
+            assert_eq!(service_work_daa(2, 5_000, 2_048, Lineup::H14), 100 + 1_741);
+            assert_eq!(service_window_daa_v3(2, 5_000, 2_048, Lineup::H14), 1_991);
+            assert_eq!(reward_draw_window_daa(2, 5_000, 2_048, Lineup::H14), 996);
+            assert_eq!(service_window_daa_v3(4, 5_000, 2_048, Lineup::H14), 150 + 100 + 717);
+            assert_eq!(reward_draw_window_daa(4, 5_000, 2_048, Lineup::H14), 484);
+            assert_eq!(service_work_daa(1, 0, 4_096, Lineup::H14), service_work_daa(1, 0, 10_000, Lineup::H14));
         }
 
         #[test]
@@ -6607,7 +7283,7 @@ mod tests {
             net.fold(100, chain(0), &[(RH, 256)], &[]);
             net.fold(101, chain(0), &[], &[]);
             assert!(net.fold(102, chain(0), &[], &[(RH, b, None)]).rewards.is_empty());
-            let close = 102 + reward_draw_window_daa(0, 0, 256);
+            let close = 102 + reward_draw_window_daa(0, 0, 256, Lineup::H14);
             assert_eq!(close, 102 + 191);
             assert!(net.fold(close - 1, chain(0), &[], &[(RH, a, None)]).rewards.is_empty());
             let closing = chain(9);
@@ -6627,7 +7303,7 @@ mod tests {
             net.fold(100, chain(0), &[(RH, 256)], &[]);
             net.fold(101, chain(0), &[], &[]);
             net.fold(102, chain(0), &[], &[(RH, a, None)]);
-            let close = 102 + reward_draw_window_daa(0, 0, 256);
+            let close = 102 + reward_draw_window_daa(0, 0, 256, Lineup::H14);
             let out = net.fold(close, chain(9), &[], &[]);
             assert_eq!(out.rewards[0].winner, a);
             assert!(net.fold(close + 1, chain(9), &[], &[(RH, b, None)]).rewards.is_empty());
@@ -6660,7 +7336,10 @@ mod tests {
                 deadline_daa,
                 pieces: 0,
                 attn: None,
+                trace_parts: 0,
+                sel_parts: 0,
                 chain_start: 0,
+                answer_root: None,
             };
             net.ledger.trace_audits.insert([key; 32], audit);
         }
@@ -6765,7 +7444,7 @@ mod tests {
             net.fold(101, chain(0), &[], &[]);
             net.fold(102, chain(0), &[], &[(RH, a, None)]);
             net.ledger.drop_draw_candidates(&RH, &[a]);
-            let close = 102 + reward_draw_window_daa(0, 0, 256);
+            let close = 102 + reward_draw_window_daa(0, 0, 256, Lineup::H14);
             assert!(net.fold(close, chain(9), &[], &[]).rewards.is_empty());
             let req = net.ledger.pending.get(&RH).unwrap();
             assert_eq!((req.winner, req.reward), (None, 0));
@@ -6846,7 +7525,7 @@ mod tests {
             net.fold(102, chain(0), &[], &answers);
             assert_eq!(net.ledger.trace_audits.len(), 6);
             net.fold(102 + TRACE_SEED_DELAY_DAA, chain(0), &[], &[]);
-            let work = super::super::OPEN_AUDIT_WORK_PASSES * service_work_daa(0, 0, 4_096);
+            let work = super::super::OPEN_AUDIT_WORK_PASSES * service_work_daa(0, 0, 4_096, Lineup::H14);
             let opened = (super::super::OPENING_BACKLOG_CAP_DAA / work + 1) as usize;
             assert!(opened < 6);
             assert_eq!(net.ledger.trace_audits.len(), opened);
@@ -6862,7 +7541,7 @@ mod tests {
             let mut net = Net::new(false, true, vec![a]);
             net.audit_all = true;
             net.sanction = true;
-            let work = super::super::OPEN_AUDIT_WORK_PASSES * service_work_daa(0, 0, 4_096);
+            let work = super::super::OPEN_AUDIT_WORK_PASSES * service_work_daa(0, 0, 4_096, Lineup::H14);
             let fit = (super::super::AUDIT_SPAN_DAA / work) as usize;
             let requests: Vec<([u8; 32], u32)> = (0..fit as u8 + 3).map(|i| ([i + 10; 32], 4_096)).collect();
             net.fold(100, chain(0), &requests, &[]);
@@ -6880,6 +7559,15 @@ mod tests {
             let bytes = snap.to_bytes();
             assert_eq!(bytes[0], super::super::SNAPSHOT_ENCODING_VERSION_CHAIN);
             assert_eq!(super::super::ServiceLedgerSnapshot::from_bytes(&bytes).unwrap(), snap);
+            // The tier reserve rides a v14 trailer on top of a chained snapshot.
+            let reserved = super::super::ServiceLedgerSnapshot {
+                tier_reserve: Some(crate::coinbase::TierReserve { reserve: 42, ask_average: 7 }),
+                ..snap.clone()
+            };
+            let rbytes = reserved.to_bytes();
+            assert_eq!(rbytes[0], super::super::SNAPSHOT_ENCODING_VERSION_RESERVE);
+            assert_eq!(&rbytes[1..rbytes.len() - 16], &bytes[1..]);
+            assert_eq!(super::super::ServiceLedgerSnapshot::from_bytes(&rbytes).unwrap(), reserved);
             assert_eq!(out.misses.len(), 1, "one strike per block");
             assert!(out.misses.iter().all(|m| m.miner == a && m.opening_missing));
         }
@@ -6939,8 +7627,8 @@ mod tests {
             net.fold(100, chain(0), &[(RH, 4_096)], &[]);
             net.fold(101, chain(0), &[], &[]);
             net.fold(102, chain(0), &[], &[(RH, a, None), (RH, c, None)]);
-            let close = 102 + reward_draw_window_daa(0, 0, 4_096);
-            let allowed = 101 + service_window_daa_v3(0, 0, 1);
+            let close = 102 + reward_draw_window_daa(0, 0, 4_096, Lineup::H14);
+            let allowed = 101 + service_window_daa_v3(0, 0, 1, Lineup::H14);
             assert!(allowed + 1 < close);
             net.fold(allowed - 1, chain(0), &[], &[(RH, a, Some((0, 1))), (RH, c, Some((0, 1)))]);
             net.fold(allowed + 1, chain(0), &[], &[(RH, b, Some((0, 1)))]);
@@ -6965,7 +7653,7 @@ mod tests {
             assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
             let mut restored = Net::new(true, false, vec![a, b]);
             restored.ledger.restore_snapshot(&parsed);
-            let close = 102 + reward_draw_window_daa(0, 0, 256);
+            let close = 102 + reward_draw_window_daa(0, 0, 256, Lineup::H14);
             assert_eq!(restored.fold(close, chain(9), &[], &[]).rewards, net.fold(close, chain(9), &[], &[]).rewards);
         }
 
@@ -6978,7 +7666,7 @@ mod tests {
             // full budget, no prompt bytes: 150 + 231
             assert_eq!(net.window_end(&RH), 101 + 381);
             // 200 generated tokens on 100 prompt tokens: allowed until 101 + 150 + 2 + 180
-            let allowed = 101 + service_window_daa_v3(0, 100, 200);
+            let allowed = 101 + service_window_daa_v3(0, 100, 200, Lineup::H14);
             assert_eq!(allowed, 433);
             net.fold(150, chain(0), &[], &[(RH, a, Some((100, 300)))]);
             net.fold(allowed, chain(0), &[], &[(RH, b, Some((100, 300)))]);
@@ -7045,8 +7733,8 @@ mod tests {
             net.fold(101, chain(0), &[], &[]);
             let arm = 101;
             net.fold(102, chain(0), &[], &[(RH, a, Some((10, 60))), (RH, b, Some((10, 60))), (RH, c, Some((10, 60)))]);
-            let short_window = service_window_daa_v3(0, 10, 50);
-            let own_window = service_window_daa_v3(0, 10, 2000);
+            let short_window = service_window_daa_v3(0, 10, 50, Lineup::H14);
+            let own_window = service_window_daa_v3(0, 10, 2000, Lineup::H14);
             let at = arm + short_window + 30;
             assert!(at < arm + own_window, "the long answer must land inside its own window");
             assert!(at < net.window_end(&RH), "the long answer must land before the audit closes");
@@ -7073,7 +7761,7 @@ mod tests {
             net.one_miss = one_miss;
             net.fold(100, chain(0), &[(RH, 2048)], &[]);
             net.fold(101, chain(0), &[], &[]);
-            let late_at = 101 + service_window_daa_v3(0, 10, 50) + 50;
+            let late_at = 101 + service_window_daa_v3(0, 10, 50, Lineup::H14) + 50;
             assert!(late_at < net.window_end(&RH), "the answer must land before the audit closes");
             for daa in 102..late_at {
                 net.fold(daa, chain((daa % 7) as u8), &[], &[]);
@@ -7103,7 +7791,7 @@ mod tests {
             net.one_miss = one_miss;
             net.fold(100, chain(0), &[(RH, 2048)], &[]);
             net.fold(101, chain(0), &[], &[]);
-            let late_at = 101 + service_window_daa_v3(0, 10, 50) + 50;
+            let late_at = 101 + service_window_daa_v3(0, 10, 50, Lineup::H14) + 50;
             for daa in 102..late_at {
                 net.fold(daa, chain((daa % 7) as u8), &[], &[]);
             }
@@ -7153,7 +7841,7 @@ mod tests {
             net.fold(101, chain(0), &[], &[]);
             net.fold(102, chain(0), &[(RH2, 256)], &[(RH, b, Some((0, 256)))]);
             net.fold(103, chain(0), &[], &[]);
-            let replays = 3 * service_work_daa(0, 0, 256);
+            let replays = 3 * service_work_daa(0, 0, 256, Lineup::H14);
             let w = net.ledger.pending.get(&RH2).unwrap().audit.as_ref().unwrap().v3.clone().unwrap();
             assert_eq!(w.queue[1], (replays, false), "b's open audit is work ahead of the next request");
             assert!(net.window_end(&RH2) >= 103 + replays);
@@ -7169,7 +7857,7 @@ mod tests {
             // b already served the first request: only a has it queued
             net.fold(102, chain(0), &[(RH2, 256)], &[(RH, b, None)]);
             net.fold(103, chain(0), &[], &[]);
-            let queued = service_work_daa(0, 0, 256);
+            let queued = service_work_daa(0, 0, 256, Lineup::H14);
             assert_eq!(net.window_end(&RH2), 103 + 381 + queued);
             assert_eq!(net.window_end(&RH), first_end);
             let w = net.ledger.pending.get(&RH2).unwrap().audit.as_ref().unwrap().v3.clone().unwrap();
@@ -7193,7 +7881,7 @@ mod tests {
             net.fold(101, chain(0), &[], &[]);
             let rh = requests[0].0;
             let w = net.ledger.pending.get(&rh).unwrap().audit.as_ref().unwrap().v3.clone().unwrap();
-            assert_eq!(w.queue, vec![(service_work_daa(0, 0, 256) * (SERVICE_QUEUE_CAP as u64 + 1), true)]);
+            assert_eq!(w.queue, vec![(service_work_daa(0, 0, 256, Lineup::H14) * (SERVICE_QUEUE_CAP as u64 + 1), true)]);
             let end = net.window_end(&rh);
             let answers: Vec<Answer> = requests.iter().map(|(h, _)| (*h, a, Some((0, 1)))).collect();
             net.fold(end, chain(0), &[], &answers);

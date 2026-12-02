@@ -36,6 +36,7 @@ use crate::{
             relations::{DbRelationsStore, RelationsStoreReader},
             selected_chain::{DbSelectedChainStore, SelectedChainStore, SelectedChainStoreReader},
             statuses::{DbStatusesStore, StatusesStore, StatusesStoreBatchExtensions, StatusesStoreReader},
+            tier_reserve::{DbTierReserveStore, TierReserveStoreReader},
             tips::{DbTipsStore, TipsStoreReader},
             utxo_diffs::{DbUtxoDiffsStore, UtxoDiffsStoreReader},
             utxo_multisets::{DbUtxoMultisetsStore, UtxoMultisetsStoreReader},
@@ -141,6 +142,7 @@ pub struct VirtualStateProcessor {
     pub(super) block_transactions_store: Arc<DbBlockTransactionsStore>,
     /// Proven PoM tier per block, read to scale the tier-reward coinbase split.
     pub(super) pom_tier_store: Arc<DbPomTierStore>,
+    pub(super) tier_reserve_store: Arc<DbTierReserveStore>,
     /// RAM-only service-bond ledger (H6), folded along the committed selected chain.
     pub(super) service_ledger: parking_lot::Mutex<super::service_bond::ServiceLedgerSync>,
     /// Burned escrow outpoints (finality-deep misses), persisted counterpart in `service_burn_store`.
@@ -189,6 +191,8 @@ pub struct VirtualStateProcessor {
     pub(super) reward_routing_activation: ForkActivation,
     /// Private-inference activation (see `params.private_inference_activation`).
     pub(super) private_inference_activation: ForkActivation,
+    /// H18 lineup activation (see `params.h18_activation`).
+    pub(super) h18_activation: ForkActivation,
     /// Verifiable-inference activation (see `params.verifiable_inference_activation`).
     pub(super) verifiable_inference_activation: ForkActivation,
     /// Trace shape rule activation (see `params.trace_shape_activation`).
@@ -434,6 +438,7 @@ impl VirtualStateProcessor {
             daa_excluded_store: storage.daa_excluded_store.clone(),
             block_transactions_store: storage.block_transactions_store.clone(),
             pom_tier_store: storage.pom_tier_store.clone(),
+            tier_reserve_store: storage.tier_reserve_store.clone(),
             service_ledger: Default::default(),
             service_burned: Default::default(),
             service_burn_store: storage.service_burn_store.clone(),
@@ -463,6 +468,7 @@ impl VirtualStateProcessor {
             service_reward_recent: Default::default(),
             reward_routing_activation: params.reward_routing_activation,
             private_inference_activation: params.private_inference_activation,
+            h18_activation: params.h18_activation,
             verifiable_inference_activation: params.verifiable_inference_activation,
             trace_shape_activation: params.trace_shape_activation,
             trace_prefix_activation: params.trace_prefix_activation,
@@ -872,6 +878,7 @@ impl VirtualStateProcessor {
                             ctx.multiset_hash,
                             ctx.mergeset_acceptance_data,
                             ctx.pruning_sample_from_pov.expect("verified"),
+                            ctx.tier_reserve_after,
                         );
                         // Count the number of UTXO-processed chain blocks
                         chain_block_counter += 1;
@@ -896,8 +903,12 @@ impl VirtualStateProcessor {
         multiset: MuHash,
         acceptance_data: AcceptanceData,
         pruning_sample_from_pov: Hash,
+        tier_reserve_after: Option<keryx_consensus_core::coinbase::TierReserve>,
     ) {
         let mut batch = WriteBatch::default();
+        if let Some(reserve) = tier_reserve_after {
+            self.tier_reserve_store.insert_batch(&mut batch, current, reserve).unwrap();
+        }
         self.utxo_diffs_store.insert_batch(&mut batch, current, Arc::new(mergeset_diff)).unwrap();
         self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap();
         self.acceptance_data_store.insert_batch(&mut batch, current, Arc::new(acceptance_data)).unwrap();
@@ -1636,6 +1647,13 @@ impl VirtualStateProcessor {
                 return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} exceeds the cap {}", req.max_tokens, cap)));
             }
         }
+        if mutable_tx.tx.is_ai_request()
+            && let Some(req) = keryx_inference::AiRequestPayload::deserialize(&mutable_tx.tx.payload)
+            && req.max_tokens != 0
+            && keryx_consensus_core::config::params::is_decision_model(&req.model_id)
+        {
+            return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} on a decision model", req.max_tokens)));
+        }
         // Private inference: the block rule, evaluated at the virtual score.
         check_private_inference_era(&mutable_tx.tx, virtual_daa_score, self.private_inference_activation).map_err(|v| match v {
             PrivateEraViolation::RequestTooLongBeforeActivation(len) => {
@@ -1646,7 +1664,7 @@ impl VirtualStateProcessor {
             }
             v => TxRuleError::AiRequestPayloadRule(v.to_string()),
         })?;
-        check_verifiable_inference_era(&mutable_tx.tx, virtual_daa_score, self.verifiable_inference_activation, self.trace_chain_activation, self.trace_seed_bind_activation, self.attention_activation)
+        check_verifiable_inference_era(&mutable_tx.tx, virtual_daa_score, self.verifiable_inference_activation, self.trace_chain_activation, self.trace_seed_bind_activation, self.attention_activation, self.h18_activation)
             .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
         self.validate_mempool_transaction_in_utxo_context(mutable_tx, virtual_utxo_view, virtual_daa_score, args)?;
         Ok(())
@@ -1751,6 +1769,7 @@ impl VirtualStateProcessor {
             self.trace_chain_activation,
             self.trace_seed_bind_activation,
             self.attention_activation,
+            self.h18_activation,
         )
         .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
         let ValidatedTransaction { calculated_fee, .. } =
@@ -1905,6 +1924,7 @@ impl VirtualStateProcessor {
         let suspended_blues =
             self.suspended_blues(&virtual_state.ghostdag_data, &virtual_state.mergeset_non_daa, virtual_state.daa_score);
         let reward_mints = self.service_reward_mints_for(virtual_state.ghostdag_data.selected_parent);
+        let tier_reserve = self.tier_reserve_before(virtual_state.ghostdag_data.selected_parent, virtual_state.daa_score);
         let coinbase = self
             .coinbase_manager
             .expected_coinbase_transaction(
@@ -1915,6 +1935,7 @@ impl VirtualStateProcessor {
                 &virtual_state.mergeset_non_daa,
                 &tier_bps_by_block,
                 &ratio_bps_by_block,
+                tier_reserve,
                 &suspended_blues,
                 &reward_mints,
             )
@@ -2001,6 +2022,7 @@ impl VirtualStateProcessor {
 
     /// Make sure pruning point-related stores are initialized
     pub fn init(self: &Arc<Self>) {
+        self.check_tier_reserve_at_sink();
         self.load_service_burned();
         // Restores the pending event queue before the first resolution.
         if let Some(pruning_point) = self.pruning_point_store.read().pruning_point().optional().unwrap() {
@@ -2022,11 +2044,30 @@ impl VirtualStateProcessor {
         }
     }
 
+    /// Refuses to start when the sink is past the H18 gate without a tier reserve: chain blocks
+    /// validated by a binary without the reserve rule cannot be extended.
+    fn check_tier_reserve_at_sink(&self) {
+        if self.pruning_meta_stores.read().is_in_transitional_ibd_state() {
+            return;
+        }
+        let Some(state) = self.virtual_stores.read().state.get().optional().unwrap() else { return };
+        let sink = state.ghostdag_data.selected_parent;
+        if sink == self.genesis.hash || !self.h18_activation.is_active(self.headers_store.get_daa_score(sink).unwrap()) {
+            return;
+        }
+        if self.tier_reserve_store.get(sink).optional().unwrap().is_none() {
+            error!(
+                "tier reserve missing at the sink {sink} past the H18 gate: this database was built by an older binary, resync from scratch"
+            );
+            panic!("tier reserve missing at the sink past the H18 gate");
+        }
+    }
+
     /// Initializes UTXO state of genesis and points virtual at genesis.
     /// Note that pruning point-related stores are initialized by `init`
     pub fn process_genesis(self: &Arc<Self>) {
         // Write the UTXO state of genesis
-        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH);
+        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH, None);
 
         // Init the virtual selected chain store
         let mut batch = WriteBatch::default();

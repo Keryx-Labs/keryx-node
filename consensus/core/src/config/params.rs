@@ -193,18 +193,27 @@ pub const H14_ACTIVATION_DAA: u64 = 121_985_000;
 pub const H15_ACTIVATION_DAA: u64 = 140_115_000;
 
 /// Testnet H15 gate: every verifiable-inference, audit and holder-reward v3 rule. Node and miner.
-pub const TESTNET_H15_ACTIVATION_DAA: u64 = 3_500;
+pub const TESTNET_H15_ACTIVATION_DAA: u64 = 1;
 /// Mainnet H16 gate. Node and miner.
 pub const H16_ACTIVATION_DAA: u64 = 147_000_000;
 
 /// Testnet H16 gate.
-pub const TESTNET_H16_ACTIVATION_DAA: u64 = 180_000;
+pub const TESTNET_H16_ACTIVATION_DAA: u64 = 1;
 
 /// Mainnet H17 gate.
 pub const H17_ACTIVATION_DAA: u64 = 153_085_000;
 
 /// Testnet H17 gate.
-pub const TESTNET_H17_ACTIVATION_DAA: u64 = 565_000;
+pub const TESTNET_H17_ACTIVATION_DAA: u64 = 1;
+
+/// Mainnet H18 gate. Node and miner.
+pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
+
+/// Testnet H18 gate. Node and miner.
+pub const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
+
+/// Number of tiers of the H18 lineup.
+pub const H18_TIER_COUNT: usize = 8;
 
 /// Chain-anchor checkpoint (LOCAL PEERING POLICY, not a consensus rule — patched and unpatched
 /// nodes accept exactly the same blocks): a selected-chain block of the relaunched (bubble)
@@ -337,6 +346,125 @@ pub const INFERENCE_REWARD_MINIMUMS_FLAT: &[([u8; 32], u64)] = &[
     (GEMMA_4_12B_ABLITERATED_MODEL_ID, 150_000_000), // 1.5 KRX
     (QWEN3_8_27B_MODEL_ID,             200_000_000), // 2.0 KRX
     (KIMI_LINEAR_48B_MODEL_ID,         250_000_000), // 2.5 KRX
+];
+
+/// Kev-4B Q8_0 (ggml-org GGUF, arch qwen35, decision model). H18 tier 0. `model_id` =
+/// CIDv0[2..34] of the pinned GGUF (IPFS QmcYss4ww73a1FGPWPJUpXyyrvHucX84ebGPV955pVp1uJ).
+pub const KEV_4B_MODEL_ID: [u8; 32] = [
+    0xd3, 0x25, 0x75, 0xe6, 0x1a, 0xf4, 0x9d, 0x71,
+    0xfa, 0x6c, 0x31, 0x0f, 0x6d, 0x6b, 0xef, 0xe1,
+    0xfe, 0x4b, 0xa9, 0xe3, 0x84, 0xbc, 0x03, 0xa1,
+    0x61, 0x81, 0x94, 0x0e, 0x5c, 0xeb, 0x52, 0x51,
+];
+
+/// GLiDE-9B Q8_0 (arch qwen35, decision model `pplx-decider`). H18 tier 1. `model_id` =
+/// CIDv0[2..34] of the pinned GGUF (IPFS QmciZXM4qf2b73krJvibAsn3CeTH4HxVnW3VPTvcbU4N9N).
+pub const GLIDE_9B_MODEL_ID: [u8; 32] = [
+    0xd5, 0xa0, 0x88, 0x0f, 0x9f, 0x32, 0x92, 0x33,
+    0xf2, 0xe2, 0x1d, 0xcf, 0x1d, 0xc9, 0xcc, 0x43,
+    0x81, 0x04, 0x80, 0x03, 0x20, 0x09, 0x61, 0xbb,
+    0x9c, 0x47, 0xcd, 0x67, 0x99, 0x5f, 0x71, 0x81,
+];
+
+/// Label token of each GLiDE-9B option code (`A`..`Z`, then the single-token `AA`..`ZZ`), in option order.
+pub const GLIDE_9B_LABELS: [u32; 255] = [
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+    44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+    56, 57, 5840, 1803, 1646, 1745, 13276, 8018, 1825, 28946, 15015, 29595,
+    11568, 939, 1354, 1058, 18183, 2456, 88898, 905, 1846, 802, 33869, 7839,
+    14006, 2860, 2926, 22828, 6844, 9798, 4738, 9265, 11261, 19278, 36513, 93801,
+    8335, 14544, 85266, 9110, 28000, 15137, 4525, 25261, 12717, 7116, 17078, 14497,
+    57339, 74909, 52072, 19305, 4887, 12607, 3580, 6281, 2036, 9362, 8533, 2080,
+    10911, 2925, 3040, 9690, 27731, 8023, 6901, 8702, 6211, 1123, 16307, 18990,
+    64045, 63037, 33380, 6151, 3392, 5449, 3967, 1113, 5095, 51923, 49600, 17099,
+    51483, 17756, 16037, 8135, 30237, 5683, 9992, 7444, 5751, 10284, 20887, 59884,
+    52396, 16103, 67547, 18535, 8006, 7263, 1425, 6878, 14453, 9097, 44072, 76089,
+    68720, 2662, 2629, 923, 6548, 8924, 52194, 622, 1515, 1300, 37523, 44473,
+    36530, 3152, 93924, 3505, 15731, 6542, 14176, 11091, 1686, 11660, 80440, 18836,
+    26132, 5934, 24794, 40229, 3660, 11361, 10191, 8225, 3860, 78413, 17680, 15900,
+    78138, 15653, 5213, 22150, 39500, 10460, 35131, 21563, 43194, 27127, 3697, 20011,
+    24368, 15058, 23658, 8362, 16035, 24583, 52857, 38403, 60456, 81519, 40097, 16522,
+    29722, 21756, 18567, 1736, 48043, 87013, 22456, 23165, 55523, 13097, 50397, 41741,
+    23073, 6401, 86538, 16585, 11622, 2464, 84982, 75516, 36984, 58795, 47217, 59675,
+    5681, 3151, 1271, 887, 5203, 2685, 1849, 72470, 5370, 74063, 27629, 1655,
+    1728, 669, 3682, 3191, 59865, 2712, 1580, 922, 77243, 2990, 78493, 5228,
+    2750, 42711, 44568, 56402, 48236, 38993, 43559, 61250, 32942, 86302, 25310, 26313,
+    81770, 12185, 78382,
+];
+
+/// Gemma-4-26B-A4B abliterated IQ4_XS (Huihui abliteration, mradermacher i1 GGUF, arch gemma4). H18 tier 2.
+/// `model_id` = CIDv0[2..34] of the pinned GGUF (IPFS QmNU23SBh466V5pBQNxq2nmmu3iKBohVxkoXeMo3XHt46j).
+pub const GEMMA_4_26B_A4B_MODEL_ID: [u8; 32] = [
+    0x01, 0xe3, 0x2f, 0xef, 0x39, 0x7f, 0x94, 0xef,
+    0x3e, 0x04, 0x72, 0x72, 0x0f, 0xad, 0x5a, 0x56,
+    0xdc, 0x39, 0x59, 0x52, 0x9d, 0x10, 0x4a, 0x35,
+    0x4a, 0xae, 0xb3, 0x9b, 0x84, 0xe0, 0xb5, 0xf0,
+];
+
+/// Inkling-2-Mini Uncensored Q5_K (AtomicChat GGUF, arch inkling2_loop), its loop controllers requantized
+/// to Q8_0. H18 tier 3. `model_id` = CIDv0[2..34] of the pinned GGUF (IPFS QmRCQ5PebPtWqhvRo5kCeNuCdz5Cr4KvLNVLKQgbU66u6Z).
+pub const INKLING_2_MINI_MODEL_ID: [u8; 32] = [
+    0x2a, 0x75, 0xde, 0x62, 0xc3, 0x85, 0xb4, 0xe1,
+    0x34, 0x08, 0x07, 0x7f, 0x38, 0x7d, 0x1c, 0x09,
+    0x61, 0x88, 0xf6, 0x48, 0x29, 0xe3, 0xce, 0xc4,
+    0x31, 0xa9, 0x28, 0xbe, 0x54, 0x45, 0xad, 0x8a,
+];
+
+/// Qwen3.8-27B TURBO Q8_0 (DavidAU GGUF, arch qwen35, no MTP layer). H18 tier 4. `model_id` =
+/// CIDv0[2..34] of the pinned GGUF (IPFS QmWd79wSS5aTJST51mNx1LuuQJ46HA662xLhWhKppz5GfE).
+pub const QWEN3_8_27B_TURBO_MODEL_ID: [u8; 32] = [
+    0x7b, 0x14, 0xb0, 0xb4, 0xaa, 0xc3, 0x01, 0x69,
+    0x2a, 0x39, 0x3d, 0x5c, 0x07, 0x46, 0xa8, 0xb7,
+    0x3c, 0xc5, 0x50, 0xd1, 0xfb, 0x5f, 0xde, 0x4a,
+    0xa9, 0x9f, 0xe9, 0x45, 0xbb, 0x26, 0x7c, 0x15,
+];
+
+/// Ling-3.2-air abliterated IQ4_XS (mrfakename GGUF, arch bailingmoe3), its F32 products requantized to
+/// Q8_0. H18 tier 5. `model_id` = CIDv0[2..34] of the pinned GGUF (IPFS QmWDardst1FKK1uiYAdY9HiPLrALxxaLGXpEomwTbNUHRz).
+pub const LING_3_2_AIR_MODEL_ID: [u8; 32] = [
+    0x75, 0x0e, 0x12, 0xbe, 0xd0, 0x7f, 0xd6, 0xc4,
+    0x97, 0x5f, 0x67, 0x06, 0x7a, 0x8d, 0xfd, 0x3c,
+    0xc3, 0x56, 0xb4, 0x2a, 0x4e, 0xa7, 0x0a, 0x7c,
+    0x36, 0x18, 0xf1, 0xba, 0xa9, 0xf8, 0x29, 0x31,
+];
+
+/// GLM-5.3-Flash Uncensored IQ2_XXS (orcarouter abliteration, BoldingBuilds GGUF, arch glm5-next), its BF16
+/// tensors and `indexer.proj` requantized to Q8_0. H18 tier 6. `model_id` = CIDv0[2..34] of the
+/// pinned GGUF (IPFS QmRzv32qPfEb7G3Be3ZCPr5rDJoRb5fQE1bouYdv7R2SYv).
+pub const GLM_5_3_FLASH_MODEL_ID: [u8; 32] = [
+    0x36, 0x60, 0x76, 0x06, 0x59, 0xdf, 0x7f, 0x17,
+    0x26, 0xc0, 0x47, 0xde, 0x0b, 0x30, 0x54, 0x62,
+    0xdc, 0xd4, 0xb2, 0x29, 0x11, 0x62, 0x2c, 0x03,
+    0xbe, 0xee, 0x10, 0xcd, 0x29, 0x46, 0x99, 0x67,
+];
+
+/// DeepSeek-V4.1-Flash-1017 Uncensored IQ2_XXS (ISTA-DASLab GSQ-RCO, Abiray abliteration) with its hyper-connection
+/// mixes, compressor and indexer requantized to Q8_0; the Engram tables are a separate file committed by the
+/// manifest. H18 tier 7. `model_id` = CIDv0[2..34] of the pinned GGUF
+/// (IPFS QmUVDi26TQFWwTdsiyXkRT5spb2poP7LYTmNEKeQDaLuBS).
+pub const DEEPSEEK_V4_1_FLASH_MODEL_ID: [u8; 32] = [
+    0x5b, 0x58, 0x14, 0x5d, 0xac, 0xfc, 0x85, 0x65,
+    0x25, 0x4f, 0x25, 0x6b, 0xa0, 0x0e, 0x9e, 0xe9,
+    0x91, 0xd9, 0x99, 0x58, 0xae, 0xb1, 0x33, 0x87,
+    0x67, 0x68, 0xb1, 0x37, 0x76, 0xcc, 0xbd, 0x75,
+];
+
+/// Per-model `inference_reward` floors once `h18_activation` is live. Models that left the lineup
+/// keep an entry no request can meet.
+pub const INFERENCE_REWARD_MINIMUMS_H18: &[([u8; 32], u64)] = &[
+    (KEV_4B_MODEL_ID,                   50_000_000), // 0.5 KRX
+    (GLIDE_9B_MODEL_ID,                100_000_000), // 1.0 KRX
+    (GEMMA_4_26B_A4B_MODEL_ID,         150_000_000), // 1.5 KRX
+    (INKLING_2_MINI_MODEL_ID,          200_000_000), // 2.0 KRX
+    (QWEN3_8_27B_TURBO_MODEL_ID,       250_000_000), // 2.5 KRX
+    (LING_3_2_AIR_MODEL_ID,            275_000_000), // 2.75 KRX
+    (GLM_5_3_FLASH_MODEL_ID,           300_000_000), // 3.0 KRX
+    (DEEPSEEK_V4_1_FLASH_MODEL_ID,     400_000_000), // 4.0 KRX
+    (QWEN3_5_9B_ABLITERATED_MODEL_ID,  u64::MAX),
+    (GLM_4_9B_0414_MODEL_ID,           u64::MAX),
+    (GEMMA_4_12B_ABLITERATED_MODEL_ID, u64::MAX),
+    (QWEN3_8_27B_MODEL_ID,             u64::MAX),
+    (KIMI_LINEAR_48B_MODEL_ID,         u64::MAX),
 ];
 
 // --- Proof-of-Model possession (post-PoW). See POM_CONSENSUS_SPEC.md. ---
@@ -610,11 +738,122 @@ pub const POM_V5_PAD_TILES_H14: [u64; 5] = [638_976, 3_213_312, 4_804_608, 6_471
 /// Context pad tiles of each `POM_TIERS_H14` tier from `pad_margin_activation`.
 pub const POM_V5_PAD_TILES_H16: [u64; 5] = [434_176, 3_008_512, 4_599_808, 6_266_880, 2_245_632];
 
-const _: () = assert!(POM_V5_PAD_TILES_H14.len() == POM_TIERS_H14.len() && POM_V5_PAD_TILES_H16.len() == POM_TIERS_H14.len());
+/// H18 possession anchors, by tier. Gated by `h18_activation`; tiers are appended as they are
+/// pinned, and the gate stays unscheduled until all `H18_TIER_COUNT` are.
+pub const POM_TIERS_H18: &[crate::pom::PomTier] = &[
+    crate::pom::PomTier {
+        model_id: KEV_4B_MODEL_ID,
+        root: [
+            0xb3, 0x14, 0x69, 0x21, 0xa4, 0x1a, 0xf0, 0xb9, 0x23, 0xe6, 0xc8, 0xa8, 0xd9, 0xec, 0x4d, 0xeb,
+            0x8b, 0xea, 0x8c, 0x62, 0xc7, 0x51, 0xd8, 0xfb, 0x69, 0xba, 0x2f, 0x43, 0xc7, 0xc1, 0x57, 0x2f,
+        ],
+        chunks: 139_775_936,
+    },
+    crate::pom::PomTier {
+        model_id: GLIDE_9B_MODEL_ID,
+        root: [
+            0xa8, 0x06, 0xde, 0xa3, 0xde, 0x48, 0x9d, 0x0b, 0x1c, 0xf0, 0xd4, 0x1c, 0x90, 0x8c, 0x38, 0x05,
+            0xd4, 0x90, 0x47, 0xd3, 0x7c, 0xbb, 0x3a, 0x4f, 0x02, 0x56, 0xec, 0x91, 0xe4, 0xb5, 0x99, 0x76,
+        ],
+        chunks: 297_391_680,
+    },
+    crate::pom::PomTier {
+        model_id: GEMMA_4_26B_A4B_MODEL_ID,
+        root: [
+            0x9e, 0x5e, 0xc4, 0x74, 0xca, 0x29, 0xfb, 0x48, 0x5a, 0x2f, 0x8b, 0x85, 0x52, 0xc3, 0xb1, 0x86,
+            0x2d, 0x98, 0x91, 0x78, 0xcd, 0x58, 0x43, 0x87, 0x23, 0x6d, 0xb3, 0x05, 0x5d, 0x42, 0x9c, 0xc5,
+        ],
+        chunks: 434_434_464,
+    },
+    crate::pom::PomTier {
+        model_id: INKLING_2_MINI_MODEL_ID,
+        root: [
+            0xa1, 0x1b, 0x69, 0x91, 0x4f, 0x15, 0x1b, 0x64, 0x62, 0xba, 0x8a, 0xef, 0xfe, 0xef, 0x82, 0x3e,
+            0x2c, 0x68, 0x56, 0x05, 0xf5, 0xc6, 0x99, 0xe0, 0x26, 0x87, 0x10, 0xdd, 0x51, 0xc2, 0x14, 0xa1,
+        ],
+        chunks: 595_675_680,
+    },
+    crate::pom::PomTier {
+        model_id: QWEN3_8_27B_TURBO_MODEL_ID,
+        root: [
+            0x78, 0x0e, 0x92, 0xa6, 0x90, 0x65, 0x5e, 0x44, 0x98, 0x0a, 0xba, 0xb5, 0x81, 0xba, 0xbb, 0x96,
+            0x59, 0xa4, 0xa2, 0xda, 0xee, 0x8c, 0x7f, 0x3f, 0x26, 0xd5, 0x7b, 0xab, 0xe8, 0xbe, 0xb8, 0x43,
+        ],
+        chunks: 930_522_048,
+    },
+    crate::pom::PomTier {
+        model_id: LING_3_2_AIR_MODEL_ID,
+        root: [
+            0xa9, 0xb6, 0x1b, 0x4e, 0xcc, 0x71, 0xce, 0x29, 0xdb, 0x44, 0xad, 0xe0, 0xfc, 0xdc, 0x68, 0x5b,
+            0x55, 0x3e, 0xb8, 0x57, 0x34, 0x7c, 0x13, 0x1d, 0x21, 0x46, 0xb6, 0xe0, 0x16, 0x55, 0x2d, 0x12,
+        ],
+        chunks: 2_211_741_276,
+    },
+    crate::pom::PomTier {
+        model_id: GLM_5_3_FLASH_MODEL_ID,
+        root: [
+            0x01, 0xe1, 0x5d, 0xd4, 0xd9, 0x3d, 0xbc, 0x76, 0x87, 0xcc, 0xa2, 0xc1, 0xa5, 0xb8, 0x2e, 0xbf,
+            0xff, 0xd4, 0x5e, 0xda, 0x80, 0xfe, 0xea, 0x61, 0x5f, 0x0d, 0x2c, 0x4b, 0xfa, 0xb7, 0x77, 0xe2,
+        ],
+        chunks: 3_027_050_698,
+    },
+    crate::pom::PomTier {
+        model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
+        root: [
+            0xd0, 0xb4, 0xd5, 0xd4, 0xe5, 0x8a, 0xf5, 0x82, 0x9f, 0xfd, 0xda, 0x05, 0x16, 0xac, 0xe4, 0x2a,
+            0xb2, 0x4b, 0x87, 0x27, 0x20, 0x12, 0x56, 0x2f, 0xa7, 0xae, 0x2e, 0x60, 0xc4, 0x97, 0xba, 0x2e,
+        ],
+        chunks: 4_325_058_544,
+    },
+];
+
+/// Context pad tiles of each `POM_TIERS_H18` tier.
+pub const POM_V5_PAD_TILES_H18: &[u64] = &[2_345_984, 1_465_344, 1_019_904, 4_113_408, 1_979_392, 11_763_712, 2_916_352, 9_437_184];
+
+const _: () = assert!(
+    POM_V5_PAD_TILES_H14.len() == POM_TIERS_H14.len()
+        && POM_V5_PAD_TILES_H16.len() == POM_TIERS_H14.len()
+        && POM_V5_PAD_TILES_H18.len() == POM_TIERS_H18.len()
+        && POM_TIERS_H18.len() <= H18_TIER_COUNT
+);
+
+/// Lineup the per-tier rules follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lineup {
+    /// `POM_TIERS_H14`, before `h18_activation`.
+    H14,
+    /// `POM_TIERS_H18`, from `h18_activation`.
+    H18,
+}
+
+impl Lineup {
+    /// Lineup of a block or request at `daa_score`.
+    pub fn at(h18: ForkActivation, daa_score: u64) -> Lineup {
+        if h18.is_active(daa_score) { Lineup::H18 } else { Lineup::H14 }
+    }
+
+    /// Possession anchors of the lineup.
+    pub fn tiers(self) -> &'static [crate::pom::PomTier] {
+        match self {
+            Lineup::H14 => POM_TIERS_H14,
+            Lineup::H18 => POM_TIERS_H18,
+        }
+    }
+}
+
+/// Whether `tier` serves another model under `to` than under `from`.
+pub fn lineup_tier_replaced(tier: u8, from: Lineup, to: Lineup) -> bool {
+    let model = |l: Lineup| l.tiers().get(tier as usize).map(|t| t.model_id);
+    model(from) != model(to)
+}
 
 /// Context pad tiles of `tier`; 0 = no pad.
-pub fn pom_v5_pad_tiles(tier: u8, pad_margin: bool) -> u64 {
-    let table = if pad_margin { &POM_V5_PAD_TILES_H16 } else { &POM_V5_PAD_TILES_H14 };
+pub fn pom_v5_pad_tiles(tier: u8, pad_margin: bool, lineup: Lineup) -> u64 {
+    let table: &[u64] = match lineup {
+        Lineup::H18 => POM_V5_PAD_TILES_H18,
+        Lineup::H14 if pad_margin => &POM_V5_PAD_TILES_H16,
+        Lineup::H14 => &POM_V5_PAD_TILES_H14,
+    };
     table.get(tier as usize).copied().unwrap_or(0)
 }
 
@@ -727,6 +966,7 @@ pub const TRACE_PREFIXES: [Option<TracePrefix>; 5] = [
         offset: 6,
         embd_entry: 249,
         norm_entry: 250,
+        pre_norm: keryx_verifiable_inference::manifest::NONE,
         eps: 9.999999974752427e-07,
         embd_scale: 1.0,
     }),
@@ -752,6 +992,7 @@ pub const TRACE_PREFIXES: [Option<TracePrefix>; 5] = [
         offset: 7,
         embd_entry: 361,
         norm_entry: 362,
+        pre_norm: keryx_verifiable_inference::manifest::NONE,
         eps: 9.999999747378752e-06,
         embd_scale: 1.0,
     }),
@@ -777,6 +1018,7 @@ pub const TRACE_PREFIXES: [Option<TracePrefix>; 5] = [
         offset: 7,
         embd_entry: 329,
         norm_entry: 330,
+        pre_norm: keryx_verifiable_inference::manifest::NONE,
         eps: 9.999999974752427e-07,
         embd_scale: 61.967735290527344,
     }),
@@ -802,6 +1044,7 @@ pub const TRACE_PREFIXES: [Option<TracePrefix>; 5] = [
         offset: 6,
         embd_entry: 497,
         norm_entry: 498,
+        pre_norm: keryx_verifiable_inference::manifest::NONE,
         eps: 9.999999974752427e-07,
         embd_scale: 1.0,
     }),
@@ -827,7 +1070,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 347,
             n_products: 249,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx {
+        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 32,
             layer_base: 315,
             embd_entry: 249,
@@ -859,6 +1102,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             offset: 6,
             embd_entry: 249,
             norm_entry: 250,
+            pre_norm: keryx_verifiable_inference::manifest::NONE,
             eps: 9.999999974752427e-07,
             embd_scale: 1.0,
         },
@@ -872,7 +1116,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 563,
             n_products: 241,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx {
+        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 40,
             layer_base: 523,
             embd_entry: 361,
@@ -904,6 +1148,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             offset: 7,
             embd_entry: 361,
             norm_entry: 362,
+            pre_norm: keryx_verifiable_inference::manifest::NONE,
             eps: 9.999999747378752e-06,
             embd_scale: 1.0,
         },
@@ -917,7 +1162,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 571,
             n_products: 329,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx {
+        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 48,
             layer_base: 523,
             embd_entry: 329,
@@ -949,6 +1194,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             offset: 7,
             embd_entry: 329,
             norm_entry: 330,
+            pre_norm: keryx_verifiable_inference::manifest::NONE,
             eps: 9.999999974752427e-07,
             embd_scale: 61.967735290527344,
         },
@@ -962,7 +1208,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 691,
             n_products: 497,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx {
+        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 64,
             layer_base: 627,
             embd_entry: 497,
@@ -994,6 +1240,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             offset: 6,
             embd_entry: 497,
             norm_entry: 498,
+            pre_norm: keryx_verifiable_inference::manifest::NONE,
             eps: 9.999999974752427e-07,
             embd_scale: 1.0,
         },
@@ -1007,7 +1254,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 530,
             n_products: 375,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx {
+        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 27,
             layer_base: 503,
             embd_entry: 395,
@@ -1039,6 +1286,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             offset: 6,
             embd_entry: 395,
             norm_entry: 396,
+            pre_norm: keryx_verifiable_inference::manifest::NONE,
             eps: 9.999999747378752e-06,
             embd_scale: 1.0,
         },
@@ -1053,6 +1301,11 @@ pub struct TraceNext {
     pub n_attn: u32,
     pub n_recur: u32,
     pub seq_heads: u32,
+    /// Selection leaves per position of the sparse attention layers.
+    pub n_sel: u32,
+    /// Compressed row sequence leaves and n-gram stream leaves per position.
+    pub n_comp: u32,
+    pub n_engram: u32,
 }
 
 /// Next-gate manifests of the H14 lineup, by tier.
@@ -1069,6 +1322,9 @@ pub const TRACE_ATTN_H_NEXT: [Option<TraceNext>; 5] = [
         n_attn: 8,
         n_recur: 24,
         seq_heads: 32,
+        n_sel: 0,
+        n_comp: 0,
+        n_engram: 0,
     }),
     Some(TraceNext {
         manifest: TraceManifest {
@@ -1082,6 +1338,9 @@ pub const TRACE_ATTN_H_NEXT: [Option<TraceNext>; 5] = [
         n_attn: 40,
         n_recur: 0,
         seq_heads: 2,
+        n_sel: 0,
+        n_comp: 0,
+        n_engram: 0,
     }),
     Some(TraceNext {
         manifest: TraceManifest {
@@ -1095,6 +1354,9 @@ pub const TRACE_ATTN_H_NEXT: [Option<TraceNext>; 5] = [
         n_attn: 48,
         n_recur: 0,
         seq_heads: 8,
+        n_sel: 0,
+        n_comp: 0,
+        n_engram: 0,
     }),
     Some(TraceNext {
         manifest: TraceManifest {
@@ -1108,6 +1370,9 @@ pub const TRACE_ATTN_H_NEXT: [Option<TraceNext>; 5] = [
         n_attn: 16,
         n_recur: 48,
         seq_heads: 48,
+        n_sel: 0,
+        n_comp: 0,
+        n_engram: 0,
     }),
     Some(TraceNext {
         manifest: TraceManifest {
@@ -1121,6 +1386,504 @@ pub const TRACE_ATTN_H_NEXT: [Option<TraceNext>; 5] = [
         n_attn: 7,
         n_recur: 20,
         seq_heads: 32,
+        n_sel: 0,
+        n_comp: 0,
+        n_engram: 0,
+    }),
+];
+
+/// Trace data of a tier whose model joined the lineup at H18.
+#[derive(Clone, Debug)]
+pub struct TraceTierH18 {
+    pub prefix_manifest: TraceManifest,
+    pub chain: TraceChain,
+    pub attn: TraceNext,
+    /// Pointer head of a decision model.
+    pub decision: Option<keryx_verifiable_inference::decision::DecisionCtx>,
+}
+
+/// Models whose requests are decisions (`max_tokens` = 0, answered without generation).
+pub const DECISION_MODELS_H18: &[[u8; 32]] = &[KEV_4B_MODEL_ID, GLIDE_9B_MODEL_ID];
+
+/// Whether `model_id` is a decision model.
+pub fn is_decision_model(model_id: &[u8; 32]) -> bool {
+    DECISION_MODELS_H18.contains(model_id)
+}
+
+const KEV_PREFIX: TracePrefix = TracePrefix { offset: 1, embd_entry: 250, norm_entry: 251, ..QWEN3_5_PREFIX };
+
+const GEMMA_4_26B_A4B_PREFIX: TracePrefix = match TRACE_PREFIXES {
+    [_, _, Some(p), ..] => TracePrefix { embd_entry: 266, norm_entry: 267, embd_scale: 53.06599807739258, ..p },
+    _ => panic!(),
+};
+
+/// Layer 0 reads the embedding normed twice.
+const INKLING_2_MINI_PREFIX: TracePrefix = TracePrefix { offset: 5, embd_entry: 737, norm_entry: 739, pre_norm: 1047, ..QWEN3_5_PREFIX };
+
+const QWEN3_8_TURBO_PREFIX: TracePrefix = TracePrefix { embd_entry: 496, norm_entry: 497, ..QWEN3_5_PREFIX };
+
+const LING_3_2_AIR_PREFIX: TracePrefix = TracePrefix { embd_entry: 569, norm_entry: 570, ..QWEN3_5_PREFIX };
+
+/// No norm weight: the first product of the layer-0 half reads the repeated embedding normed without weight.
+const GLM5_3_FLASH_PREFIX: TracePrefix = TracePrefix {
+    offset: 13,
+    embd_entry: 802,
+    norm_entry: keryx_verifiable_inference::manifest::NONE,
+    eps: 9.999999747378752e-06,
+    embd_scale: 1.0,
+    ..QWEN3_5_PREFIX
+};
+
+/// DeepSeek byte tokens; no norm weight, as GLM-5.3.
+const DEEPSEEK41_PREFIX: TracePrefix = TracePrefix {
+    table: [
+        191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206,
+        207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222,
+        223, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+        18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+        34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+        66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
+        82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 224,
+        225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240,
+        241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256,
+        257, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 258, 109, 110,
+        111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
+        127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
+        143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
+        159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174,
+        175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190,
+    ],
+    offset: 5,
+    embd_entry: 546,
+    norm_entry: keryx_verifiable_inference::manifest::NONE,
+    pre_norm: keryx_verifiable_inference::manifest::NONE,
+    eps: 9.999999682655225e-21,
+    embd_scale: 1.0,
+};
+
+const QWEN3_5_PREFIX: TracePrefix = match TRACE_PREFIXES {
+    [Some(p), ..] => p,
+    _ => panic!(),
+};
+
+/// Trace data of each tier of the H18 lineup; `None` = not traced.
+pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
+    Some(TraceTierH18 {
+        prefix_manifest: TraceManifest {
+            m_t: [
+                0x03, 0x0a, 0xf3, 0x2e, 0x77, 0xff, 0x5f, 0x9e, 0x8d, 0x1e, 0x37, 0x33, 0x7c, 0x27, 0xef, 0x89,
+                0x26, 0x5a, 0x50, 0xb8, 0x15, 0xde, 0x47, 0x3b, 0xe7, 0xb2, 0x9e, 0xc1, 0x2d, 0x26, 0xa3, 0xb5,
+            ],
+            n_entries: 252,
+            n_products: 249,
+        },
+        chain: TraceChain {
+            manifest: TraceManifest {
+                m_t: [
+                    0xb4, 0xb7, 0x36, 0xb1, 0x09, 0xd9, 0x1e, 0xae, 0x13, 0x00, 0x5d, 0xd9, 0xff, 0xae, 0xe7, 0x1d,
+                    0x1c, 0xfb, 0xb6, 0x5c, 0x2d, 0x36, 0xb9, 0x13, 0xb4, 0x2f, 0x45, 0x65, 0xcd, 0xbb, 0x0b, 0x32,
+                ],
+                n_entries: 348,
+                n_products: 249,
+            },
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+                n_layers: 32,
+                layer_base: 316,
+                embd_entry: 250,
+                eps: 9.999999974752427e-07,
+                embd_scale: 1.0,
+                trim_last: false,
+                n_used: 0,
+                n_attn: 0,
+                n_recur: 0,
+                seq_heads: 0,
+            },
+            prefix: KEV_PREFIX,
+        },
+        attn: TraceNext {
+            manifest: TraceManifest {
+                m_t: [
+                    0xf4, 0x40, 0xb6, 0x9d, 0xc8, 0xa0, 0x9f, 0xdc, 0x32, 0x45, 0xdb, 0x51, 0x57, 0x8f, 0x1d, 0xa6,
+                    0xb1, 0x9a, 0x45, 0x3d, 0xe1, 0x85, 0xbf, 0x22, 0x70, 0x0c, 0x2a, 0xa1, 0x5c, 0x09, 0x93, 0x3a,
+                ],
+                n_entries: 460,
+                n_products: 249,
+            },
+            n_attn: 8,
+            n_recur: 24,
+            seq_heads: 32,
+            n_sel: 0,
+            n_comp: 0,
+            n_engram: 0,
+        },
+        decision: Some(keryx_verifiable_inference::decision::DecisionCtx { head_rank: 248, marker_tok: 248_050, pointer_tok: 248_062, labels: &[] }),
+    }),
+    Some(TraceTierH18 {
+        prefix_manifest: TraceManifest {
+            m_t: [
+                0xe2, 0x92, 0x54, 0xc3, 0xe0, 0x5d, 0x3d, 0x8c, 0x78, 0x7c, 0x44, 0xa8, 0x50, 0x68, 0xab, 0xce,
+                0xbf, 0x5f, 0x8c, 0xf6, 0xd0, 0xb3, 0x3d, 0x50, 0x2c, 0x63, 0x53, 0x30, 0x91, 0x26, 0x94, 0x16,
+            ],
+            n_entries: 251,
+            n_products: 249,
+        },
+        chain: TraceChain {
+            manifest: TraceManifest {
+                m_t: [
+                    0x72, 0x03, 0x02, 0xd1, 0xf8, 0x80, 0xfc, 0xee, 0x19, 0x76, 0x9a, 0x49, 0xe1, 0x7d, 0xad, 0xd9,
+                    0xe2, 0x5f, 0x79, 0xc2, 0x51, 0xee, 0xc5, 0xf9, 0x01, 0x7e, 0x76, 0x9f, 0xea, 0x44, 0x7b, 0x8b,
+                ],
+                n_entries: 347,
+                n_products: 249,
+            },
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+                n_layers: 32,
+                layer_base: 315,
+                embd_entry: 249,
+                eps: 9.999999974752427e-07,
+                embd_scale: 1.0,
+                trim_last: true,
+                n_used: 0,
+                n_attn: 0,
+                n_recur: 0,
+                seq_heads: 0,
+            },
+            prefix: QWEN3_5_PREFIX,
+        },
+        attn: TraceNext {
+            manifest: TraceManifest {
+                m_t: [
+                    0x8d, 0x1a, 0xd3, 0x43, 0x70, 0xb2, 0x75, 0x4b, 0xc1, 0x14, 0x2d, 0x6b, 0x60, 0x82, 0xe8, 0x43,
+                    0x4f, 0xaa, 0x64, 0x19, 0xd8, 0xc8, 0x29, 0x69, 0xd7, 0x9e, 0xb6, 0x11, 0x98, 0x4c, 0xd4, 0xb0,
+                ],
+                n_entries: 459,
+                n_products: 249,
+            },
+            n_attn: 8,
+            n_recur: 24,
+            seq_heads: 32,
+            n_sel: 0,
+            n_comp: 0,
+            n_engram: 0,
+        },
+        decision: Some(keryx_verifiable_inference::decision::DecisionCtx {
+            head_rank: 248,
+            marker_tok: keryx_verifiable_inference::manifest::NONE,
+            pointer_tok: 271,
+            labels: &GLIDE_9B_LABELS,
+        }),
+    }),
+    Some(TraceTierH18 {
+        prefix_manifest: TraceManifest {
+            m_t: [
+                0x2c, 0x26, 0xc4, 0x2d, 0xe0, 0xd2, 0xee, 0x50, 0xe1, 0x65, 0xc8, 0x66, 0xba, 0x27, 0x43, 0xbc,
+                0x25, 0x7b, 0xb4, 0xcf, 0xad, 0xe3, 0x2f, 0xbb, 0x26, 0x53, 0x46, 0x0e, 0x14, 0x77, 0x09, 0x39,
+            ],
+            n_entries: 268,
+            n_products: 266,
+        },
+        chain: TraceChain {
+            manifest: TraceManifest {
+                m_t: [
+                    0x31, 0xf0, 0x75, 0x9e, 0x0a, 0xd1, 0xc4, 0x13, 0xdf, 0xc7, 0x44, 0x77, 0xdc, 0x7f, 0xf1, 0xbd,
+                    0x97, 0xb5, 0x08, 0x0b, 0xad, 0x7f, 0xad, 0x80, 0x03, 0x5e, 0xe8, 0xbc, 0xda, 0x71, 0x7a, 0x02,
+                ],
+                n_entries: 598,
+                n_products: 266,
+            },
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30,
+                n_layers: 30,
+                layer_base: 568,
+                embd_entry: 266,
+                eps: 9.999999974752427e-07,
+                embd_scale: 53.06599807739258,
+                trim_last: true,
+                n_used: 8,
+                n_attn: 0,
+                n_recur: 0,
+                seq_heads: 0,
+            },
+            prefix: GEMMA_4_26B_A4B_PREFIX,
+        },
+        attn: TraceNext {
+            manifest: TraceManifest {
+                m_t: [
+                    0xba, 0x8d, 0x48, 0x7d, 0x2e, 0x83, 0x70, 0xc6, 0xfb, 0x68, 0x2e, 0xcc, 0xcf, 0xaa, 0xc4, 0xfe,
+                    0xe8, 0x05, 0x1b, 0x00, 0x0e, 0x71, 0x51, 0xf4, 0x9f, 0x2f, 0x46, 0x56, 0xbc, 0x5f, 0xcd, 0x71,
+                ],
+                n_entries: 659,
+                n_products: 266,
+            },
+            n_attn: 30,
+            n_recur: 0,
+            seq_heads: 8,
+            n_sel: 0,
+            n_comp: 0,
+            n_engram: 0,
+        },
+        decision: None,
+    }),
+    Some(TraceTierH18 {
+        prefix_manifest: TraceManifest {
+            m_t: [
+                0x44, 0x75, 0x12, 0xa6, 0x49, 0x23, 0x1f, 0x4a, 0x40, 0xdd, 0x35, 0xd4, 0x75, 0x4e, 0x85, 0xa2,
+                0xd6, 0xaa, 0x4b, 0x96, 0x8e, 0xef, 0xb2, 0xfe, 0xcb, 0x2f, 0x1d, 0x7c, 0x17, 0x07, 0xbb, 0x75,
+            ],
+            n_entries: 739,
+            n_products: 737,
+        },
+        chain: TraceChain {
+            manifest: TraceManifest {
+                m_t: [
+                    0xc6, 0x57, 0x37, 0x5a, 0xd0, 0x48, 0x87, 0x5f, 0xbe, 0xac, 0x88, 0x4a, 0x5c, 0x6b, 0x38, 0x06,
+                    0x3c, 0x1a, 0x8c, 0xec, 0x6f, 0x32, 0x70, 0x1c, 0xb6, 0xc0, 0x52, 0x27, 0xcd, 0x44, 0x0f, 0x48,
+                ],
+                n_entries: 1120,
+                n_products: 737,
+            },
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48,
+                n_layers: 48,
+                layer_base: 1072,
+                embd_entry: 737,
+                eps: 9.999999974752427e-07,
+                embd_scale: 1.0,
+                trim_last: false,
+                n_used: 8,
+                n_attn: 0,
+                n_recur: 0,
+                seq_heads: 0,
+            },
+            prefix: INKLING_2_MINI_PREFIX,
+        },
+        attn: TraceNext {
+            manifest: TraceManifest {
+                m_t: [
+                    0xc6, 0x57, 0x37, 0x5a, 0xd0, 0x48, 0x87, 0x5f, 0xbe, 0xac, 0x88, 0x4a, 0x5c, 0x6b, 0x38, 0x06,
+                    0x3c, 0x1a, 0x8c, 0xec, 0x6f, 0x32, 0x70, 0x1c, 0xb6, 0xc0, 0x52, 0x27, 0xcd, 0x44, 0x0f, 0x48,
+                ],
+                n_entries: 1120,
+                n_products: 737,
+            },
+            n_attn: 48,
+            n_recur: 0,
+            seq_heads: 8,
+            n_sel: 0,
+            n_comp: 0,
+            n_engram: 0,
+        },
+        decision: None,
+    }),
+    Some(TraceTierH18 {
+        prefix_manifest: TraceManifest {
+            m_t: [
+                0xc1, 0xd3, 0x9a, 0xe1, 0x33, 0x9f, 0xf9, 0xbc, 0x90, 0xe1, 0x7e, 0x6d, 0xe0, 0x0d, 0xc9, 0x6f,
+                0xd5, 0xba, 0x38, 0xa7, 0xb5, 0xb9, 0xdf, 0xa1, 0xd2, 0x8d, 0xac, 0xa3, 0x80, 0x51, 0x24, 0xb7,
+            ],
+            n_entries: 498,
+            n_products: 496,
+        },
+        chain: TraceChain {
+            manifest: TraceManifest {
+                m_t: [
+                    0xc9, 0xb9, 0x75, 0x56, 0x4b, 0x63, 0xa6, 0xbc, 0xfe, 0x2a, 0xd9, 0x6b, 0x19, 0x79, 0xd1, 0x27,
+                    0xf9, 0x70, 0x05, 0x3a, 0xf4, 0xde, 0x12, 0xd1, 0x68, 0xdd, 0x16, 0x68, 0x28, 0x79, 0x4b, 0x63,
+                ],
+                n_entries: 690,
+                n_products: 496,
+            },
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+                n_layers: 64,
+                layer_base: 626,
+                embd_entry: 496,
+                eps: 9.999999974752427e-07,
+                embd_scale: 1.0,
+                trim_last: true,
+                n_used: 0,
+                n_attn: 0,
+                n_recur: 0,
+                seq_heads: 0,
+            },
+            prefix: QWEN3_8_TURBO_PREFIX,
+        },
+        attn: TraceNext {
+            manifest: TraceManifest {
+                m_t: [
+                    0x9a, 0xb9, 0x7c, 0xe8, 0x6a, 0x75, 0xe9, 0xa7, 0x92, 0x8a, 0x65, 0x21, 0x0c, 0x22, 0x0c, 0x19,
+                    0x26, 0x6a, 0xf2, 0x51, 0x8e, 0xc2, 0x52, 0xe6, 0x0b, 0x08, 0x33, 0x5a, 0xdb, 0x2f, 0x7c, 0xc2,
+                ],
+                n_entries: 914,
+                n_products: 496,
+            },
+            n_attn: 16,
+            n_recur: 48,
+            seq_heads: 48,
+            n_sel: 0,
+            n_comp: 0,
+            n_engram: 0,
+        },
+        decision: None,
+    }),
+    Some(TraceTierH18 {
+        prefix_manifest: TraceManifest {
+            m_t: [
+                0x96, 0x36, 0x7d, 0xda, 0x94, 0x54, 0x5e, 0x09, 0xf2, 0x5a, 0x26, 0x01, 0x69, 0x1b, 0x9e, 0x97,
+                0x87, 0x18, 0xa7, 0xb3, 0xdc, 0x01, 0xef, 0x8f, 0x3a, 0xf7, 0x82, 0x57, 0x3b, 0xce, 0x1e, 0xa9,
+            ],
+            n_entries: 571,
+            n_products: 534,
+        },
+        chain: TraceChain {
+            manifest: TraceManifest {
+                m_t: [
+                    0x81, 0xa0, 0x14, 0x3c, 0x03, 0xc7, 0x36, 0x70, 0x7a, 0x89, 0x5b, 0x2f, 0x8f, 0x2e, 0xc2, 0x4e,
+                    0x17, 0x0e, 0x4d, 0xd4, 0x09, 0x36, 0xe6, 0x36, 0xf8, 0x30, 0x6c, 0x29, 0x2c, 0x09, 0xe8, 0x33,
+                ],
+                n_entries: 777,
+                n_products: 534,
+            },
+            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+                n_layers: 42,
+                layer_base: 735,
+                embd_entry: 569,
+                eps: 9.999999974752427e-07,
+                embd_scale: 1.0,
+                trim_last: true,
+                n_used: 8,
+                n_attn: 0,
+                n_recur: 0,
+                seq_heads: 0,
+            },
+            prefix: LING_3_2_AIR_PREFIX,
+        },
+        attn: TraceNext {
+            manifest: TraceManifest {
+                m_t: [
+                    0x1c, 0x39, 0x42, 0x16, 0x6b, 0x7c, 0x72, 0x9a, 0x24, 0xb3, 0x10, 0x0b, 0x9c, 0x8a, 0x16, 0x12,
+                    0x0c, 0xe6, 0x59, 0x97, 0x75, 0xc5, 0xf5, 0x84, 0x31, 0xf2, 0x20, 0xb7, 0x92, 0x44, 0xa0, 0x1f,
+                ],
+                n_entries: 994,
+                n_products: 534,
+            },
+            n_attn: 7,
+            n_recur: 35,
+            seq_heads: 32,
+            n_sel: 0,
+            n_comp: 0,
+            n_engram: 0,
+        },
+        decision: None,
+    }),
+    Some(TraceTierH18 {
+        prefix_manifest: TraceManifest {
+            m_t: [
+                0xc8, 0x5f, 0x9f, 0x00, 0xc1, 0xad, 0x0b, 0xb3, 0xce, 0x65, 0x20, 0xa5, 0x05, 0xed, 0xef, 0x75,
+                0xbb, 0x24, 0x94, 0xf3, 0xcf, 0x3f, 0x3c, 0xed, 0x43, 0xa3, 0x82, 0x7b, 0xdb, 0xa1, 0x77, 0xc2,
+            ],
+            n_entries: 804,
+            n_products: 768,
+        },
+        chain: TraceChain {
+            manifest: TraceManifest {
+                m_t: [
+                    0xe2, 0x86, 0x98, 0x36, 0x1c, 0xe8, 0x8e, 0x4c, 0x42, 0x73, 0x4d, 0xf8, 0xab, 0xa4, 0x42, 0xbd,
+                    0x1c, 0x26, 0xca, 0x1d, 0xfe, 0x26, 0x09, 0x17, 0x01, 0xcf, 0x16, 0x69, 0x7c, 0x74, 0x17, 0xf7,
+                ],
+                n_entries: 1124,
+                n_products: 768,
+            },
+            ctx: keryx_verifiable_inference::chain::ChainCtx {
+                recur_out_f16: true,
+                n_layers: 45,
+                layer_base: 1079,
+                embd_entry: 802,
+                eps: 9.999999747378752e-06,
+                embd_scale: 1.0,
+                trim_last: false,
+                n_used: 8,
+                n_attn: 0,
+                n_recur: 0,
+                seq_heads: 0,
+                n_sel: 0,
+                n_comp: 0,
+                n_engram: 0,
+                n_moe_out: 0,
+            },
+            prefix: GLM5_3_FLASH_PREFIX,
+        },
+        attn: TraceNext {
+            manifest: TraceManifest {
+                m_t: [
+                    0xf6, 0xb1, 0xd9, 0xb2, 0x1f, 0xa5, 0x99, 0x4a, 0x31, 0x52, 0xe6, 0x51, 0x97, 0x24, 0x02, 0xf7,
+                    0x35, 0x20, 0x9b, 0x7b, 0xe9, 0xbd, 0x0e, 0x3d, 0x9a, 0xc9, 0x71, 0xc8, 0x6a, 0xf7, 0xa2, 0x73,
+                ],
+                n_entries: 1372,
+                n_products: 768,
+            },
+            n_attn: 11,
+            n_recur: 34,
+            seq_heads: 64,
+            n_sel: 11,
+            n_comp: 0,
+            n_engram: 0,
+        },
+        decision: None,
+    }),
+    Some(TraceTierH18 {
+        prefix_manifest: TraceManifest {
+            m_t: [
+                0x5d, 0x6d, 0xbd, 0x55, 0x9b, 0x8e, 0xbe, 0xc6, 0x6e, 0xdd, 0xf5, 0xf2, 0x7e, 0x09, 0x60, 0xb4,
+                0xf1, 0x63, 0x5b, 0xc6, 0x67, 0x37, 0xf3, 0x87, 0xdc, 0x9c, 0x60, 0x3a, 0xc0, 0x92, 0x9c, 0xc1,
+            ],
+            n_entries: 548,
+            n_products: 546,
+        },
+        // attention is active wherever this lineup is: the chain fields hold the attention manifest
+        chain: TraceChain {
+            manifest: TraceManifest {
+                m_t: [
+                    0xe8, 0x96, 0x97, 0xa3, 0xa8, 0x50, 0x86, 0xd4, 0x90, 0x85, 0xd8, 0x20, 0x43, 0x78, 0xa1, 0xc0,
+                    0x2a, 0x47, 0x9a, 0x86, 0x26, 0x97, 0x27, 0x0c, 0x32, 0xcf, 0x40, 0xad, 0x78, 0xb0, 0x0e, 0x98,
+                ],
+                n_entries: 962,
+                n_products: 546,
+            },
+            ctx: keryx_verifiable_inference::chain::ChainCtx {
+                recur_out_f16: true,
+                n_layers: 40,
+                layer_base: 832,
+                embd_entry: 546,
+                eps: 9.999999682655225e-21,
+                embd_scale: 1.0,
+                trim_last: false,
+                n_used: 6,
+                n_attn: 0,
+                n_recur: 0,
+                seq_heads: 0,
+                n_sel: 0,
+                n_comp: 0,
+                n_engram: 0,
+                n_moe_out: 0,
+            },
+            prefix: DEEPSEEK41_PREFIX,
+        },
+        attn: TraceNext {
+            manifest: TraceManifest {
+                m_t: [
+                    0xe8, 0x96, 0x97, 0xa3, 0xa8, 0x50, 0x86, 0xd4, 0x90, 0x85, 0xd8, 0x20, 0x43, 0x78, 0xa1, 0xc0,
+                    0x2a, 0x47, 0x9a, 0x86, 0x26, 0x97, 0x27, 0x0c, 0x32, 0xcf, 0x40, 0xad, 0x78, 0xb0, 0x0e, 0x98,
+                ],
+                n_entries: 962,
+                n_products: 546,
+            },
+            n_attn: 40,
+            n_recur: 0,
+            seq_heads: 1,
+            n_sel: 9,
+            n_comp: 4,
+            n_engram: 2,
+        },
+        decision: None,
     }),
 ];
 
@@ -1134,21 +1897,35 @@ pub struct TraceRules {
     pub audit_all: bool,
     /// An audit also needs the attention opening of the response.
     pub attention: bool,
+    /// An audit also needs the decision opening of the response.
+    pub decision: Option<keryx_verifiable_inference::decision::DecisionCtx>,
+    /// The stage-2 trace piece may come in parts.
+    pub chain_parts: bool,
 }
 
-/// Audit rules of `tier` in the H14 lineup; `prefix` selects the prefix rule and its manifests,
+/// Audit rules of `tier` in `lineup`; `prefix` selects the prefix rule and its manifests,
 /// `chain` stage 2 and its manifests, `attention` the attention manifests of the tiers that have one.
-pub fn trace_rules(tier: u8, prefix: bool, audit_all: bool, chain: bool, attention: bool) -> Option<TraceRules> {
+pub fn trace_rules(tier: u8, prefix: bool, audit_all: bool, chain: bool, attention: bool, lineup: Lineup) -> Option<TraceRules> {
+    let h18 = match lineup {
+        Lineup::H18 => Some(TRACE_TIERS_H18.get(tier as usize)?.clone()?),
+        Lineup::H14 => None,
+    };
+    let t = lineup.tiers().get(tier as usize)?;
     if chain {
-        let mut c = TRACE_CHAINS_H15.get(tier as usize)?.clone()?;
-        let attn = if attention { *TRACE_ATTN_H_NEXT.get(tier as usize)? } else { None };
+        let (mut c, next) = match &h18 {
+            Some(h) => (h.chain.clone(), Some(h.attn)),
+            None => (TRACE_CHAINS_H15.get(tier as usize)?.clone()?, *TRACE_ATTN_H_NEXT.get(tier as usize)?),
+        };
+        let attn = if attention { next } else { None };
         if let Some(n) = &attn {
             c.manifest = n.manifest;
             c.ctx.n_attn = n.n_attn;
             c.ctx.n_recur = n.n_recur;
             c.ctx.seq_heads = n.seq_heads;
+            c.ctx.n_sel = n.n_sel;
+            c.ctx.n_comp = n.n_comp;
+            c.ctx.n_engram = n.n_engram;
         }
-        let t = POM_TIERS_H14.get(tier as usize)?;
         let ctx = keryx_verifiable_inference::verify::TierCtx {
             r_t: t.root,
             n_chunks: t.chunks,
@@ -1156,11 +1933,14 @@ pub fn trace_rules(tier: u8, prefix: bool, audit_all: bool, chain: bool, attenti
             n_entries: c.manifest.n_entries,
             n_products: c.manifest.n_products,
         };
-        return Some(TraceRules { ctx, prefix: Some(c.prefix), chain: Some(c.ctx), audit_all, attention: attn.is_some() });
+        let decision = h18.as_ref().and_then(|h| h.decision);
+        return Some(TraceRules { ctx, prefix: Some(c.prefix), chain: Some(c.ctx), audit_all, attention: attn.is_some(), decision, chain_parts: h18.is_some() });
     }
-    let manifests = if prefix { &TRACE_MANIFESTS_PREFIX } else { &TRACE_MANIFESTS_H14 };
-    let m = (*manifests.get(tier as usize)?)?;
-    let t = POM_TIERS_H14.get(tier as usize)?;
+    let m = match &h18 {
+        Some(h) if prefix => h.prefix_manifest,
+        Some(_) => return None,
+        None => (*(if prefix { &TRACE_MANIFESTS_PREFIX } else { &TRACE_MANIFESTS_H14 }).get(tier as usize)?)?,
+    };
     let ctx = keryx_verifiable_inference::verify::TierCtx {
         r_t: t.root,
         n_chunks: t.chunks,
@@ -1168,54 +1948,76 @@ pub fn trace_rules(tier: u8, prefix: bool, audit_all: bool, chain: bool, attenti
         n_entries: m.n_entries,
         n_products: m.n_products,
     };
-    let prefix = if prefix { Some(TRACE_PREFIXES.get(tier as usize)?.clone()?) } else { None };
-    Some(TraceRules { ctx, prefix, chain: None, audit_all, attention: false })
+    let prefix = match (&h18, prefix) {
+        (_, false) => None,
+        (Some(h), true) => Some(h.chain.prefix.clone()),
+        (None, true) => Some(TRACE_PREFIXES.get(tier as usize)?.clone()?),
+    };
+    Some(TraceRules { ctx, prefix, chain: None, audit_all, attention: false, decision: None, chain_parts: false })
 }
 
 /// Context floor of each tier of the H14 lineup, in tokens: the context a responder is held to.
 /// Must equal the miner's `ctx_floor` per model.
 pub const CONTEXT_FLOORS_H14: [u32; 5] = [8_192, 32_768, 32_768, 32_768, 32_768];
 
+/// Context floor of each `POM_TIERS_H18` tier, in tokens.
+pub const CONTEXT_FLOORS_H18: &[u32] = &[32_768, 32_768, 32_768, 32_768, 32_768, 32_768, 32_768, 32_768];
+
+const _: () = assert!(CONTEXT_FLOORS_H18.len() == POM_TIERS_H18.len());
+
 /// Positions the chat template and the request prefix add to a prompt, at most.
 pub const CONTEXT_OVERHEAD_TOKENS: u32 = 512;
 
 /// Context floor of `tier`, in tokens.
-pub fn context_floor(tier: u8) -> Option<u32> {
-    CONTEXT_FLOORS_H14.get(tier as usize).copied()
+pub fn context_floor(tier: u8, lineup: Lineup) -> Option<u32> {
+    let floors: &[u32] = match lineup {
+        Lineup::H14 => &CONTEXT_FLOORS_H14,
+        Lineup::H18 => CONTEXT_FLOORS_H18,
+    };
+    floors.get(tier as usize).copied()
 }
 
 /// Longest prompt, in bytes, sure to fit the context floor of `tier` under `max_tokens`: a
 /// token spans at least one byte.
-pub fn safe_prompt_len(tier: u8, max_tokens: u32) -> Option<u32> {
-    Some(context_floor(tier)?.saturating_sub(max_tokens.saturating_add(CONTEXT_OVERHEAD_TOKENS)))
+pub fn safe_prompt_len(tier: u8, max_tokens: u32, lineup: Lineup) -> Option<u32> {
+    Some(context_floor(tier, lineup)?.saturating_sub(max_tokens.saturating_add(CONTEXT_OVERHEAD_TOKENS)))
 }
 
 /// Whether a traced prompt of `n_prompt` positions fits the context floor of `tier` with its
 /// `max_tokens` budget.
-pub fn prompt_fits_floor(tier: u8, n_prompt: u32, max_tokens: u32) -> bool {
-    context_floor(tier).is_some_and(|floor| n_prompt.saturating_add(max_tokens) <= floor)
+pub fn prompt_fits_floor(tier: u8, n_prompt: u32, max_tokens: u32, lineup: Lineup) -> bool {
+    context_floor(tier, lineup).is_some_and(|floor| n_prompt.saturating_add(max_tokens) <= floor)
 }
 
-/// Tier lineup of the service ledger and the provider queries: the H14 set once
-/// `private_inference_activation` is live, else the H6 set.
-pub fn service_tiers(private_inference_active: bool) -> &'static [crate::pom::PomTier] {
-    if private_inference_active { POM_TIERS_H14 } else { POM_TIERS_H6 }
+/// Tier lineup of the service ledger and the provider queries: the H18 set once `h18_activation`
+/// is live, else the H14 set once `private_inference_activation` is live, else the H6 set.
+pub fn service_tiers(private_inference_active: bool, h18_active: bool) -> &'static [crate::pom::PomTier] {
+    if h18_active {
+        POM_TIERS_H18
+    } else if private_inference_active {
+        POM_TIERS_H14
+    } else {
+        POM_TIERS_H6
+    }
 }
 
-/// Possession anchors for a block at `daa_score`: the H14 set once `private_inference_activation`
-/// is live, else the H6 set, else the H5 set once `h5_activation` is live (tier-0 model swap),
+/// Possession anchors for a block at `daa_score`: the H18 set once `h18_activation` is live, the
+/// H14 set once `private_inference_activation` is live, else the H6 set, else the H5 set once `h5_activation` is live (tier-0 model swap),
 /// else the H4 candle-free set, else the 5-tier H2 set once `very_light_activation`, else the
 /// legacy 4-tier set. The choice MUST be made per block from that block's own DAA (never
 /// frozen) — an archival/IBD node recomputing an older block under a newer scheme would validate
 /// against the wrong anchors and reject the chain.
 pub fn pom_tiers(
+    h18_active: bool,
     private_inference_active: bool,
     pom_v3_active: bool,
     h5_active: bool,
     coin_age_active: bool,
     very_light_active: bool,
 ) -> &'static [crate::pom::PomTier] {
-    if private_inference_active {
+    if h18_active {
+        POM_TIERS_H18
+    } else if private_inference_active {
         POM_TIERS_H14
     } else if pom_v3_active {
         POM_TIERS_H6
@@ -1272,12 +2074,27 @@ pub const TIER_REWARD_BPS_H2: [u64; 5] = [6_800, 7_600, 8_400, 9_200, 10_000];
 ///   4  Kimi-48B        0%
 pub const TIER_REWARD_BPS_H6: [u64; 5] = [6_000, 7_000, 8_000, 9_000, 10_000];
 
-/// Tier-reward schedule for a block at `daa_score`: 5-tier H6 once `pom_v3_activation` is live,
-/// 5-tier H2 once `very_light_activation`, legacy 4-tier before. Chosen per block from that block's
-/// own DAA (never frozen) — same gating discipline as `pom_tiers`, so archival/IBD recomputation of
-/// older blocks stays canonical.
-pub fn tier_reward_bps(very_light_active: bool, pom_v3_active: bool) -> &'static [u64] {
-    if pom_v3_active {
+/// H18 (8-tier) tier-reward schedule, gated by `h18_activation`. A value above the divisor pays
+/// its excess from the tier reserve, which collects the shortfall of the values below it.
+pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [4_500, 6_000, 7_500, 8_500, 9_500, 25_000, 28_000, 54_000];
+
+/// Ceiling of the tier reserve, in sompi (about six hours of inflow); inflow above it is burned.
+pub const TIER_RESERVE_CAP_SOMPI: u64 = 360_000 * crate::constants::SOMPI_PER_KASPA;
+
+/// Chain blocks over which the tier excess average of the reserve is taken.
+pub const TIER_RESERVE_AVERAGE_BLOCKS: u64 = 3_000;
+
+/// Chain blocks of average excess the reserve must hold for draws to be paid in full.
+pub const TIER_RESERVE_HORIZON_BLOCKS: u64 = 600;
+
+/// Tier-reward schedule for a block at `daa_score`: 8-tier H18 once `h18_activation` is live,
+/// 5-tier H6 once `pom_v3_activation` is live, 5-tier H2 once `very_light_activation`, legacy
+/// 4-tier before. Chosen per block from that block's own DAA (never frozen) — same gating
+/// discipline as `pom_tiers`, so archival/IBD recomputation of older blocks stays canonical.
+pub fn tier_reward_bps(very_light_active: bool, pom_v3_active: bool, h18_active: bool) -> &'static [u64] {
+    if h18_active {
+        &TIER_REWARD_BPS_H18
+    } else if pom_v3_active {
         &TIER_REWARD_BPS_H6
     } else if very_light_active {
         &TIER_REWARD_BPS_H2
@@ -2034,6 +2851,8 @@ pub struct Params {
     pub pad_margin_activation: ForkActivation,
     /// H17: ratio-reward production of an address on probation, see `ratio_probation_production`.
     pub ratio_probation_activation: ForkActivation,
+    /// H18: the 8-tier lineup (`POM_TIERS_H18`) and its per-tier rules.
+    pub h18_activation: ForkActivation,
     /// DAA window during which an escrow claim stays burnable (`collateral::SERVICE_BURNABLE_WINDOW_DAA`
     /// on mainnet; shrunk on test networks together with the depths).
     pub service_burnable_window_daa: u64,
@@ -2323,6 +3142,7 @@ impl Params {
             audit_queue_activation: self.audit_queue_activation,
             pad_margin_activation: self.pad_margin_activation,
             ratio_probation_activation: self.ratio_probation_activation,
+            h18_activation: self.h18_activation,
             service_burnable_window_daa: self.service_burnable_window_daa,
 
             chain_anchor: self.chain_anchor,
@@ -2558,6 +3378,7 @@ pub const MAINNET_PARAMS: Params = Params {
     audit_queue_activation: ForkActivation::new(H16_ACTIVATION_DAA),
     pad_margin_activation: ForkActivation::new(H16_ACTIVATION_DAA),
     ratio_probation_activation: ForkActivation::new(H17_ACTIVATION_DAA),
+    h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: Some((CHAIN_ANCHOR_HASH, CHAIN_ANCHOR_DAA)),
     service_state_checkpoint: Some((SERVICE_STATE_CHECKPOINT_DAA, SERVICE_STATE_CHECKPOINT)),
@@ -2702,8 +3523,8 @@ pub const TESTNET_PARAMS: Params = Params {
     trace_seed_bind_activation: ForkActivation::new(TESTNET_H15_ACTIVATION_DAA),
     attention_activation: ForkActivation::new(TESTNET_H15_ACTIVATION_DAA),
     service_ledger_activation: ForkActivation::new(1),
-    production_index_activation: ForkActivation::new(500),
-    exact_verification_activation: ForkActivation::new(500),
+    production_index_activation: ForkActivation::new(1),
+    exact_verification_activation: ForkActivation::new(1),
     suspension_pov_activation: ForkActivation::new(TESTNET_H16_ACTIVATION_DAA),
     untraced_response_activation: ForkActivation::new(TESTNET_H16_ACTIVATION_DAA),
     answer_shape_window_activation: ForkActivation::new(TESTNET_H16_ACTIVATION_DAA),
@@ -2712,6 +3533,7 @@ pub const TESTNET_PARAMS: Params = Params {
     audit_queue_activation: ForkActivation::new(TESTNET_H16_ACTIVATION_DAA),
     pad_margin_activation: ForkActivation::new(TESTNET_H16_ACTIVATION_DAA),
     ratio_probation_activation: ForkActivation::new(TESTNET_H17_ACTIVATION_DAA),
+    h18_activation: ForkActivation::new(TESTNET_H18_ACTIVATION_DAA),
     service_burnable_window_daa: 6_000,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -2829,6 +3651,7 @@ pub const SIMNET_PARAMS: Params = Params {
     audit_queue_activation: ForkActivation::never(),
     pad_margin_activation: ForkActivation::never(),
     ratio_probation_activation: ForkActivation::never(),
+    h18_activation: ForkActivation::never(),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -2940,6 +3763,7 @@ pub const DEVNET_PARAMS: Params = Params {
     audit_queue_activation: ForkActivation::never(),
     pad_margin_activation: ForkActivation::never(),
     ratio_probation_activation: ForkActivation::never(),
+    h18_activation: ForkActivation::never(),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -3059,11 +3883,11 @@ mod pad_table_tests {
         for t in 0..POM_TIERS_H14.len() {
             assert_eq!(POM_V5_PAD_TILES_H16[t], POM_V5_PAD_TILES_H14[t] - 204_800);
             assert!(POM_V5_PAD_TILES_H16[t] > 0);
-            assert_eq!(pom_v5_pad_tiles(t as u8, false), POM_V5_PAD_TILES_H14[t]);
-            assert_eq!(pom_v5_pad_tiles(t as u8, true), POM_V5_PAD_TILES_H16[t]);
+            assert_eq!(pom_v5_pad_tiles(t as u8, false, Lineup::H14), POM_V5_PAD_TILES_H14[t]);
+            assert_eq!(pom_v5_pad_tiles(t as u8, true, Lineup::H14), POM_V5_PAD_TILES_H16[t]);
         }
-        assert_eq!(pom_v5_pad_tiles(POM_TIERS_H14.len() as u8, false), 0);
-        assert_eq!(pom_v5_pad_tiles(POM_TIERS_H14.len() as u8, true), 0);
+        assert_eq!(pom_v5_pad_tiles(POM_TIERS_H14.len() as u8, false, Lineup::H14), 0);
+        assert_eq!(pom_v5_pad_tiles(POM_TIERS_H14.len() as u8, true, Lineup::H14), 0);
     }
 
     #[test]
@@ -3083,7 +3907,7 @@ mod pad_table_tests {
                 assert_eq!(g.daa_score(), expected);
             }
         }
-        assert!(TESTNET_H16_ACTIVATION_DAA > TESTNET_H15_ACTIVATION_DAA);
+        assert!(TESTNET_H16_ACTIVATION_DAA >= TESTNET_H15_ACTIVATION_DAA);
         assert!(H16_ACTIVATION_DAA > H15_ACTIVATION_DAA);
         assert_eq!(H16_ACTIVATION_DAA, 147_000_000);
     }
@@ -3112,11 +3936,215 @@ mod pad_table_tests {
     }
 
     #[test]
+    fn h18_gate_waits_for_the_full_lineup() {
+        for p in [&MAINNET_PARAMS, &TESTNET_PARAMS, &SIMNET_PARAMS, &DEVNET_PARAMS] {
+            assert!(
+                p.h18_activation == ForkActivation::never() || POM_TIERS_H18.len() == H18_TIER_COUNT,
+                "H18 scheduled with {} of {H18_TIER_COUNT} tiers pinned",
+                POM_TIERS_H18.len()
+            );
+        }
+    }
+
+    #[test]
+    fn h18_traces_tiers_0_and_1() {
+        for t in (0..H18_TIER_COUNT as u8).filter(|t| *t > 7) {
+            assert!(trace_rules(t, true, true, true, true, Lineup::H18).is_none());
+            assert!(trace_rules(t, true, true, false, false, Lineup::H18).is_none());
+        }
+        assert!(trace_rules(1, false, true, false, false, Lineup::H18).is_none());
+        let t1 = TRACE_TIERS_H18[1].as_ref().unwrap();
+        let attn = trace_rules(1, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[1].root, POM_TIERS_H18[1].chunks));
+        assert_eq!(attn.ctx.m_t, t1.attn.manifest.m_t);
+        assert!(attn.attention);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_attn, ch.n_recur, ch.seq_heads), (8, 24, 32));
+        let base = trace_rules(1, true, true, true, false, Lineup::H18).unwrap();
+        assert_eq!(base.ctx.m_t, t1.chain.manifest.m_t);
+        assert!(!base.attention && base.chain.unwrap().n_attn == 0);
+        let pre = trace_rules(1, true, true, false, false, Lineup::H18).unwrap();
+        assert_eq!(pre.ctx.m_t, t1.prefix_manifest.m_t);
+        assert!(pre.chain.is_none());
+        // the Qwen3.5 tokenizer of H14 tier 0, not the GLM one of H14 tier 1
+        for r in [&attn, &base, &pre] {
+            assert_eq!(r.prefix.as_ref(), TRACE_PREFIXES[0].as_ref());
+            assert_ne!(r.ctx.m_t, trace_rules(1, true, true, true, true, Lineup::H14).unwrap().ctx.m_t);
+        }
+        assert!(pre.decision.is_none());
+        for r in [&attn, &base] {
+            let d = r.decision.unwrap();
+            assert_eq!((d.head_rank, d.pointer_tok, d.labels.len(), d.labels[0], d.labels[25]), (248, 271, 255, 32, 57));
+            assert!(d.head_rank < r.ctx.n_products as u32);
+        }
+    }
+
+    #[test]
+    fn h18_tier_4_traces_qwen3_8_turbo() {
+        let t4 = TRACE_TIERS_H18[4].as_ref().unwrap();
+        let attn = trace_rules(4, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[4].root, POM_TIERS_H18[4].chunks));
+        assert_eq!(attn.ctx.m_t, t4.attn.manifest.m_t);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_layers, ch.n_attn, ch.n_recur, ch.seq_heads, ch.trim_last), (64, 16, 48, 48, true));
+        let p = attn.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry), (6, 496, 497));
+    }
+
+    #[test]
+    fn h18_tier_7_traces_deepseek_v4_1_flash() {
+        assert_eq!(POM_TIERS_H18[7].model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        let t7 = TRACE_TIERS_H18[7].as_ref().unwrap();
+        let attn = trace_rules(7, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[7].root, POM_TIERS_H18[7].chunks));
+        assert_eq!(attn.ctx.m_t, t7.attn.manifest.m_t);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_layers, ch.n_attn, ch.seq_heads, ch.n_sel, ch.n_comp, ch.n_engram), (40, 40, 1, 9, 4, 2));
+        let p = attn.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table[0], p.table[0xff]), (5, 546, keryx_verifiable_inference::manifest::NONE, 191, 190));
+    }
+
+    #[test]
+    fn recurrent_output_f16_slack_is_h18_only() {
+        for t in 0..H18_TIER_COUNT as u8 {
+            for attn in [true, false] {
+                assert!(trace_rules(t, true, true, true, attn, Lineup::H18).unwrap().chain.unwrap().recur_out_f16);
+            }
+        }
+        let mut pre = 0;
+        for t in 0..5u8 {
+            if let Some(ch) = trace_rules(t, true, true, true, true, Lineup::H14).and_then(|r| r.chain) {
+                assert!(!ch.recur_out_f16);
+                pre += 1;
+            }
+        }
+        assert!(pre > 0);
+    }
+
+    #[test]
+    fn h18_tier_5_traces_ling_3_2_air() {
+        assert_eq!(POM_TIERS_H18[5].model_id, LING_3_2_AIR_MODEL_ID);
+        let t5 = TRACE_TIERS_H18[5].as_ref().unwrap();
+        let attn = trace_rules(5, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[5].root, POM_TIERS_H18[5].chunks));
+        assert_eq!(attn.ctx.m_t, t5.attn.manifest.m_t);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_layers, ch.layer_base, ch.n_used, ch.n_attn, ch.n_recur, ch.seq_heads, ch.trim_last), (42, 735, 8, 7, 35, 32, true));
+        let base = trace_rules(5, true, true, true, false, Lineup::H18).unwrap();
+        assert_eq!((base.ctx.m_t, base.chain.unwrap().n_attn), (t5.chain.manifest.m_t, 0));
+        let p = attn.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table), (6, 569, 570, QWEN3_5_PREFIX.table));
+        assert!(attn.decision.is_none());
+    }
+
+    #[test]
+    fn h18_tier_6_traces_glm_5_3_flash() {
+        assert_eq!(POM_TIERS_H18[6].model_id, GLM_5_3_FLASH_MODEL_ID);
+        let t6 = TRACE_TIERS_H18[6].as_ref().unwrap();
+        let attn = trace_rules(6, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[6].root, POM_TIERS_H18[6].chunks));
+        assert_eq!(attn.ctx.m_t, t6.attn.manifest.m_t);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_layers, ch.n_attn, ch.n_recur, ch.seq_heads, ch.n_sel, ch.trim_last), (45, 11, 34, 64, 11, false));
+        let base = trace_rules(6, true, true, true, false, Lineup::H18).unwrap();
+        assert_eq!((base.ctx.m_t, base.chain.unwrap().n_sel), (t6.chain.manifest.m_t, 0));
+        let p = attn.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry), (13, 802, keryx_verifiable_inference::manifest::NONE));
+        assert_eq!(p.table, QWEN3_5_PREFIX.table);
+    }
+
+    #[test]
+    fn h18_tier_2_traces_gemma_4_26b_a4b() {
+        assert_eq!(POM_TIERS_H18[2].model_id, GEMMA_4_26B_A4B_MODEL_ID);
+        let t2 = TRACE_TIERS_H18[2].as_ref().unwrap();
+        let attn = trace_rules(2, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[2].root, POM_TIERS_H18[2].chunks));
+        assert_eq!(attn.ctx.m_t, t2.attn.manifest.m_t);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_layers, ch.layer_base, ch.n_used, ch.n_attn, ch.n_recur, ch.seq_heads, ch.trim_last, ch.n_moe_out), (30, 568, 8, 30, 0, 8, true, 30));
+        let p = attn.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table), (7, 266, 267, TRACE_PREFIXES[2].as_ref().unwrap().table));
+        assert!(attn.decision.is_none());
+    }
+
+    #[test]
+    fn h18_tier_3_traces_inkling_2_mini() {
+        assert_eq!(POM_TIERS_H18[3].model_id, INKLING_2_MINI_MODEL_ID);
+        let t3 = TRACE_TIERS_H18[3].as_ref().unwrap();
+        let attn = trace_rules(3, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[3].root, POM_TIERS_H18[3].chunks));
+        assert_eq!(attn.ctx.m_t, t3.attn.manifest.m_t);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_layers, ch.layer_base, ch.n_used, ch.n_attn, ch.n_recur, ch.seq_heads, ch.trim_last, ch.n_moe_out), (48, 1072, 8, 48, 0, 8, false, 48));
+        let p = attn.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.pre_norm, p.table), (5, 737, 739, 1047, TRACE_PREFIXES[0].as_ref().unwrap().table));
+        assert!(attn.decision.is_none());
+    }
+
+    #[test]
+    fn h18_tier_0_is_the_traced_decision_model() {
+        assert!(is_decision_model(&KEV_4B_MODEL_ID) && is_decision_model(&GLIDE_9B_MODEL_ID) && !is_decision_model(&GEMMA_4_26B_A4B_MODEL_ID));
+        assert_eq!(POM_TIERS_H18[0].model_id, KEV_4B_MODEL_ID);
+        let t0 = TRACE_TIERS_H18[0].as_ref().unwrap();
+        let attn = trace_rules(0, true, true, true, true, Lineup::H18).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H18[0].root, POM_TIERS_H18[0].chunks));
+        assert_eq!(attn.ctx.m_t, t0.attn.manifest.m_t);
+        let d = attn.decision.unwrap();
+        assert_eq!((d.head_rank, d.marker_tok, d.pointer_tok), (248, 248_050, 248_062));
+        assert!(d.head_rank < attn.ctx.n_products as u32);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_attn, ch.n_recur, ch.seq_heads, ch.trim_last), (8, 24, 32, false));
+        let p = attn.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table), (1, 250, 251, TRACE_PREFIXES[0].as_ref().unwrap().table));
+        assert!(trace_rules(0, true, true, false, false, Lineup::H18).unwrap().decision.is_none());
+    }
+
+    #[test]
+    fn h18_lineup_rules() {
+        let anchors = |tiers: &[crate::pom::PomTier]| tiers.iter().map(|t| (t.model_id, t.root, t.chunks)).collect::<Vec<_>>();
+        let h18 = ForkActivation::new(1_000);
+        assert_eq!(Lineup::at(h18, 999), Lineup::H14);
+        assert_eq!(Lineup::at(h18, 1_000), Lineup::H18);
+        assert_eq!(Lineup::at(ForkActivation::never(), u64::MAX - 1), Lineup::H14);
+        assert_eq!(tier_reward_bps(true, true, true), &TIER_REWARD_BPS_H18);
+        assert_eq!(tier_reward_bps(true, true, false), &TIER_REWARD_BPS_H6);
+        assert!(TIER_REWARD_BPS_H18.windows(2).all(|w| w[0] < w[1]));
+        assert!(TIER_REWARD_BPS_H18[..5].iter().all(|b| *b < TIER_REWARD_BPS_DIVISOR));
+        assert!(TIER_REWARD_BPS_H18[5..].iter().all(|b| *b > TIER_REWARD_BPS_DIVISOR));
+        assert_eq!(anchors(pom_tiers(true, true, true, true, true, true)), anchors(POM_TIERS_H18));
+        assert_eq!(anchors(service_tiers(true, true)), anchors(POM_TIERS_H18));
+        for (t, tier) in POM_TIERS_H18.iter().enumerate() {
+            assert!(lineup_tier_replaced(t as u8, Lineup::H14, Lineup::H18));
+            assert!(POM_TIERS_H14.iter().all(|old| old.model_id != tier.model_id));
+            assert_eq!(pom_v5_pad_tiles(t as u8, true, Lineup::H18), POM_V5_PAD_TILES_H18[t]);
+            assert_eq!(context_floor(t as u8, Lineup::H18), Some(CONTEXT_FLOORS_H18[t]));
+            let floor = INFERENCE_REWARD_MINIMUMS_H18.iter().find(|(id, _)| *id == tier.model_id).map(|(_, f)| *f);
+            assert!(floor.is_some_and(|f| f < u64::MAX));
+        }
+        for old in POM_TIERS_H14 {
+            assert!(INFERENCE_REWARD_MINIMUMS_H18.iter().any(|(id, f)| *id == old.model_id && *f == u64::MAX));
+        }
+        assert_eq!(pom_v5_pad_tiles(POM_TIERS_H18.len() as u8, true, Lineup::H18), 0);
+        assert!(!lineup_tier_replaced(0, Lineup::H14, Lineup::H14));
+    }
+
+    #[test]
+    fn h18_gate_is_scheduled() {
+        assert_eq!(MAINNET_PARAMS.h18_activation.daa_score(), H18_ACTIVATION_DAA);
+        assert_eq!(TESTNET_PARAMS.h18_activation.daa_score(), TESTNET_H18_ACTIVATION_DAA);
+        assert!(H18_ACTIVATION_DAA > H17_ACTIVATION_DAA);
+        assert_eq!(H18_ACTIVATION_DAA, 171_205_000);
+        for p in [&SIMNET_PARAMS, &DEVNET_PARAMS] {
+            assert_eq!(p.h18_activation, ForkActivation::never());
+        }
+    }
+
+    #[test]
     fn ratio_probation_gate_is_h17() {
         assert_eq!(MAINNET_PARAMS.ratio_probation_activation.daa_score(), H17_ACTIVATION_DAA);
         assert_eq!(TESTNET_PARAMS.ratio_probation_activation.daa_score(), TESTNET_H17_ACTIVATION_DAA);
         assert!(H17_ACTIVATION_DAA > H16_ACTIVATION_DAA);
-        assert!(TESTNET_H17_ACTIVATION_DAA > TESTNET_H16_ACTIVATION_DAA);
+        assert!(TESTNET_H17_ACTIVATION_DAA >= TESTNET_H16_ACTIVATION_DAA);
         assert_eq!(H17_ACTIVATION_DAA, 153_085_000);
         for p in [&SIMNET_PARAMS, &DEVNET_PARAMS] {
             assert_eq!(p.ratio_probation_activation, ForkActivation::never());
@@ -3125,9 +4153,8 @@ mod pad_table_tests {
 
     #[test]
     fn pad_margin_gate_follows_pom_v5() {
-        for p in [&MAINNET_PARAMS, &TESTNET_PARAMS] {
-            assert!(p.pad_margin_activation.daa_score() > p.pom_v5_activation.daa_score());
-        }
+        assert!(MAINNET_PARAMS.pad_margin_activation.daa_score() > MAINNET_PARAMS.pom_v5_activation.daa_score());
+        assert!(TESTNET_PARAMS.pad_margin_activation.daa_score() >= TESTNET_PARAMS.pom_v5_activation.daa_score());
     }
 }
 
@@ -3138,10 +4165,10 @@ mod h14_lineup_tests {
     #[test]
     fn h14_swaps_only_tier_3() {
         let anchors = |tiers: &[crate::pom::PomTier]| tiers.iter().map(|t| (t.model_id, t.root, t.chunks)).collect::<Vec<_>>();
-        assert_eq!(anchors(pom_tiers(true, true, true, true, true)), anchors(POM_TIERS_H14));
-        assert_eq!(anchors(pom_tiers(false, true, true, true, true)), anchors(POM_TIERS_H6));
-        assert_eq!(anchors(service_tiers(true)), anchors(POM_TIERS_H14));
-        assert_eq!(anchors(service_tiers(false)), anchors(POM_TIERS_H6));
+        assert_eq!(anchors(pom_tiers(false, true, true, true, true, true)), anchors(POM_TIERS_H14));
+        assert_eq!(anchors(pom_tiers(false, false, true, true, true, true)), anchors(POM_TIERS_H6));
+        assert_eq!(anchors(service_tiers(true, false)), anchors(POM_TIERS_H14));
+        assert_eq!(anchors(service_tiers(false, false)), anchors(POM_TIERS_H6));
         assert_eq!(POM_TIERS_H14.len(), POM_TIERS_H6.len());
         for (i, (h6, h14)) in POM_TIERS_H6.iter().zip(POM_TIERS_H14).enumerate() {
             if i == 3 {
@@ -3174,8 +4201,8 @@ mod trace_chain_tests {
     #[test]
     fn attention_switches_only_the_tiers_that_have_a_manifest() {
         for tier in 0..5u8 {
-            let base = trace_rules(tier, true, true, true, false).unwrap();
-            let attn = trace_rules(tier, true, true, true, true).unwrap();
+            let base = trace_rules(tier, true, true, true, false, Lineup::H14).unwrap();
+            let attn = trace_rules(tier, true, true, true, true, Lineup::H14).unwrap();
             assert!(!base.attention && base.chain.unwrap().n_attn == 0);
             match &TRACE_ATTN_H_NEXT[tier as usize] {
                 Some(n) => {
@@ -3187,6 +4214,6 @@ mod trace_chain_tests {
                 None => assert!(!attn.attention && attn.ctx.m_t == base.ctx.m_t),
             }
         }
-        assert!(trace_rules(1, true, true, false, true).is_some_and(|r| !r.attention));
+        assert!(trace_rules(1, true, true, false, true, Lineup::H14).is_some_and(|r| !r.attention));
     }
 }

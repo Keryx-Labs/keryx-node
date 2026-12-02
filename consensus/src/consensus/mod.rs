@@ -187,6 +187,7 @@ impl Consensus {
         keryx_consensus_core::pom::init_service_commit_activation(params.pom_v3_activation.daa_score());
         keryx_consensus_core::pom::init_pom_seed_h10_activation(params.h10_activation.daa_score());
         keryx_consensus_core::pom::init_private_inference_activation(params.private_inference_activation.daa_score());
+        keryx_consensus_core::pom::init_h18_activation(params.h18_activation.daa_score());
         keryx_consensus_core::pom::init_block_task_activation(params.block_task_activation.daa_score());
 
         //
@@ -777,6 +778,15 @@ impl ConsensusApi for Consensus {
 
     fn awaited_openings(&self, response_txids: &[[u8; 32]]) -> Vec<keryx_consensus_core::collateral::AwaitedOpening> {
         self.virtual_processor.awaited_openings(response_txids)
+    }
+
+    fn tier_reserve(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::coinbase::TierReserve>)> {
+        use crate::model::stores::tier_reserve::TierReserveStoreReader;
+        let hash = hash.unwrap_or_else(|| self.get_sink());
+        let Some(daa) = self.headers_store.get_daa_score(hash).optional().unwrap() else {
+            return Err(ConsensusError::HeaderNotFound(hash));
+        };
+        Ok((hash, daa, self.storage.tier_reserve_store.get(hash).optional().unwrap()))
     }
 
     fn get_service_state_rows(&self, pruning_point: Hash, handoff_daa: u64) -> ConsensusResult<Vec<Vec<u8>>> {

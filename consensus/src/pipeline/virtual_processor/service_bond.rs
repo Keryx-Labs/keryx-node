@@ -1,4 +1,5 @@
 use super::VirtualStateProcessor;
+use crate::model::stores::tier_reserve::TierReserveStoreReader;
 use crate::processes::service_commit;
 use crate::model::stores::{
     acceptance_data::AcceptanceDataStoreReader, block_transactions::BlockTransactionsStoreReader, daa::DaaStoreReader,
@@ -13,7 +14,7 @@ use keryx_consensus_core::collateral::{
     MAX_SERVICE_PROVIDERS_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA_V2, SERVICE_SUSPENSION_DAA,
     TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature,
 };
-use keryx_consensus_core::config::params::{POM_TIERS_H6, POM_TIERS_H14, service_tiers, trace_rules};
+use keryx_consensus_core::config::params::{Lineup, POM_TIERS_H6, POM_TIERS_H14, lineup_tier_replaced, service_tiers, trace_rules};
 use keryx_consensus_core::tx::{ScriptPublicKey, TransactionOutpoint};
 use keryx_consensus_core::ChainPath;
 use keryx_consensus_core::blockhash::BlockHashExtensions;
@@ -262,6 +263,9 @@ impl VirtualStateProcessor {
         {
             daa_bound = daa_bound.max(self.private_inference_activation.daa_score().saturating_sub(1));
         }
+        if self.h18_activation.is_active(seed_header.daa_score) && lineup_tier_replaced(target_tier, Lineup::H14, Lineup::H18) {
+            daa_bound = daa_bound.max(self.h18_activation.daa_score().saturating_sub(1));
+        }
         // A window crossing below retained history only happens while re-validating blocks near
         // the local pruning point (fresh IBD / restart catch-up). Past the ledger gate the part
         // below the pruning point is read from the imported snapshot; before it the audit arms
@@ -319,12 +323,7 @@ impl VirtualStateProcessor {
     /// responder signature yields `None` (a volunteer — never serves the assignment). With
     /// `private` set, a request sealed to named responders also yields its recipient set.
     #[allow(clippy::type_complexity)]
-    fn service_events_of_chain_block(
-        &self,
-        hash: Hash,
-        txid_identity: bool,
-        private: bool,
-    ) -> ServiceEvents {
+    fn service_events_of_chain_block(&self, hash: Hash, txid_identity: bool, private: bool, h18: bool) -> ServiceEvents {
         let mut requests = Vec::new();
         let mut request_rewards = Vec::new();
         let mut request_recipients = Vec::new();
@@ -337,7 +336,7 @@ impl VirtualStateProcessor {
                 let tx = &txs[entry.index_within_block as usize];
                 if tx.is_ai_request() {
                     if let Some(req) = AiRequestPayload::deserialize(&tx.payload)
-                        && let Some(tier) = service_tiers(private).iter().position(|t| t.model_id == req.model_id)
+                        && let Some(tier) = service_tiers(private, h18).iter().position(|t| t.model_id == req.model_id)
                     {
                         // Past the gate a request is identified by its transaction id.
                         let mut request_hash = [0u8; 32];
@@ -403,6 +402,7 @@ impl VirtualStateProcessor {
                         answer_len: resp.private_body.as_deref().map_or(0, plaintext_answer_len),
                         stage: trace.stage,
                         tokens: trace.tokens_root.is_some(),
+                        tokens_root: trace.tokens_root,
                     });
                 } else if tx.is_ai_opening() {
                     let Some(signed) = SignedPayload::split(&tx.payload) else { continue };
@@ -536,6 +536,7 @@ impl VirtualStateProcessor {
             self.trace_audit_activation.is_active(at),
             self.trace_chain_activation.is_active(at),
             self.attention_activation.is_active(at),
+            Lineup::at(self.h18_activation, at),
         );
         keryx_consensus_core::collateral::required_pieces(rules.as_ref())
     }
@@ -566,7 +567,7 @@ impl VirtualStateProcessor {
     /// Whether the opening `tx` proves a piece its response still owes, from the key, seed and
     /// attention path the audit awaits (the signature is a validity rule, checked elsewhere).
     pub(crate) fn opening_awaited(&self, tx: &keryx_consensus_core::tx::Transaction) -> bool {
-        use keryx_consensus_core::collateral::{opening_body_piece, trace_seed};
+        use keryx_consensus_core::collateral::{chain_part_bits, opening_body_piece, sel_part_bits, trace_seed};
         use keryx_verifiable_inference::opening::{SignedPayload, attn_path, seed_block};
         let Some(s) = SignedPayload::split(&tx.payload) else { return false };
         let Some(txid) = s.body.get(1..33).and_then(|b| <[u8; 32]>::try_from(b).ok()) else { return false };
@@ -576,6 +577,8 @@ impl VirtualStateProcessor {
             && seed_block(s.body).is_none_or(|b| ledger.awaited_opening_seed(&txid) == Some(trace_seed(&Hash::from_bytes(b), &txid)))
             && attn_path(s.body).is_none_or(|p| ledger.awaited_attention_path(&txid) == Some(p))
             && ledger.awaited_opening_pieces(&txid, |t, at| self.required_pieces_at(t, at)).is_some_and(|m| m & opening_body_piece(s.body) != 0)
+            && chain_part_bits(s.body).is_none_or(|b| ledger.awaited_trace_parts(&txid).is_some_and(|have| have & b == 0))
+            && sel_part_bits(s.body).is_none_or(|b| ledger.awaited_sel_parts(&txid).is_some_and(|have| have & b == 0))
     }
 
     pub(crate) fn ai_response_admission(&self, request_hash: &[u8; 32], escrow_pubkey: Option<&[u8; 32]>, virtual_daa_score: u64) -> Option<bool> {
@@ -614,7 +617,13 @@ impl VirtualStateProcessor {
         let Ok((_, sink)) = sc.get_tip() else {
             return ServiceProvidersSnapshot { virtual_daa_score, providers };
         };
-        for (tier, model) in service_tiers(self.private_inference_activation.is_active(virtual_daa_score)).iter().enumerate() {
+        for (tier, model) in service_tiers(
+            self.private_inference_activation.is_active(virtual_daa_score),
+            self.h18_activation.is_active(virtual_daa_score),
+        )
+        .iter()
+        .enumerate()
+        {
             for (identity, escrow) in self.service_eligible_miners_in(&*sc, sink, tier as u8, window, own_pp) {
                 providers.push(ServiceProvider { tier: tier as u8, model_id: model.model_id, identity, escrow_pubkey: escrow.as_bytes() });
             }
@@ -635,7 +644,8 @@ impl VirtualStateProcessor {
         if !self.private_inference_activation.is_active(virtual_daa_score) {
             return None;
         }
-        let tier = service_tiers(true).iter().position(|t| t.model_id == *model_id)? as u8;
+        let tier =
+            service_tiers(true, self.h18_activation.is_active(virtual_daa_score)).iter().position(|t| t.model_id == *model_id)? as u8;
         let (own_pp, sc) = self.retained_pruning_point_and_chain();
         let sink = sc.get_tip().ok()?.1;
         let cohort: Vec<Hash> = self
@@ -711,12 +721,14 @@ impl VirtualStateProcessor {
         }
         ledger.set_window_v2_activation(self.service_bond_v2_activation.daa_score());
         ledger.set_reward_routing_activation(self.reward_routing_activation.daa_score());
+        ledger.set_h18_activation(self.h18_activation.daa_score());
         ledger.set_burnable_window(self.service_burnable_window_daa);
         let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, responses } = self
             .service_events_of_chain_block(
                 hash,
                 self.reward_routing_activation.is_active(daa),
                 self.private_inference_activation.is_active(daa),
+                self.h18_activation.is_active(daa),
             );
         let producers =
             if self.reward_routing_activation.is_active(daa) { self.service_producer_spks_of_chain_block(hash) } else { Vec::new() };
@@ -758,8 +770,13 @@ impl VirtualStateProcessor {
             let audit_at = |at: u64| self.trace_audit_activation.is_active(at);
             let chain_at = |at: u64| self.trace_chain_activation.is_active(at);
             let attn_at = |at: u64| self.attention_activation.is_active(at);
-            let tier =
-                |t: u8, at: u64| if h14 { trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at)) } else { None };
+            let tier = |t: u8, at: u64| {
+                if h14 {
+                    trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at), Lineup::at(self.h18_activation, at))
+                } else {
+                    None
+                }
+            };
             let traces = TraceInputs {
                 chain_hash: hash,
                 responses: &trace_responses,
@@ -992,6 +1009,7 @@ impl VirtualStateProcessor {
             if !warmup && self.is_pruning_sample_block(hash) && !self.service_ledger_hashes.read().contains_key(&hash) {
                 let mut snapshot = ledger.snapshot();
                 snapshot.recent_producers = self.recent_producers_below(sc, i, daa, pruning_point);
+                snapshot.tier_reserve = self.tier_reserve_at_sample(hash);
                 let bytes = snapshot.to_bytes();
                 let snapshot_hash = ServiceLedgerSnapshot::hash_of_bytes(&bytes);
                 self.service_ledger_hashes.write().insert(hash, snapshot_hash);
@@ -1111,6 +1129,7 @@ impl VirtualStateProcessor {
             if self.is_pruning_sample_block(*h) {
                 let mut snapshot = sync.ledger.snapshot();
                 snapshot.recent_producers = self.recent_producers_below(&*sc, idx, daa, pruning_point);
+                snapshot.tier_reserve = self.tier_reserve_at_sample(*h);
                 let bytes = snapshot.to_bytes();
                 self.service_ledger_hashes.write().insert(*h, ServiceLedgerSnapshot::hash_of_bytes(&bytes));
                 self.service_ledger_snapshot_store.set(*h, bytes).unwrap();
@@ -1493,6 +1512,14 @@ impl VirtualStateProcessor {
             .get_by_hash(sample)
             .map_err(|_| keryx_consensus_core::errors::consensus::ConsensusError::General("snapshot sample is not a chain block"))?;
         let sample_daa = self.headers_store.get_daa_score(sample).unwrap();
+        if self.h18_activation.is_active(sample_daa) != snapshot.tier_reserve.is_some() {
+            return Err(keryx_consensus_core::errors::consensus::ConsensusError::General(
+                "ledger snapshot tier reserve does not match the gate at its sample",
+            ));
+        }
+        if let Some(reserve) = snapshot.tier_reserve {
+            self.tier_reserve_store.set(sample, reserve).unwrap();
+        }
         self.service_ledger_hashes.write().insert(sample, ServiceLedgerSnapshot::hash_of_bytes(&bytes));
         self.service_ledger_snapshot_store.set(sample, bytes).unwrap();
         *self.service_imported_producers.write() = snapshot.recent_producers.clone();
@@ -1651,6 +1678,14 @@ impl VirtualStateProcessor {
         let span_cap = sink_daa.saturating_add((self.finality_depth / 8).max(1));
         let frontier = self.service_ledger.lock().queue.front().map(|(_, daa, _)| daa.saturating_add(self.finality_depth));
         Some(frontier.map_or(span_cap, |f| f.min(span_cap)))
+    }
+
+    /// Tier reserve state after pruning sample `hash`, required once the reserve rule applies there.
+    fn tier_reserve_at_sample(&self, hash: Hash) -> Option<keryx_consensus_core::coinbase::TierReserve> {
+        if !self.h18_activation.is_active(self.headers_store.get_daa_score(hash).unwrap()) {
+            return None;
+        }
+        Some(self.tier_reserve_store.get(hash).unwrap_or_else(|e| panic!("tier reserve of pruning sample {hash} is missing ({e})")))
     }
 
     /// Coinbase mint expectation for a block whose selected parent is `sp`: the reward wins

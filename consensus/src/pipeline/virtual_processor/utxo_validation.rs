@@ -1,4 +1,7 @@
 use super::VirtualStateProcessor;
+use crate::model::stores::tier_reserve::TierReserveStoreReader;
+use crate::processes::coinbase::tier_reserve_bounds;
+use keryx_consensus_core::coinbase::TierReserve;
 use crate::{
     errors::{
         BlockProcessResult,
@@ -6,9 +9,9 @@ use crate::{
             AiRequestEscrowBelowInferenceReward, AiRequestFeeBelowInferenceReward,
             AiRequestInferenceRewardBelowMinimum, AiRequestInvalidEscrowScript,
             AiRequestMissingEscrowOutput, AiRequestPriorityFeeBelowMinimum,
-            AiRequestMaxTokensExceeded, AiResponseModelCapMissing, AiResponseV2BeforeActivation, BadAcceptedIDMerkleRoot,
+            AiRequestDecisionMaxTokens, AiRequestMaxTokensExceeded, AiResponseModelCapMissing, AiResponseV2BeforeActivation, BadAcceptedIDMerkleRoot,
             BadCoinbaseTransaction, BadServiceStateCommitment, BadUTXOCommitment, InvalidTransactionsInUtxoContext, MissingProductionIndexSnapshot, MissingServiceLedgerSnapshot,
-            WrongHeaderPruningPoint,
+            UnknownHeaderPruningPoint, WrongHeaderPruningPoint,
         },
     },
     model::stores::{
@@ -34,7 +37,7 @@ use crate::model::stores::pruning::PruningStoreReader;
 use crate::model::stores::selected_chain::{DbSelectedChainStore, SelectedChainStoreReader};
 use crate::model::stores::windowed_production_prefix::WindowedProductionPrefixStoreReader;
 use keryx_consensus_core::coin_age::eff_balance_from_buckets;
-use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
+use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
 use keryx_database::prelude::StoreResultExt;
 use keryx_consensus_core::{
     BlockHashMap, BlockHashSet, ChainPath, HashMapCustomHasher,
@@ -86,6 +89,7 @@ static H14_BANNER_LOGGED: AtomicBool = AtomicBool::new(false);
 static H15_BANNER_LOGGED: AtomicBool = AtomicBool::new(false);
 static H16_BANNER_LOGGED: AtomicBool = AtomicBool::new(false);
 static H17_BANNER_LOGGED: AtomicBool = AtomicBool::new(false);
+static H18_BANNER_LOGGED: AtomicBool = AtomicBool::new(false);
 static H7_BANNER_LOGGED: AtomicBool = AtomicBool::new(false);
 static H8_BANNER_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -163,6 +167,8 @@ pub(super) struct UtxoProcessingContext<'a> {
     pub mergeset_acceptance_data: Vec<MergesetBlockAcceptanceData>,
     pub mergeset_rewards: BlockHashMap<BlockRewardData>,
     pub pruning_sample_from_pov: Option<Hash>,
+    /// Tier reserve after this chain block, under the reserve rule.
+    pub tier_reserve_after: Option<TierReserve>,
 }
 
 impl<'a> UtxoProcessingContext<'a> {
@@ -176,6 +182,7 @@ impl<'a> UtxoProcessingContext<'a> {
             mergeset_rewards: BlockHashMap::with_capacity(mergeset_size),
             mergeset_acceptance_data: Vec::with_capacity(mergeset_size),
             pruning_sample_from_pov: Default::default(),
+            tier_reserve_after: None,
         }
     }
 
@@ -321,17 +328,55 @@ impl VirtualStateProcessor {
         // distance from the committed virtual — computing it per block turns a long re-validation
         // walk quadratic, so a trusted transition must not pay for a comparison it discards.
         let enforce = self.ratio_verification_activation.is_active(header.daa_score) && !self.trust_coinbase_at(header.daa_score);
+        let mergeset_non_daa = self.daa_excluded_store.get_mergeset_non_daa(header.hash).unwrap();
+        // The reserve after every chain block, trusted or not, is read off its actual coinbase: a
+        // verified coinbase equals the expected one, so this is the rule's own fold, and a trusted one
+        // carries the chain's value within the range the rule allows for any holder ratio.
+        let reward_mints = self.service_reward_mints_for(ctx.selected_parent());
+        let tier_reserve = self.tier_reserve_before(ctx.selected_parent(), header.daa_score);
+        if let Some(before) = tier_reserve {
+            let tier_bps_by_block = self.tier_bps_by_block(&ctx.ghostdag_data, &mergeset_non_daa, header.daa_score);
+            let suspended_blues = self.suspended_blues(&ctx.ghostdag_data, &mergeset_non_daa, header.daa_score);
+            let rewarded = self.coinbase_manager.tier_reserve_entries(
+                &ctx.ghostdag_data,
+                &ctx.mergeset_rewards,
+                &mergeset_non_daa,
+                &tier_bps_by_block,
+                &suspended_blues,
+            );
+            let bounds = tier_reserve_bounds(before, &rewarded);
+            let implied = self.coinbase_manager.tier_reserve_implied(
+                before.reserve,
+                &txs[0],
+                &ctx.ghostdag_data,
+                &ctx.mergeset_rewards,
+                &mergeset_non_daa,
+                &reward_mints,
+            );
+            match implied {
+                Some(reserve) if (bounds.min..=bounds.max).contains(&reserve) => {
+                    ctx.tier_reserve_after = Some(TierReserve { reserve, ask_average: bounds.ask_average })
+                }
+                _ => return Err(BadCoinbaseTransaction),
+            }
+        }
         if enforce || std::env::var("KERYX_RATIO_DEBUG").is_ok() {
             self.verify_coinbase_transaction(
                 &txs[0],
                 header.daa_score,
                 &ctx.ghostdag_data,
                 &ctx.mergeset_rewards,
-                &self.daa_excluded_store.get_mergeset_non_daa(header.hash).unwrap(),
+                &mergeset_non_daa,
                 &[sp_diff, &ctx.mergeset_diff],
+                tier_reserve,
+                &reward_mints,
                 enforce,
             )?;
         }
+
+        // Verify the header pruning point. It must precede every read keyed on it.
+        let reply = self.verify_header_pruning_point(header, ctx.ghostdag_data.to_compact())?;
+        ctx.pruning_sample_from_pov = Some(reply.pruning_sample);
 
         // Sealed service-state commitment: the header must commit the canonical service state
         // at its own pruning point. This runs in chain order (the local flush frontier is at
@@ -345,10 +390,6 @@ impl VirtualStateProcessor {
         {
             return Err(BadServiceStateCommitment(header.hash, header.service_state_hash, expected));
         }
-
-        // Verify the header pruning point
-        let reply = self.verify_header_pruning_point(header, ctx.ghostdag_data.to_compact())?;
-        ctx.pruning_sample_from_pov = Some(reply.pruning_sample);
 
         // SALT v2 hardfork: log once at the exact activation DAA score.
         if header.daa_score == self.pow_salt_v2_activation.daa_score() {
@@ -556,6 +597,24 @@ impl VirtualStateProcessor {
             info!("═══════════════════════════════════════════════════════════════");
         }
 
+        if banner_should_fire(self.h18_activation, header)
+            && H18_BANNER_LOGGED.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            info!("════════════════ KERYX HARDFORK H18 · DAA {} ════════════════", self.h18_activation.daa_score());
+            info!("  ▶ NEW LINEUP — eight tiers");
+            info!("    Tier 0 (8 GB)    — Kev-4B");
+            info!("    Tier 1 (12 GB)   — Qwen3.5-9B Q8_0");
+            info!("    Tier 2 (16 GB)   — Gemma-4-26B-A4B");
+            info!("    Tier 3 (24 GB)   — Inkling-2-Mini");
+            info!("    Tier 4 (32 GB)   — Qwen3.8-27B TURBO");
+            info!("    Tier 5 (96 GB)   — GLM-5.3-Flash");
+            info!("    Tier 6 (141 GB)  — DeepSeek-V4.1-Flash");
+            info!("  ▶ TIER RESERVE — the tier reward that lower tiers do not earn funds the bonus of tiers 5 and 6");
+            info!("  ▶ MANDATORY UPDATE — node v1.6.9 or newer");
+            info!("  (first block seen at/after the gate: daa {})", header.daa_score);
+            info!("═══════════════════════════════════════════════════════════════");
+        }
+
         // H6 banner. Same latching shape as the others — fires once, on the first block at or
         // after the gate, only for a live crossing (see `banner_should_fire`).
         if banner_should_fire(self.pom_v3_activation, header)
@@ -622,6 +681,17 @@ impl VirtualStateProcessor {
                 }
             }
         }
+        if self.h18_activation.is_active(header.daa_score) {
+            for tx in txs.iter().skip(1) {
+                if tx.is_ai_request()
+                    && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
+                    && req.max_tokens != 0
+                    && keryx_consensus_core::config::params::is_decision_model(&req.model_id)
+                {
+                    return Err(AiRequestDecisionMaxTokens(tx.id(), req.max_tokens));
+                }
+            }
+        }
 
         // OPoI Phase 3 hardfork: enforce model capability declarations after activation.
         if self.model_cap_enforcement_activation.is_active(header.daa_score) {
@@ -668,7 +738,9 @@ impl VirtualStateProcessor {
     /// OPoI v2 introduced the uncensored lineup. Resolved in one place so the pre-UTXO fast path,
     /// the full block check and mempool admission cannot read different tables for the same score.
     pub(super) fn ai_reward_minimums(&self, daa_score: u64) -> &[([u8; 32], u64)] {
-        if self.private_inference_activation.is_active(daa_score) {
+        if self.h18_activation.is_active(daa_score) {
+            INFERENCE_REWARD_MINIMUMS_H18
+        } else if self.private_inference_activation.is_active(daa_score) {
             INFERENCE_REWARD_MINIMUMS_FLAT
         } else if self.pom_v3_activation.is_active(daa_score) {
             INFERENCE_REWARD_MINIMUMS_V2_H6
@@ -709,6 +781,9 @@ impl VirtualStateProcessor {
         mergeset_non_daa: &BlockHashSet,
         // Diffs from the committed virtual to this block's own view, for ratio-reward balances.
         view_diffs: &[&UtxoDiff],
+        // Tier reserve before this block, under the reserve rule.
+        tier_reserve: Option<TierReserve>,
+        reward_mints: &[(ScriptPublicKey, u64)],
         // When false (observe-only): compute the expected coinbase and LOG any mismatch, but do NOT
         // reject the block. Lets the network run while we confirm the producer and validators compute
         // the identical coinbase (logs comparable across nodes) before enforcement is switched on.
@@ -719,7 +794,6 @@ impl VirtualStateProcessor {
         let tier_bps_by_block = self.tier_bps_by_block(ghostdag_data, mergeset_non_daa, daa_score);
         let ratio_bps_by_block = self.ratio_bps_by_block(ghostdag_data, mergeset_non_daa, mergeset_rewards, daa_score, view_diffs);
         let suspended_blues = self.suspended_blues(ghostdag_data, mergeset_non_daa, daa_score);
-        let reward_mints = self.service_reward_mints_for(ghostdag_data.selected_parent);
         let expected_coinbase = self
             .coinbase_manager
             .expected_coinbase_transaction(
@@ -730,8 +804,9 @@ impl VirtualStateProcessor {
                 mergeset_non_daa,
                 &tier_bps_by_block,
                 &ratio_bps_by_block,
+                tier_reserve,
                 &suspended_blues,
-                &reward_mints,
+                reward_mints,
             )
             .unwrap()
             .tx;
@@ -800,7 +875,7 @@ impl VirtualStateProcessor {
     /// point older than every ledger snapshot this node holds: the snapshot cannot be re-derived
     /// locally, so the check is skipped for that header.
     pub(super) fn expected_service_state_hash(&self, header: &Header) -> BlockProcessResult<Option<Hash>> {
-        let pp_daa = self.headers_store.get_daa_score(header.pruning_point).unwrap();
+        let pp_daa = self.headers_store.get_daa_score(header.pruning_point).map_err(|_| UnknownHeaderPruningPoint(header.pruning_point))?;
         let rows = self.service_commit_index.commitment_at(pp_daa);
         if !self.service_ledger_activation.is_active(header.daa_score) {
             return Ok(Some(rows));
@@ -827,6 +902,23 @@ impl VirtualStateProcessor {
         }
     }
 
+    /// Tier reserve a block at `daa_score` starts from: its selected parent's, `None` before the
+    /// reserve rule. A selected parent below the gate starts the reserve at zero.
+    pub(super) fn tier_reserve_before(&self, selected_parent: Hash, daa_score: u64) -> Option<TierReserve> {
+        if !self.h18_activation.is_active(daa_score) {
+            return None;
+        }
+        if selected_parent == self.genesis.hash
+            || !self.h18_activation.is_active(self.headers_store.get_daa_score(selected_parent).unwrap())
+        {
+            return Some(TierReserve::default());
+        }
+        match self.tier_reserve_store.get(selected_parent) {
+            Ok(reserve) => Some(reserve),
+            Err(e) => panic!("tier reserve of chain block {selected_parent} is missing ({e}): resync this node from scratch"),
+        }
+    }
+
     pub(super) fn tier_bps_by_block(
         &self,
         ghostdag_data: &GhostdagData,
@@ -842,6 +934,7 @@ impl VirtualStateProcessor {
         let schedule = tier_reward_bps(
             self.very_light_activation.is_active(pov_daa_score),
             self.pom_v3_activation.is_active(pov_daa_score),
+            self.h18_activation.is_active(pov_daa_score),
         );
         // H6: the tier bonus is gated on standing — an identity in probation earns the floor
         // rate whatever tier it proves, so rotating identities forfeits the bonus for the whole
@@ -1079,15 +1172,12 @@ impl VirtualStateProcessor {
     ///   becomes the exact mirror of payment: every blue is merged by exactly one chain block, so
     ///   every paid block is counted exactly once, connectivity-bias-free.
     pub(super) fn block_productions(&self, hash: Hash) -> Vec<(ScriptPublicKey, u64)> {
-        if self.pom_level_activation.is_active(self.headers_store.get_daa_score(hash).unwrap()) {
+        let daa_score = self.headers_store.get_daa_score(hash).unwrap();
+        if self.pom_level_activation.is_active(daa_score) {
             let ghostdag_data = self.ghostdag_store.get_data(hash).unwrap();
             let non_daa = self.daa_excluded_store.get_mergeset_non_daa(hash).unwrap();
-            ghostdag_data
-                .mergeset_blues
-                .iter()
-                .filter(|b| !non_daa.contains(b))
-                .filter_map(|b| self.block_production(*b))
-                .collect()
+            // Base cut only: the reserve bonus of a tier above the divisor is not production.
+            ghostdag_data.mergeset_blues.iter().filter(|b| !non_daa.contains(b)).filter_map(|b| self.block_production(*b)).collect()
         } else {
             self.block_production(hash).into_iter().collect()
         }
@@ -1964,9 +2054,9 @@ impl VirtualStateProcessor {
                 // semantics — only the logging is gated, so this is consensus-neutral.
                 let already_known = self.ai_response_store.has(response_hash).unwrap_or(false);
                 if let Err(e) = self.ai_response_store.set(response_hash, record) {
-                    warn!("OPoI: failed to register AiResponse in DB: {}", e);
+                    warn!("inference: failed to register AiResponse in DB: {}", e);
                 } else if !already_known {
-                    info!("OPoI: registered AiResponse response_hash={}", hex::encode(response_hash_bytes));
+                    info!("inference: registered AiResponse response_hash={}", hex::encode(response_hash_bytes));
                 }
             }
         }
