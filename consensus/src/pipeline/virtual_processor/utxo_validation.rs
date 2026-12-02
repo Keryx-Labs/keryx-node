@@ -37,7 +37,7 @@ use crate::model::stores::pruning::PruningStoreReader;
 use crate::model::stores::selected_chain::{DbSelectedChainStore, SelectedChainStoreReader};
 use crate::model::stores::windowed_production_prefix::WindowedProductionPrefixStoreReader;
 use keryx_consensus_core::coin_age::eff_balance_from_buckets;
-use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, TIER_REWARD_BPS_H18, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
+use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
 use keryx_database::prelude::StoreResultExt;
 use keryx_consensus_core::{
     BlockHashMap, BlockHashSet, ChainPath, HashMapCustomHasher,
@@ -1176,22 +1176,8 @@ impl VirtualStateProcessor {
         if self.pom_level_activation.is_active(daa_score) {
             let ghostdag_data = self.ghostdag_store.get_data(hash).unwrap();
             let non_daa = self.daa_excluded_store.get_mergeset_non_daa(hash).unwrap();
-            // Under the reserve rule a blue above the divisor counts its whole tier value.
-            let h18 = self.h18_activation.is_active(daa_score);
-            ghostdag_data
-                .mergeset_blues
-                .iter()
-                .filter(|b| !non_daa.contains(b))
-                .filter_map(|b| {
-                    let (spk, cut) = self.block_production(*b)?;
-                    if !h18 {
-                        return Some((spk, cut));
-                    }
-                    let tier = self.headers_store.get_header(*b).unwrap().pom_tier as usize;
-                    let bps = TIER_REWARD_BPS_H18.get(tier).copied().unwrap_or(TIER_REWARD_BPS_DIVISOR).max(TIER_REWARD_BPS_DIVISOR);
-                    Some((spk, (cut as u128 * bps as u128 / TIER_REWARD_BPS_DIVISOR as u128) as u64))
-                })
-                .collect()
+            // Base cut only: the reserve bonus of a tier above the divisor is not production.
+            ghostdag_data.mergeset_blues.iter().filter(|b| !non_daa.contains(b)).filter_map(|b| self.block_production(*b)).collect()
         } else {
             self.block_production(hash).into_iter().collect()
         }
