@@ -4,7 +4,7 @@ use crate::v7::{
     ping::{ReceivePingsFlow, SendPingsFlow},
     request_antipast::HandleAntipastRequests,
     request_block_locator::RequestBlockLocatorFlow,
-    request_headers::RequestHeadersFlow,
+    request_headers::{IBD_CHUNKS_PROTOCOL_VERSION, RequestHeadersFlow},
     request_ibd_blocks::HandleIbdBlockRequests,
     request_ibd_chain_block_locator::RequestIbdChainBlockLocatorFlow,
     request_pp_proof::RequestPruningPointProofFlow,
@@ -35,6 +35,7 @@ pub fn register(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) ->
     // Compact multiproof proof encoding from v11 on; older peers keep the full-path form.
     let pom_format = PomWireFormat::from(protocol_version);
     let serve_smt_state = protocol_version >= SMT_STATE_PROTOCOL_VERSION;
+    let use_ibd_chunks = protocol_version >= IBD_CHUNKS_PROTOCOL_VERSION;
     let mut ibd_payloads = vec![
                 KaspadMessagePayloadType::BlockHeaders,
                 KaspadMessagePayloadType::DoneHeaders,
@@ -60,6 +61,14 @@ pub fn register(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) ->
     ];
     if serve_smt_state {
         ibd_payloads.extend([KaspadMessagePayloadType::SmtMetadata, KaspadMessagePayloadType::SmtLaneChunk]);
+    }
+    if use_ibd_chunks {
+        ibd_payloads.extend([
+            KaspadMessagePayloadType::PruningPointProofChunk,
+            KaspadMessagePayloadType::PruningPointProofChunksEnd,
+            KaspadMessagePayloadType::TrustedDataChunk,
+            KaspadMessagePayloadType::TrustedDataChunksEnd,
+        ]);
     }
     let mut flows: Vec<Box<dyn Flow>> = vec![
         Box::new(IbdFlow::new(
@@ -91,6 +100,7 @@ pub fn register(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) ->
             router.clone(),
             router.subscribe(vec![KaspadMessagePayloadType::RequestPruningPointProof]),
             header_format,
+            use_ibd_chunks,
         )),
         Box::new(RequestIbdChainBlockLocatorFlow::new(
             ctx.clone(),
@@ -106,6 +116,7 @@ pub fn register(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) ->
             ]),
             header_format,
             pom_format,
+            use_ibd_chunks,
         )),
         Box::new(RequestPruningPointUtxoSetFlow::new(
             ctx.clone(),

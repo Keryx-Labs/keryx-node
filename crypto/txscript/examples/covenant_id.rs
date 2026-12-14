@@ -1,3 +1,4 @@
+#![allow(clippy::arithmetic_side_effects)]
 use keryx_consensus_core::hashing;
 use keryx_consensus_core::hashing::sighash::SigHashReusedValuesUnsync;
 use keryx_consensus_core::subnets::SubnetworkId;

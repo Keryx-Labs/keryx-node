@@ -1,3 +1,5 @@
+#![allow(clippy::arithmetic_side_effects)]
+
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use itertools::Itertools;
 use keryx_consensus_core::config::params::ForkActivation;

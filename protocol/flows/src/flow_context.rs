@@ -126,6 +126,7 @@ impl BlockEventLogger {
 
     /// Start the logger listener. Must be called from an async tokio context
     fn start(&self) {
+        #[allow(clippy::arithmetic_side_effects, reason = "bps << usize::MAX")]
         let chunk_limit = self.bps * 10; // We prefer that the 1 sec timeout forces the log, but nonetheless still want a reasonable bound on each chunk
         let receiver = self.receiver.lock().take().expect("expected to be called once");
         let countdown_activation = self.countdown_activation;
@@ -208,12 +209,21 @@ impl BlockEventLogger {
                             summary.submit_rep = Some((hash, daa_score));
                         }
                         BlockLogEvent::Orphaned(hash, roots_count) => {
-                            summary.orphan_roots_count += roots_count;
-                            summary.orphan_count += 1;
+                            #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
+                            {
+                                summary.orphan_roots_count += roots_count;
+                            }
+                            #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
+                            {
+                                summary.orphan_count += 1;
+                            }
                             summary.orphan_rep = Some(hash)
                         }
                         BlockLogEvent::Unorphaned(hash, count) => {
-                            summary.unorphan_count += count;
+                            #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
+                            {
+                                summary.unorphan_count += count;
+                            }
                             summary.unorphan_rep = Some(hash)
                         }
                     }
@@ -486,12 +496,13 @@ impl FlowContext {
         mining_rule_engine: Arc<MiningRuleEngine>,
     ) -> Self {
         let bps = config.bps() as usize;
-        let orphan_resolution_range = BASELINE_ORPHAN_RESOLUTION_RANGE + (bps as f64).log2().ceil() as u32;
+        let orphan_resolution_range = BASELINE_ORPHAN_RESOLUTION_RANGE.saturating_add((bps as f64).log2().ceil() as u32);
         let user_agent_rules = UserAgentRuleSet::parse_lossy(&config.user_agent_rules);
 
         // The maximum amount of orphans allowed in the orphans pool. This number is an approximation
         // of how many orphans there can possibly be on average bounded by an upper bound.
-        let max_orphans = (2u64.pow(orphan_resolution_range) as usize * config.ghostdag_k() as usize).min(MAX_ORPHANS_UPPER_BOUND);
+        let max_orphans =
+            (2u64.pow(orphan_resolution_range) as usize).saturating_mul(config.ghostdag_k() as usize).min(MAX_ORPHANS_UPPER_BOUND);
         Self {
             inner: Arc::new(FlowContextInner {
                 node_id: Uuid::new_v4().into(),
@@ -521,6 +532,7 @@ impl FlowContext {
         }
     }
 
+    #[allow(clippy::arithmetic_side_effects, reason = "bps, channel size << usize::MAX")]
     pub fn block_invs_channel_size(&self) -> usize {
         self.bps * Router::incoming_flow_baseline_channel_size()
     }
@@ -600,6 +612,11 @@ impl FlowContext {
                     None
                 } else {
                     let now = Instant::now();
+
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "ARITH-SAFETY(TIMESTAMP): `REQUEST_SCOPE_WAIT_TIME` is small enough."
+                    )]
                     if now > e.get().timestamp + REQUEST_SCOPE_WAIT_TIME {
                         e.get_mut().timestamp = now;
                         Some(RequestScope::new(map.clone(), req))
@@ -958,7 +975,7 @@ impl ConnectionInitializer for FlowContext {
         // Perform the handshake
         let peer_version_message = handshake.handshake(self_version_message.into()).await?;
         // Get time_offset as accurate as possible by computing right after the handshake
-        let time_offset = unix_now() as i64 - peer_version_message.timestamp;
+        let time_offset = (unix_now() as i64).saturating_sub(peer_version_message.timestamp);
 
         let peer_version: Version = peer_version_message.try_into()?;
         router.set_identity(peer_version.id);

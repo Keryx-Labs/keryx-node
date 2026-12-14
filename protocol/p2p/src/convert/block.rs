@@ -2,6 +2,8 @@ use super::error::ConversionError;
 use super::header::{HeaderFormat, Versioned};
 use crate::pb as protowire;
 use keryx_consensus_core::{block::Block, header::Header, pom::PomProof, pom_v4_wire, tx::Transaction};
+use prost::Message;
+
 type BlockBody = Vec<Transaction>;
 
 /// Which encoding a peer gets for a v4 possession proof.
@@ -124,11 +126,20 @@ impl From<&BlockBody> for protowire::BlockBodyMessage {
 // protowire to consensus_core
 // ----------------------------------------------------------------------------
 
+/// Upper bound on the encoded transactions of a block, possession proof excluded.
+const MAX_BLOCK_BODY_SIZE: usize = 2 * 1024 * 1024;
+
+fn check_transactions_size(transactions: &[protowire::TransactionMessage]) -> Result<(), ConversionError> {
+    let size = transactions.iter().map(Message::encoded_len).fold(0usize, usize::saturating_add);
+    if size > MAX_BLOCK_BODY_SIZE { Err(ConversionError::Size) } else { Ok(()) }
+}
+
 impl TryFrom<Versioned<protowire::BlockMessage>> for Block {
     type Error = ConversionError;
 
     fn try_from(value: Versioned<protowire::BlockMessage>) -> Result<Self, Self::Error> {
         let Versioned(header_format, block) = value;
+        check_transactions_size(&block.transactions)?;
         let header = block.header.ok_or(ConversionError::NoneValue)?;
         let txs = block.transactions.into_iter().map(|i| i.try_into()).collect::<Result<Vec<Transaction>, Self::Error>>()?;
         let hdr: Header = Versioned(header_format, header).try_into()?;
@@ -147,6 +158,8 @@ impl TryFrom<Versioned<protowire::BlockMessage>> for Block {
 impl TryFrom<protowire::BlockBodyMessage> for BlockBody {
     type Error = ConversionError;
     fn try_from(body_message: protowire::BlockBodyMessage) -> Result<Self, Self::Error> {
+        check_transactions_size(&body_message.transactions)?;
+
         let blk_body: BlockBody =
             body_message.transactions.into_iter().map(|i| i.try_into()).collect::<Result<Vec<Transaction>, ConversionError>>()?;
         Ok(blk_body)
@@ -364,5 +377,31 @@ mod tests {
         use keryx_consensus_core::pom::PomProofPreH4;
         let p = dummy_proof();
         assert_eq!(p.to_wire_bytes(), borsh::to_vec(&PomProofPreH4::from(&p)).unwrap());
+    }
+
+    fn oversized_transactions() -> Vec<protowire::TransactionMessage> {
+        vec![protowire::TransactionMessage { payload: vec![0u8; 800 * 1024], ..Default::default() }; 3]
+    }
+
+    #[test]
+    fn oversized_transactions_are_rejected() {
+        let block = protowire::BlockMessage { transactions: oversized_transactions(), ..Default::default() };
+        assert!(matches!(Block::try_from(Versioned(HeaderFormat::Compressed, block)), Err(ConversionError::Size)));
+        let body = protowire::BlockBodyMessage { transactions: oversized_transactions(), ..Default::default() };
+        assert!(matches!(BlockBody::try_from(body), Err(ConversionError::Size)));
+    }
+
+    #[test]
+    fn possession_proof_does_not_count_in_the_body_size() {
+        let body = protowire::BlockBodyMessage { pom_proof: Some(vec![0u8; 2 * MAX_BLOCK_BODY_SIZE]), ..Default::default() };
+        assert!(BlockBody::try_from(body).unwrap().is_empty());
+    }
+
+    #[test]
+    fn body_limit_covers_the_consensus_maximum() {
+        use keryx_consensus_core::{config::params::MAINNET_PARAMS, constants::TRANSIENT_BYTE_TO_MASS_FACTOR};
+        let max_transactions = (MAINNET_PARAMS.block_mass_limits().after().transient / TRANSIENT_BYTE_TO_MASS_FACTOR) as usize;
+        let max_coinbase = crate::convert::tx::tests::max_coinbase_message(&MAINNET_PARAMS).encoded_len();
+        assert!(MAX_BLOCK_BODY_SIZE >= 2 * (max_transactions + max_coinbase));
     }
 }

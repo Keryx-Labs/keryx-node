@@ -1,3 +1,4 @@
+#![allow(clippy::arithmetic_side_effects)]
 extern crate self as keryx_cli;
 
 mod cli;

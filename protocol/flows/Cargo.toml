@@ -10,6 +10,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+prost.workspace = true
 keryx-core.workspace = true
 keryx-consensus-core.workspace = true
 keryx-consensus-notify.workspace = true

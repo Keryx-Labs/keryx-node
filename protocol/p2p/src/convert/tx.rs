@@ -9,6 +9,7 @@ use keryx_consensus_core::{
     },
 };
 use keryx_hashes::Hash;
+use prost::Message;
 
 // ----------------------------------------------------------------------------
 // consensus_core to protowire
@@ -189,10 +190,15 @@ impl TryFrom<protowire::CovenantBinding> for CovenantBinding {
     }
 }
 
+const MAX_TRANSACTION_SIZE: usize = 1024 * 1024;
+
 impl TryFrom<protowire::TransactionMessage> for Transaction {
     type Error = ConversionError;
 
     fn try_from(tx: protowire::TransactionMessage) -> Result<Self, Self::Error> {
+        if tx.encoded_len() > MAX_TRANSACTION_SIZE {
+            return Err(ConversionError::Size);
+        }
         let version = tx.version;
         let transaction = Self::new(
             tx.version.try_into()?,
@@ -212,7 +218,7 @@ impl TryFrom<protowire::TransactionMessage> for Transaction {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -240,5 +246,42 @@ mod tests {
         assert_eq!(received.inputs.len(), 1);
         assert_eq!(received.inputs[0].compute_commit.compute_budget(), Some(12_345));
         assert_eq!(received.storage_mass(), 54_321);
+    }
+
+    #[test]
+    fn test_transaction_message_oversized_rejected() {
+        let mut message = protowire::TransactionMessage {
+            version: 1,
+            subnetwork_id: Some(SubnetworkId::from_bytes([3; 20]).into()),
+            ..Default::default()
+        };
+
+        // When payload is 1MB, encoded size exceeds 1MB due to protobuf field tag & length prefix
+        message.payload = vec![0u8; MAX_TRANSACTION_SIZE];
+        assert!(message.encoded_len() > MAX_TRANSACTION_SIZE);
+        assert!(matches!(Transaction::try_from(message), Err(ConversionError::Size)));
+    }
+
+    /// Largest version 1 coinbase accepted in isolation: the structural output bound, full scripts and covenants.
+    pub(crate) fn max_coinbase_message(params: &keryx_consensus_core::config::params::Params) -> protowire::TransactionMessage {
+        let outputs = 3 * (params.ghostdag_k() as usize + 1) + 4 + keryx_consensus_core::collateral::MAX_REWARD_MINTS_PER_BLOCK as usize;
+        let script = ScriptPublicKey::from_vec(0, vec![0u8; params.coinbase_payload_script_public_key_max_len as usize]);
+        let covenant = CovenantBinding { authorizing_input: u16::MAX, covenant_id: Hash::from_bytes([0xff; 32]) };
+        let output = TransactionOutput::with_covenant(u64::MAX, script, Some(covenant));
+        let payload = vec![0u8; params.max_coinbase_payload_len];
+        let subnetwork = keryx_consensus_core::subnets::SUBNETWORK_ID_COINBASE;
+        (&Transaction::new(1, vec![], vec![output; outputs], u64::MAX, subnetwork, 0, payload)).into()
+    }
+
+    #[test]
+    fn transaction_limit_covers_the_consensus_maximum() {
+        use keryx_consensus_core::{
+            config::params::{DEVNET_PARAMS, MAINNET_PARAMS, SIMNET_PARAMS, TESTNET_PARAMS},
+            constants::TRANSIENT_BYTE_TO_MASS_FACTOR,
+        };
+        for params in [&MAINNET_PARAMS, &TESTNET_PARAMS, &DEVNET_PARAMS, &SIMNET_PARAMS] {
+            let max_transaction = (params.block_mass_limits().after().transient / TRANSIENT_BYTE_TO_MASS_FACTOR) as usize;
+            assert!(MAX_TRANSACTION_SIZE >= 2 * (max_transaction + max_coinbase_message(params).encoded_len()));
+        }
     }
 }

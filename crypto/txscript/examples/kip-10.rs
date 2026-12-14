@@ -1,3 +1,4 @@
+#![allow(clippy::arithmetic_side_effects)]
 use keryx_addresses::{Address, Prefix, Version};
 use keryx_consensus_core::{
     hashing::{

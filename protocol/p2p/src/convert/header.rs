@@ -1,4 +1,5 @@
 use crate::pb as protowire;
+use keryx_consensus_core::header::CompressedParents;
 use keryx_consensus_core::{BlueWorkType, header::Header};
 use keryx_hashes::Hash;
 
@@ -78,7 +79,7 @@ impl TryFrom<Versioned<protowire::BlockHeader>> for Header {
     fn try_from(value: Versioned<protowire::BlockHeader>) -> Result<Self, Self::Error> {
         let Versioned(header_format, item) = value;
 
-        let parents_by_level = match header_format {
+        let parents_by_level: CompressedParents = match header_format {
             HeaderFormat::Compressed => item
                 .parents
                 .into_iter()
@@ -124,5 +125,56 @@ impl TryFrom<protowire::BlockLevelParents> for Vec<Hash> {
     type Error = ConversionError;
     fn try_from(item: protowire::BlockLevelParents) -> Result<Self, Self::Error> {
         item.parent_hashes.into_iter().map(|x| x.try_into()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keryx_consensus_core::errors::header::CompressedParentsError;
+
+    #[test]
+    fn compressed_parents_wire_roundtrip() {
+        let first_run = vec![1.into(), 2.into()];
+        let second_run = vec![3.into()];
+        let third_run = vec![4.into(), 5.into()];
+        let parents_by_level =
+            vec![first_run.clone(), first_run.clone(), first_run, second_run.clone(), second_run, third_run].try_into().unwrap();
+        let header = Header::new_finalized(
+            2,
+            parents_by_level,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            1,
+            2,
+            3,
+            4,
+            5.into(),
+            6,
+            Default::default(),
+            7,
+            8.into(),
+            1,
+            9.into(),
+        );
+
+        let wire: protowire::BlockHeader = (HeaderFormat::Compressed, &header).into();
+        assert_eq!(wire.parents.iter().map(|run| run.cumulative_level).collect::<Vec<_>>(), vec![3, 5, 6]);
+
+        let decoded: Header = Versioned(HeaderFormat::Compressed, wire).try_into().unwrap();
+        assert_eq!(decoded.parents_by_level, header.parents_by_level);
+        assert_eq!(decoded.hash, header.hash);
+    }
+
+    #[test]
+    fn oversized_compressed_parents_wire_returns_error() {
+        let parent = protowire::Hash { bytes: vec![0; 32] };
+        let wire = protowire::BlockHeader {
+            parents: vec![protowire::BlockLevelParents { cumulative_level: u8::MAX.into(), parent_hashes: vec![parent; 2049] }],
+            ..Default::default()
+        };
+
+        assert!(matches!(Header::try_from(Versioned(HeaderFormat::Compressed, wire)), Err(ConversionError::CompressedParentsError(CompressedParentsError::SizeExceeded))));
     }
 }

@@ -190,6 +190,9 @@ impl ProofContext {
             let mut selected_tip =
                 proof[level_idx].first().map(|header| header.hash).ok_or(PruningImportError::PruningProofNotEnoughHeaders)?;
             for (i, header) in proof[level_idx].iter().enumerate() {
+                if header.parents_by_level.is_empty() && header.hash != ppm.genesis_hash {
+                    return Err(PruningImportError::NonGenesisParentlessHeader(header.hash));
+                }
                 // `header_level` keeps the PoW-derived level so it stays consistent with the
                 // builder's per-level placement (`pom_aware_block_level`), across the three eras:
                 // - H3 (`pom_level_activation`): the header commits to the walk's final state, so

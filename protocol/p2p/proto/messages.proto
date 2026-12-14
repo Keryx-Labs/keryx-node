@@ -65,6 +65,10 @@ message KaspadMessage {
     SmtMetadataMessage smtMetadata = 67;
     SmtLaneChunkMessage smtLaneChunk = 68;
     RequestNextPruningPointSmtChunkMessage requestNextPruningPointSmtChunk = 69;
+    PruningPointProofChunkMessage pruningPointProofChunk = 70;
+    PruningPointProofChunksEndMessage pruningPointProofChunksEnd = 71;
+    TrustedDataChunkMessage trustedDataChunk = 72;
+    TrustedDataChunksEndMessage trustedDataChunksEnd = 73;
   }
 }
 
