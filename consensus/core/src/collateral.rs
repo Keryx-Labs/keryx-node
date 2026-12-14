@@ -159,16 +159,36 @@ pub const ATTN_PHASE_BASE_DAA: u64 = 3_000;
 /// Prompt positions counted in the window of an attention phase, at most.
 pub const ATTN_PHASE_MAX_PROMPT: u32 = 131_072;
 
+/// Generations of a response its first opening takes to replay, at most, from `h19_activation`.
+const FIRST_OPENING_GENERATIONS: u64 = 3;
+/// The same for each attention phase.
+const PHASE_GENERATIONS: u64 = 2;
+
 /// Window to open the next phase of an attention opening once its child is drawn: a base plus
 /// the replay of the response, its prompt at a floor of 100 positions per second and each
 /// generated position at the generation floor of its tier.
-pub fn attn_phase_window_daa(tier: u8, max_tokens: u32, n_prompt: u32, n_pos: u32) -> u64 {
-    let per_token: u64 = match tier {
-        0..=2 => 2,
-        3 => 3,
-        _ => 4,
+pub fn attn_phase_window_daa(tier: u8, max_tokens: u32, n_prompt: u32, n_pos: u32, lineup: Lineup) -> u64 {
+    let generated = n_pos.saturating_sub(n_prompt).min(max_tokens);
+    let replay = if lineup == Lineup::H19 {
+        PHASE_GENERATIONS * generation_daa(tier, generated, lineup)
+    } else {
+        let per_token: u64 = match tier {
+            0..=2 => 2,
+            3 => 3,
+            _ => 4,
+        };
+        generated.min(max_tokens_cap(tier, lineup)) as u64 * per_token
     };
-    ATTN_PHASE_BASE_DAA + n_prompt.min(ATTN_PHASE_MAX_PROMPT) as u64 / 10 + n_pos.saturating_sub(n_prompt).min(max_tokens.min(AI_REQUEST_MAX_TOKENS_CAP)) as u64 * per_token
+    ATTN_PHASE_BASE_DAA + n_prompt.min(ATTN_PHASE_MAX_PROMPT) as u64 / 10 + replay
+}
+
+/// Window of the first opening of a response, its prompt not counted.
+fn first_opening_window_daa(tier: u8, max_tokens: u32, generated: u32, v2: bool, lineup: Lineup) -> u64 {
+    if lineup == Lineup::H19 {
+        SERVICE_WINDOW_BASE_DAA_V2 + FIRST_OPENING_GENERATIONS * generation_daa(tier, generated.min(max_tokens), lineup)
+    } else {
+        service_window_daa_at(tier, max_tokens, v2)
+    }
 }
 /// Replays of the prompt the first opening of an attention audit takes, at most.
 pub const ATTN_FIRST_PROMPT_REPLAYS: u64 = 3;
@@ -912,6 +932,22 @@ pub const SERVICE_WINDOW_BASE_DAA_V2: u64 = 3_000;
 /// interface maximum. Bounds the service window any single request can demand and rejects
 /// nonsense values.
 pub const AI_REQUEST_MAX_TOKENS_CAP: u32 = 4_096;
+/// The same from `h19_activation`, for each tier.
+pub const AI_REQUEST_MAX_TOKENS_CAPS_H19: &[u32] = &[16_384, 16_384, 16_384, 16_384, 16_384, 32_768, 32_768, 32_768];
+
+const _: () = assert!(AI_REQUEST_MAX_TOKENS_CAPS_H19.len() == crate::config::params::POM_TIERS_H18.len());
+
+/// Most tokens a request to `tier` may ask for.
+pub fn max_tokens_cap(tier: u8, lineup: Lineup) -> u32 {
+    let caps: &[u32] = if lineup == Lineup::H19 { AI_REQUEST_MAX_TOKENS_CAPS_H19 } else { &[] };
+    caps.get(tier as usize).copied().unwrap_or(AI_REQUEST_MAX_TOKENS_CAP)
+}
+
+/// [`max_tokens_cap`] of the tier `model_id` serves.
+pub fn model_max_tokens_cap(model_id: &[u8; 32], lineup: Lineup) -> u32 {
+    let tier = lineup.tiers().iter().position(|t| t.model_id == *model_id);
+    tier.map_or(AI_REQUEST_MAX_TOKENS_CAP, |t| max_tokens_cap(t as u8, lineup))
+}
 
 /// DAA window an assigned miner has, from his assignment seed block, for the request to be served
 /// before it counts as a miss: a fixed base plus a per-requested-token allowance floored at the
@@ -966,13 +1002,18 @@ pub const SERVICE_QUEUE_CAP: usize = 64;
 /// Serving work of one request under the v3 window, in DAA: `n_prompt` prompt tokens (or
 /// sealed bytes, which bound them) and `generated` generated tokens.
 pub fn service_work_daa(tier: u8, n_prompt: u32, generated: u32, lineup: Lineup) -> u64 {
+    let prompt_rate = if lineup == Lineup::H19 { SERVICE_PROMPT_RATE_H19 } else { SERVICE_PROMPT_RATE };
+    prompt_rate * (n_prompt as u64).div_ceil(100) + generation_daa(tier, generated, lineup)
+}
+
+/// Generation allowance of `generated` tokens, in DAA.
+fn generation_daa(tier: u8, generated: u32, lineup: Lineup) -> u64 {
     let rates: &[u64] = match lineup {
         Lineup::H14 => &SERVICE_WINDOW_RATE_V3,
         Lineup::H18 | Lineup::H19 => SERVICE_WINDOW_RATE_H18,
     };
     let rate = rates[(tier as usize).min(rates.len() - 1)];
-    let prompt_rate = if lineup == Lineup::H19 { SERVICE_PROMPT_RATE_H19 } else { SERVICE_PROMPT_RATE };
-    prompt_rate * (n_prompt as u64).div_ceil(100) + (rate * generated.min(AI_REQUEST_MAX_TOKENS_CAP) as u64).div_ceil(100)
+    (rate * generated.min(max_tokens_cap(tier, lineup)) as u64).div_ceil(100)
 }
 
 /// Service window of one request under `service_window_v3_activation`, queue excluded.
@@ -1345,11 +1386,16 @@ pub enum RequestAwait {
 impl PendingRequest {
     /// Most prompt tokens the windows of the request count.
     fn prompt_bound(&self, lineup: Lineup) -> u32 {
-        if self.prompt_tokens == 0 {
+        if lineup != Lineup::H19 {
             return prompt_tokens_bound(self.tier, self.prompt_len, lineup);
         }
+        let tokens = match self.prompt_tokens {
+            0 => prompt_tokens_bound(self.tier, self.prompt_len, lineup),
+            t => t.saturating_add(crate::config::params::CONTEXT_OVERHEAD_TOKENS),
+        };
+        // The answer shares the context.
         let floor = crate::config::params::context_floor(self.tier, lineup).unwrap_or(u32::MAX);
-        self.prompt_tokens.saturating_add(crate::config::params::CONTEXT_OVERHEAD_TOKENS).min(floor)
+        tokens.min(floor.saturating_sub(self.max_tokens))
     }
 
     /// Whether the prompt may exceed the context floor of the tier.
@@ -1928,7 +1974,9 @@ impl ServiceLedger {
         if let Some(tr) = traces.filter(|tr| tr.shape) {
             for ev in trace_responses.iter() {
                 let answer_len = if ev.tokens {
-                    keryx_verifiable_inference::answer::text_len(ev.answer_len, ev.n_pos.saturating_sub(ev.n_prompt)).unwrap_or(u32::MAX)
+                    let accepted_daa = self.pending.get(&ev.request_hash).map_or(daa, |req| req.accepted_daa);
+                    let unsized_len = if self.lineup_at(accepted_daa) == Lineup::H19 { 0 } else { u32::MAX };
+                    keryx_verifiable_inference::answer::text_len(ev.answer_len, ev.n_pos.saturating_sub(ev.n_prompt)).unwrap_or(unsized_len)
                 } else {
                     ev.answer_len
                 };
@@ -2469,7 +2517,9 @@ impl ServiceLedger {
             let rules = if a.tier != TRACE_TIER_UNKNOWN && !a.identities.is_empty() { (tr.tier)(a.tier, a.accepted_daa) } else { None };
             if rules.as_ref().is_some_and(|r| r.audit_all || keryx_verifiable_inference::draw::audited(&seed)) {
                 let prompt = if rules.as_ref().is_some_and(|r| r.attention) { attn_first_prompt_daa(a.n_prompt) } else { 0 };
-                let own = daa + service_window_daa_at(a.tier, a.max_tokens, self.v2_at(daa)) + prompt;
+                let lineup = self.lineup_at(a.accepted_daa);
+                let generated = a.n_pos.saturating_sub(a.n_prompt);
+                let own = daa + first_opening_window_daa(a.tier, a.max_tokens, generated, self.v2_at(daa), lineup) + prompt;
                 let work = OPEN_AUDIT_WORK_PASSES
                     * service_work_daa(a.tier, a.n_prompt, a.n_pos.saturating_sub(a.n_prompt), self.lineup_at(a.accepted_daa));
                 let start = chain_end.get(&a.escrow_pubkey).map_or(own, |&end| own.max(end + work));
@@ -2478,7 +2528,7 @@ impl ServiceLedger {
                     a.seed = Some(seed);
                     let phases = if rules.as_ref().is_some_and(|r| r.attention) {
                         ATTN_PHASES_RESERVED
-                            * (TRACE_SEED_DELAY_DAA + attn_phase_window_daa(a.tier, a.max_tokens, a.n_prompt, a.n_pos) + backlog_daa(backlog))
+                            * (TRACE_SEED_DELAY_DAA + attn_phase_window_daa(a.tier, a.max_tokens, a.n_prompt, a.n_pos, lineup) + backlog_daa(backlog))
                     } else {
                         0
                     };
@@ -2570,8 +2620,8 @@ impl ServiceLedger {
             if let Some((root, n, weights)) = next {
                 let path = a.attn.take().map(|p| p.path).unwrap_or_default();
                 a.attn = Some(AttnProgress { path, root, n, accepted_daa: daa, drawn: false, weights });
-                a.deadline_daa =
-                    a.deadline_daa.max(daa + TRACE_SEED_DELAY_DAA + attn_phase_window_daa(a.tier, a.max_tokens, a.n_prompt, a.n_pos) + backlog_daa(backlog));
+                let window = attn_phase_window_daa(a.tier, a.max_tokens, a.n_prompt, a.n_pos, self.lineup_at(a.accepted_daa));
+                a.deadline_daa = a.deadline_daa.max(daa + TRACE_SEED_DELAY_DAA + window + backlog_daa(backlog));
                 if tr.sanction {
                     a.deadline_daa = a.deadline_daa.min(a.accepted_daa + AUDIT_SPAN_DAA);
                 }
@@ -3138,11 +3188,11 @@ impl ServiceLedger {
         let Some(req) = self.pending.get(rh) else { return Default::default() };
         let lineup = self.lineup_at(req.accepted_daa);
         let (p, g) = (req.prompt_bound(lineup), req.max_tokens);
-        let mut first = daa + TRACE_SEED_DELAY_DAA + service_window_daa_at(req.tier, g, true);
+        let mut first = daa + TRACE_SEED_DELAY_DAA + first_opening_window_daa(req.tier, g, g, true, lineup);
         let mut phases = 0;
         if attention {
             first += attn_first_prompt_daa(p);
-            phases = ATTN_PHASES_RESERVED * (TRACE_SEED_DELAY_DAA + attn_phase_window_daa(req.tier, g, p, p.saturating_add(g)));
+            phases = ATTN_PHASES_RESERVED * (TRACE_SEED_DELAY_DAA + attn_phase_window_daa(req.tier, g, p, p.saturating_add(g), lineup));
         }
         // `identity -> (end of its open audits, work still to be audited)`.
         let mut load: std::collections::BTreeMap<Hash, (u64, u64)> = Default::default();
@@ -6449,11 +6499,11 @@ mod tests {
 
         #[test]
         fn the_attention_phase_window_scales_with_the_replay() {
-            assert_eq!(crate::collateral::attn_phase_window_daa(0, 0, 0, 0), 3_000);
-            assert_eq!(crate::collateral::attn_phase_window_daa(2, 1_000, 30_000, 30_900), 7_800);
-            assert_eq!(crate::collateral::attn_phase_window_daa(4, 8_000, 0, 5_000), 19_384);
-            assert_eq!(crate::collateral::attn_phase_window_daa(3, 100, 2_000, 9_000), 3_500);
-            assert_eq!(crate::collateral::attn_phase_window_daa(4, u32::MAX, u32::MAX, u32::MAX), 16_107);
+            assert_eq!(crate::collateral::attn_phase_window_daa(0, 0, 0, 0, Lineup::H18), 3_000);
+            assert_eq!(crate::collateral::attn_phase_window_daa(2, 1_000, 30_000, 30_900, Lineup::H18), 7_800);
+            assert_eq!(crate::collateral::attn_phase_window_daa(4, 8_000, 0, 5_000, Lineup::H18), 19_384);
+            assert_eq!(crate::collateral::attn_phase_window_daa(3, 100, 2_000, 9_000, Lineup::H18), 3_500);
+            assert_eq!(crate::collateral::attn_phase_window_daa(4, u32::MAX, u32::MAX, u32::MAX, Lineup::H18), 16_107);
             assert_eq!(crate::collateral::attn_first_prompt_daa(30_000), 9_000);
             assert_eq!(crate::collateral::attn_first_prompt_daa(u32::MAX), 39_321);
         }
@@ -6463,7 +6513,7 @@ mod tests {
             use crate::collateral::{TRACE_SEED_DELAY_DAA, attn_phase_window_daa};
             let (mut run, _) = after_phase_0(three_phases);
             let deadline = run.deadline();
-            assert!(deadline >= 203 + TRACE_SEED_DELAY_DAA + attn_phase_window_daa(0, 0, 0, 0));
+            assert!(deadline >= 203 + TRACE_SEED_DELAY_DAA + attn_phase_window_daa(0, 0, 0, 0, Lineup::H14));
             let h = Hash::from_bytes([3u8; 32]);
             assert!(run.fold(deadline, h, &[], &[]).is_empty());
             assert_eq!(run.fold(deadline + 1, h, &[], &[]), vec![(miner(), 1)]);
@@ -8004,7 +8054,7 @@ mod tests {
         #[test]
         fn the_window_follows_the_announced_tokens() {
             let overhead = crate::config::params::CONTEXT_OVERHEAD_TOKENS;
-            for (tokens, counted) in [(0, 10_000), (2_000, 2_000 + overhead), (100_000, 100_000 + overhead), (u32::MAX, 131_072)] {
+            for (tokens, counted) in [(0, 10_000), (2_000, 2_000 + overhead), (100_000, 100_000 + overhead), (u32::MAX, 131_072 - 256)] {
                 let mut net = sized_net(2, tokens);
                 net.fold(101, chain(2), &[], &[]);
                 assert_eq!(net.window_end(&RH), 101 + service_window_daa_v3(0, counted, 256, Lineup::H19), "{tokens}");
@@ -8039,16 +8089,75 @@ mod tests {
             assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
         }
 
+        /// Longest prompt and answer of `tier` at H19; a decision generates nothing.
+        fn longest(tier: u8) -> (u32, u32) {
+            use crate::config::params::{POM_TIERS_H18, context_floor, is_decision_model};
+            let decision = is_decision_model(&POM_TIERS_H18[tier as usize].model_id);
+            let g = if decision { 0 } else { max_tokens_cap(tier, Lineup::H19) };
+            (context_floor(tier, Lineup::H19).unwrap() - g, g)
+        }
+
         /// The whole audit of the longest answer of every tier fits the span, as the deadlines count it.
         #[test]
         fn the_longest_audit_fits_the_span() {
             for tier in 0..crate::config::params::POM_TIERS_H18.len() as u8 {
-                let floor = crate::config::params::context_floor(tier, Lineup::H19).unwrap();
-                let first = TRACE_SEED_DELAY_DAA + service_window_daa_at(tier, AI_REQUEST_MAX_TOKENS_CAP, true) + attn_first_prompt_daa(floor);
-                let phase = TRACE_SEED_DELAY_DAA + attn_phase_window_daa(tier, AI_REQUEST_MAX_TOKENS_CAP, floor, floor + AI_REQUEST_MAX_TOKENS_CAP);
-                let queued = OPEN_AUDIT_WORK_PASSES * service_work_daa(tier, floor, AI_REQUEST_MAX_TOKENS_CAP, Lineup::H19);
+                let (p, g) = longest(tier);
+                let first = TRACE_SEED_DELAY_DAA + first_opening_window_daa(tier, g, g, true, Lineup::H19) + attn_first_prompt_daa(p);
+                let phase = TRACE_SEED_DELAY_DAA + attn_phase_window_daa(tier, g, p, p + g, Lineup::H19);
                 let whole = first + ATTN_PHASES_RESERVED * phase;
-                assert!(whole + queued < AUDIT_SPAN_DAA, "tier {tier}: {whole} + {queued}");
+                assert!(whole + 2 * ATTN_PHASE_BASE_DAA < AUDIT_SPAN_DAA, "tier {tier}: {whole}");
+            }
+        }
+
+        #[test]
+        fn from_h19_an_audit_follows_the_tokens_generated() {
+            let (h18, h19) = (Lineup::H18, Lineup::H19);
+            assert_eq!(first_opening_window_daa(2, 4_096, 100, true, h18), service_window_daa_at(2, 4_096, true));
+            assert_eq!(first_opening_window_daa(2, 16_384, 100, true, h19), 3_000 + 3 * 85);
+            assert_eq!(first_opening_window_daa(2, 50, 100, true, h19), 3_000 + 3 * 43);
+            assert_eq!(attn_phase_window_daa(2, 16_384, 1_000, 1_100, h19), 3_000 + 100 + 2 * 85);
+            assert_eq!(service_work_daa(5, 0, u32::MAX, h19), 11_469);
+            assert_eq!(service_work_daa(5, 0, u32::MAX, h18), 1_434);
+        }
+
+        #[test]
+        fn the_answer_cap_follows_the_tier_from_h19() {
+            use crate::config::params::{DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID};
+            for (model, cap) in [(GEMMA_4_26B_A4B_MODEL_ID, 16_384), (DEEPSEEK_V4_1_FLASH_MODEL_ID, 32_768), ([0xEE; 32], 4_096)] {
+                assert_eq!(model_max_tokens_cap(&model, Lineup::H19), cap);
+                assert_eq!(model_max_tokens_cap(&model, Lineup::H18), 4_096);
+            }
+        }
+
+        #[test]
+        fn from_h19_a_compressed_answer_fits_its_trace() {
+            for (h19, kept) in [(true, true), (false, false)] {
+                let mut net = sized_net(2, 2_000);
+                net.ledger.set_h19_activation(if h19 { 0 } else { u64::MAX });
+                net.fold(101, chain(2), &[], &[]);
+                let ev = |answer_len| {
+                    let n = net.ledger.early_shapes.len();
+                    let event = TraceResponseEvent {
+                        response_txid: [n as u8; 32],
+                        request_hash: RH,
+                        responder: id(1),
+                        escrow_pubkey: [0; 32],
+                        trace_root: [1; 32],
+                        n_prompt: 100,
+                        n_pos: 300,
+                        answer_len,
+                        stage: 1,
+                        tokens: true,
+                        tokens_root: None,
+                    };
+                    let unsized_len = if net.ledger.lineup_at(100) == Lineup::H19 { 0 } else { u32::MAX };
+                    let len = keryx_verifiable_inference::answer::text_len(event.answer_len, 200).unwrap_or(unsized_len);
+                    let shape = TraceShape { n_prompt: 100, n_pos: 300, answer_len: len };
+                    trace_shape_ok(net.ledger.pending.get(&RH).unwrap(), &shape, None, Lineup::H19)
+                };
+                assert_eq!(ev(500), kept, "200 tokens in 500 bytes");
+                assert!(ev(1_608), "uncompressed");
+                assert!(!ev(20_000), "far more text than its tokens");
             }
         }
 
@@ -8380,10 +8489,10 @@ mod tests {
             assert_eq!(super::super::prompt_tokens_bound(3, 66_000, Lineup::H19), 131_072);
             assert_eq!(super::super::prompt_tokens_bound(3, 0, Lineup::H19), 0);
             // Three rounds at full context and budget fit the ledger horizon.
-            for tier in 0..8 {
-                let floor = crate::config::params::context_floor(tier, Lineup::H19).unwrap();
-                let rounds = 3 * (service_window_daa_v3(tier, floor, 4_096, Lineup::H19) + SERVICE_DRAW_DELAY_DAA);
-                assert!(PROMPT_PARTS_WINDOW_DAA + rounds < SERVICE_LEDGER_HORIZON_DAA);
+            for tier in 0..crate::config::params::POM_TIERS_H18.len() as u8 {
+                let (p, g) = longest(tier);
+                let rounds = 3 * (service_window_daa_v3(tier, p, g, Lineup::H19) + SERVICE_DRAW_DELAY_DAA);
+                assert!(PROMPT_PARTS_WINDOW_DAA + rounds < SERVICE_LEDGER_HORIZON_DAA, "tier {tier}");
             }
         }
 

@@ -8,7 +8,7 @@ use keryx_consensus_core::{
 };
 use keryx_inference::{
     AI_RESPONSE_PAYLOAD_V2_LEN, AiRequestPart, AiRequestPayload, AiResponsePayload, MAX_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN,
-    PrivateRequestEnvelope,
+    MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H15, PrivateRequestEnvelope,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,8 @@ pub enum PrivateEraViolation {
     RequestTooLongBeforeH19(usize),
     /// An AiResponse carrying an inline body before the gate.
     ResponseBodyBeforeActivation(usize),
+    /// An AiResponse body longer than the H15 maximum before H19.
+    ResponseBodyTooLongBeforeH19(usize),
     /// An AiRequest whose prompt is not a well-formed envelope after the gate.
     RequestNotPrivate(String),
     /// An AiResponse without an inline body once the transition window is over.
@@ -38,6 +40,9 @@ impl std::fmt::Display for PrivateEraViolation {
             }
             Self::ResponseBodyBeforeActivation(len) => {
                 write!(f, "AiResponse payload of {len} bytes carries an inline body before the private-inference activation")
+            }
+            Self::ResponseBodyTooLongBeforeH19(len) => {
+                write!(f, "AiResponse body of {len} bytes exceeds {MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H15} before the H19 activation")
             }
             Self::RequestNotPrivate(e) => write!(f, "AiRequest prompt is not a private-inference envelope: {e}"),
             Self::ResponseWithoutBody => write!(f, "AiResponse carries no inline private body"),
@@ -89,6 +94,12 @@ pub fn check_private_inference_era(tx: &Transaction, daa_score: u64, activation:
             if envelope.sealed_len() > max {
                 return Err(PrivateEraViolation::RequestNotPrivate(format!("sealed prompt of {} bytes exceeds {max}", envelope.sealed_len())));
             }
+        }
+    }
+    if tx.is_ai_response() && !h19_activation.is_active(daa_score) {
+        let body = AiResponsePayload::deserialize(&tx.payload).and_then(|r| r.private_body).map_or(0, |b| b.len());
+        if body > MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H15 {
+            return Err(PrivateEraViolation::ResponseBodyTooLongBeforeH19(body));
         }
     }
     if tx.is_ai_response() && daa_score >= activation.daa_score().saturating_add(SERVICE_LEDGER_HORIZON_DAA) {
@@ -215,6 +226,19 @@ mod tests {
         for (refused, daa) in [(&part, 2 * GATE - 1), (&part, 0), (&gas, 2 * GATE), (&bad_index, 2 * GATE)] {
             assert!(matches!(check(refused, daa), Err(PrivateEraViolation::BadRequestPart(_))));
         }
+    }
+
+    #[test]
+    fn an_answer_grows_past_the_h15_maximum_from_h19_only() {
+        let (gate, h19) = (ForkActivation::new(GATE), ForkActivation::new(2 * GATE));
+        let answer = |len| tx(SUBNETWORK_ID_AI_RESPONSE, response(Some(vec![1u8; len])));
+        let (old, new) = (MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H15, keryx_inference::MAX_AI_RESPONSE_PRIVATE_BODY_LEN);
+        assert!(check_private_inference_era(&answer(old), 2 * GATE - 1, gate, h19).is_ok());
+        assert_eq!(
+            check_private_inference_era(&answer(old + 1), 2 * GATE - 1, gate, h19),
+            Err(PrivateEraViolation::ResponseBodyTooLongBeforeH19(old + 1))
+        );
+        assert!(check_private_inference_era(&answer(new), 2 * GATE, gate, h19).is_ok());
     }
 
     #[test]

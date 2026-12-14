@@ -58,7 +58,7 @@ use keryx_consensus_core::{
 };
 use keryx_core::{debug, info, trace, warn};
 use keryx_hashes::Hash;
-use keryx_consensus_core::collateral::AI_REQUEST_MAX_TOKENS_CAP;
+use keryx_consensus_core::collateral::model_max_tokens_cap;
 use keryx_inference::{AiRequestPayload, AiResponsePayload, INFERENCE_REWARD_TOKEN_STEP, parse_ai_caps};
 use keryx_muhash::MuHash;
 use keryx_txscript::script_class::ScriptClass;
@@ -577,7 +577,7 @@ impl VirtualStateProcessor {
             info!("    Trace chain   — openings are chained layer to layer, from the request-bound prompt prefix to the generated tokens");
             info!("    Attention     — openings also prove the attention of a drawn layer over the whole context");
             info!("    Sanctions     — a missing or failed opening is struck");
-            info!("    Answers       — sealed answer bodies capped at {} KiB", keryx_inference::ai_payload::MAX_AI_RESPONSE_PRIVATE_BODY_LEN / 1024);
+            info!("    Answers       — sealed answer bodies capped at {} KiB", keryx_inference::ai_payload::MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H15 / 1024);
             info!("    Service       — answer deadlines follow the measured work of each request and the queue of each miner");
             info!("    Context       — a silent miner is not struck on a prompt beyond its tier context unless another proved it fit");
             info!("    Reward        — the inference reward is drawn among the miners credited on the request");
@@ -691,12 +691,15 @@ impl VirtualStateProcessor {
                 }
             }
         } else {
+            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score);
             for tx in txs.iter().skip(1) {
                 if tx.is_ai_request()
                     && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
-                    && req.max_tokens > AI_REQUEST_MAX_TOKENS_CAP
                 {
-                    return Err(AiRequestMaxTokensExceeded(tx.id(), req.max_tokens, AI_REQUEST_MAX_TOKENS_CAP));
+                    let cap = model_max_tokens_cap(&req.model_id, lineup);
+                    if req.max_tokens > cap {
+                        return Err(AiRequestMaxTokensExceeded(tx.id(), req.max_tokens, cap));
+                    }
                 }
             }
         }

@@ -207,6 +207,7 @@ impl BlockBodyProcessor {
                 return Err(match v {
                     PrivateEraViolation::RequestTooLongBeforeActivation(len) | PrivateEraViolation::RequestTooLongBeforeH19(len) => RuleError::AiRequestTooLongBeforeActivation(tx.id(), len),
                     PrivateEraViolation::ResponseBodyBeforeActivation(_) => RuleError::AiResponseBodyBeforeActivation(tx.id()),
+                    PrivateEraViolation::ResponseBodyTooLongBeforeH19(len) => RuleError::AiResponseBodyTooLong(tx.id(), len),
                     PrivateEraViolation::RequestNotPrivate(e) => RuleError::AiRequestNotPrivate(tx.id(), e),
                     PrivateEraViolation::ResponseWithoutBody => RuleError::AiResponseWithoutPrivateBody(tx.id()),
                     PrivateEraViolation::BadRequestPart(e) => RuleError::BadAiRequestPart(tx.id(), e.to_string()),

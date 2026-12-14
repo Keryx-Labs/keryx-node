@@ -2039,7 +2039,8 @@ impl VirtualStateProcessor {
         } else if mutable_tx.tx.is_ai_request()
             && let Some(req) = keryx_inference::AiRequestPayload::deserialize(&mutable_tx.tx.payload)
         {
-            let cap = keryx_consensus_core::collateral::AI_REQUEST_MAX_TOKENS_CAP;
+            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score);
+            let cap = keryx_consensus_core::collateral::model_max_tokens_cap(&req.model_id, lineup);
             if req.max_tokens > cap {
                 return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} exceeds the cap {}", req.max_tokens, cap)));
             }
