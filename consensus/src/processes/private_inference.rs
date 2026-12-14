@@ -81,10 +81,10 @@ pub fn check_private_inference_era(tx: &Transaction, daa_score: u64, activation:
         let req = AiRequestPayload::deserialize(&tx.payload)
             .ok_or_else(|| PrivateEraViolation::RequestNotPrivate("undecodable payload".to_string()))?;
         let envelope = PrivateRequestEnvelope::parse(&req.prompt).map_err(|e| PrivateEraViolation::RequestNotPrivate(e.to_string()))?;
+        if envelope.prompt_tokens.is_some() && !h19_activation.is_active(daa_score) {
+            return Err(PrivateEraViolation::RequestNotPrivate("sized before the H19 activation".to_string()));
+        }
         if envelope.split.is_some() {
-            if !h19_activation.is_active(daa_score) {
-                return Err(PrivateEraViolation::RequestNotPrivate("sent in parts before the H19 activation".to_string()));
-            }
             let max = max_split_prompt_len_h19(&req.model_id).unwrap_or(0);
             if envelope.sealed_len() > max {
                 return Err(PrivateEraViolation::RequestNotPrivate(format!("sealed prompt of {} bytes exceeds {max}", envelope.sealed_len())));
@@ -191,7 +191,7 @@ mod tests {
         let key = escrow_pubkey_of(&[7u8; 32]).unwrap();
         let check = |tx: &Transaction, daa| check_private_inference_era(tx, daa, gate, h19);
         let request = |model, len| {
-            let (payload, parts, _) = seal_request_in_parts(model, 0, 1, 1, &vec![b'p'; len], &[key]).unwrap();
+            let (payload, parts, _) = seal_request_in_parts(model, 0, 1, 1, &vec![b'p'; len], 1, &[key]).unwrap();
             (tx(SUBNETWORK_ID_AI_REQUEST, payload.serialize()), parts)
         };
         let max = max_split_prompt_len_h19(&KEV_4B_MODEL_ID).unwrap() - keryx_inference::private::PRIVATE_TAG_LEN;
@@ -200,6 +200,11 @@ mod tests {
         for (refused, daa) in [(&fits, 2 * GATE - 1), (&request(KEV_4B_MODEL_ID, max + 1).0, 2 * GATE), (&request([5; 32], 10).0, 2 * GATE)] {
             assert!(matches!(check(refused, daa), Err(PrivateEraViolation::RequestNotPrivate(_))));
         }
+
+        let sized = keryx_inference::seal_request_h19([5; 32], 0, 1, 1, b"p", 1, &[key]).unwrap().0.serialize();
+        let sized = tx(SUBNETWORK_ID_AI_REQUEST, sized);
+        assert!(check(&sized, 2 * GATE).is_ok());
+        assert!(matches!(check(&sized, 2 * GATE - 1), Err(PrivateEraViolation::RequestNotPrivate(_))));
 
         let payload = |index| AiRequestPart { request_txid: fits.id().as_bytes(), index, data: parts[0].clone() }.serialize();
         let part = tx(SUBNETWORK_ID_AI_REQUEST_PART, payload(0));

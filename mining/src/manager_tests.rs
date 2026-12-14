@@ -468,7 +468,7 @@ mod tests {
             ))
         };
         let key = escrow_pubkey_of(&[7u8; 32]).unwrap();
-        let (payload, parts, _) = seal_request_in_parts([5; 32], 64, 1, 1, &vec![b'p'; 80_000], &[key]).unwrap();
+        let (payload, parts, _) = seal_request_in_parts([5; 32], 64, 1, 1, &vec![b'p'; 80_000], 80_000, &[key]).unwrap();
         let request = Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.serialize());
         let hash = request.id().as_bytes();
         let part = |index: u8, data: &[u8]| {

@@ -263,11 +263,16 @@ pub fn probabilities(scores: &[f32], t: f64) -> Vec<f64> {
 
 /// Shape rule of a decision response: prefill only, no generation budget, one answer per option.
 pub fn shape_ok(prompt_len: u32, answer_len: u32, max_tokens: u32, n_prompt: u32, n_pos: u32) -> bool {
+    shape_ok_within(crate::shape::MAX_TRACE_POSITIONS, prompt_len, answer_len, max_tokens, n_prompt, n_pos)
+}
+
+/// [`shape_ok`] for a trace of `max_positions` at most.
+pub fn shape_ok_within(max_positions: u32, prompt_len: u32, answer_len: u32, max_tokens: u32, n_prompt: u32, n_pos: u32) -> bool {
     let n = (answer_len as usize).checked_sub(5).filter(|r| r % 8 == 0).map(|r| r / 8);
     max_tokens == 0
         && n_prompt > 0
         && n_pos == n_prompt
-        && n_pos <= crate::shape::MAX_TRACE_POSITIONS
+        && n_pos <= max_positions
         && n_prompt >= crate::shape::min_prompt_positions(prompt_len)
         && n.is_some_and(|n| (1..=MAX_OPTIONS).contains(&n) && (n as u32) < n_prompt)
 }

@@ -17,7 +17,7 @@ use keryx_consensus_core::tx::{
 };
 use keryx_inference::{
     AiRequestPart, AiResponsePayload, INFERENCE_REWARD_TOKEN_STEP, INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
-    PrivateRequestSecret, max_private_prompt_len_h19, open_response, seal_request, seal_request_in_parts, seal_request_v1,
+    PrivateRequestSecret, open_response, seal_request, seal_request_h19, seal_request_v1,
 };
 use keryx_rpc_core::{RpcHash, RpcTransaction};
 use keryx_txscript::pay_to_address_script;
@@ -273,8 +273,9 @@ impl Inference {
 
         // Seal the prompt: only the tier's escrow keys can open it, and only this secret opens the answers.
         let seal = if params.verifiable_inference_activation.is_active(daa) { seal_request } else { seal_request_v1 };
-        let (payload, parts, secret) = if h19 && plain.len() > max_private_prompt_len_h19(recipients.len()) {
-            seal_request_in_parts(model_id, max_tokens, reward, fee, plain, &recipients)
+        let (payload, parts, secret) = if h19 {
+            // A token spans at least one byte.
+            seal_request_h19(model_id, max_tokens, reward, fee, plain, plain.len() as u32, &recipients)
         } else {
             seal(model_id, max_tokens, reward, fee, plain, &recipients).map(|(payload, secret)| (payload, Vec::new(), secret))
         }

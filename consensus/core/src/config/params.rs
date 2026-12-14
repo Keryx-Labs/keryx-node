@@ -2034,8 +2034,10 @@ pub const CONTEXT_FLOORS_H18: &[u32] = &[32_768, 32_768, 32_768, 32_768, 32_768,
 
 const _: () = assert!(CONTEXT_FLOORS_H18.len() == POM_TIERS_H18.len());
 
-/// Context floor of every tier from `h19_activation`, in tokens.
-pub const CONTEXT_FLOOR_H19: u32 = 65_536;
+/// Context floor of each tier from `h19_activation`, in tokens.
+pub const CONTEXT_FLOORS_H19: &[u32] = &[131_072, 131_072, 131_072, 131_072, 131_072, 262_144, 262_144, 262_144];
+
+const _: () = assert!(CONTEXT_FLOORS_H19.len() == POM_TIERS_H18.len());
 
 /// Positions the chat template and the request prefix add to a prompt, at most.
 pub const CONTEXT_OVERHEAD_TOKENS: u32 = 512;
@@ -2045,7 +2047,7 @@ pub fn context_floor(tier: u8, lineup: Lineup) -> Option<u32> {
     let floors: &[u32] = match lineup {
         Lineup::H14 => &CONTEXT_FLOORS_H14,
         Lineup::H18 => CONTEXT_FLOORS_H18,
-        Lineup::H19 => return lineup.tiers().get(tier as usize).map(|_| CONTEXT_FLOOR_H19),
+        Lineup::H19 => CONTEXT_FLOORS_H19,
     };
     floors.get(tier as usize).copied()
 }
@@ -4399,7 +4401,8 @@ mod pad_table_tests {
         for t in 0..POM_TIERS_H18.len() as u8 {
             assert!(!lineup_tier_replaced(t, Lineup::H18, Lineup::H19));
             assert_eq!(pom_v5_pad_tiles(t, true, Lineup::H19), pom_v5_pad_tiles(t, true, Lineup::H18));
-            assert_eq!(context_floor(t, Lineup::H19), Some(65_536));
+            assert_eq!(context_floor(t, Lineup::H19), Some(if t < 5 { 131_072 } else { 262_144 }));
+            assert!(context_floor(t, Lineup::H19).unwrap() <= keryx_verifiable_inference::shape::MAX_TRACE_POSITIONS_H19);
             let model = |l| trace_rules(t, true, true, true, true, l).map(|r| (r.ctx.r_t, r.ctx.m_t));
             assert_eq!(model(Lineup::H19), model(Lineup::H18));
         }

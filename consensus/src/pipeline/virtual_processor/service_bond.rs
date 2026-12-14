@@ -349,6 +349,7 @@ impl VirtualStateProcessor {
         let mut control = Vec::new();
         let mut split_prompts = Vec::new();
         let mut prompt_parts = Vec::new();
+        let mut prompt_tokens = Vec::new();
         let mut responses = Vec::new();
         let acceptance = self.acceptance_data_store.get(hash).unwrap();
         for mbad in acceptance.iter() {
@@ -385,6 +386,9 @@ impl VirtualStateProcessor {
                             recipients.sort_unstable();
                             recipients.dedup();
                             request_recipients.push((request_hash, private_cohort_seed(&first.previous_outpoint), recipients));
+                            if let Some(tokens) = envelope.prompt_tokens {
+                                prompt_tokens.push((request_hash, tokens));
+                            }
                             if let Some(split) = envelope.split {
                                 split_prompts.push((request_hash, split.parts));
                             }
@@ -406,7 +410,7 @@ impl VirtualStateProcessor {
                 }
             }
         }
-        ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, responses }
+        ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, responses }
     }
 
     /// Traced responses with a verified responder, and correctly signed openings, accepted by
@@ -799,7 +803,7 @@ impl VirtualStateProcessor {
         ledger.set_h18_activation(self.h18_activation.daa_score());
         ledger.set_h19_activation(self.h19_activation.daa_score());
         ledger.set_burnable_window(self.service_burnable_window_daa);
-        let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, responses } = self
+        let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, responses } = self
             .service_events_of_chain_block(
                 hash,
                 self.reward_routing_activation.is_active(daa),
@@ -884,6 +888,7 @@ impl VirtualStateProcessor {
                 control: &control,
                 split_prompts: &split_prompts,
                 prompt_parts: &prompt_parts,
+                prompt_tokens: &prompt_tokens,
             };
             if warmup {
                 let burned = self.service_burned.read();
@@ -1855,6 +1860,7 @@ struct ServiceEvents {
     control: Vec<[u8; 32]>,
     split_prompts: Vec<([u8; 32], Vec<[u8; 32]>)>,
     prompt_parts: Vec<PromptPartEvent>,
+    prompt_tokens: Vec<([u8; 32], u32)>,
     responses: Vec<([u8; 32], Option<Hash>)>,
 }
 
