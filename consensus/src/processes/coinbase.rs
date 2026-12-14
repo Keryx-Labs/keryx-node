@@ -175,32 +175,32 @@ const SECONDS_PER_MONTH: u64 = 2_629_800;
 ///
 /// With monthly-granularity 4-year halvings the discrete geometric series converges:
 ///   total = S0 × SPM / (1 − 2^(−1/48))
-///         ≈ 5.4e9 × 2_629_800 × 69.9
-///         ≈ 9.92 B KRX
-/// giving a hard cap of ≈ 9.92 B KRX for the main emission phase (< 10 B KRX).
+///         ≈ 5.4e9 × 2_629_800 × 69.75
+///         ≈ 9.905 B KRX
+/// giving a hard cap of ≈ 9.905 B KRX for the main emission phase (< 10 B KRX).
 ///
 /// Note: KRX/second = 54, KRX/block = 5.4 (at 10 BPS: sompi/block = S0 / BPS).
 ///
 /// Emission milestones:
-///   Year  4 →  50% mined (~4.96 B KRX) — first halving event
+///   Year  4 →  50% mined (~4.95 B KRX) — first halving event
 ///   Year  8 →  75% mined
 ///   Year 12 →  87.5% mined
-///   Year ~146 → integer reward reaches 0, tail emission activates
+///   Year ~129 → integer reward reaches 0, tail emission activates
 const KRX_GENESIS_REWARD_PER_SECOND: u64 = 5_400_000_000;
 
 /// Halving interval in calendar months (48 months = 4-year halving cycle).
 ///
 /// This ensures that no more than 50% of the total supply is emitted during
-/// the first 4 years, spreading meaningful block rewards over ~146 years
+/// the first 4 years, spreading meaningful block rewards over ~129 years
 /// before the tail emission floor takes over.
 const KRX_HALVING_PERIOD_MONTHS: u32 = 48;
 
 /// Tail emission rate (sompi/second) applied once the main schedule is
-/// exhausted (~146 years after genesis).
+/// exhausted (~129 years after genesis).
 ///
 /// At 10 BPS this equals 1 sompi/block — a non-zero floor that extends
 /// miner incentives to 200+ years while keeping the effective supply cap
-/// at ≈ 9.92 B KRX.
+/// at ≈ 9.905 B KRX.
 const KRX_TAIL_EMISSION_PER_SECOND: u64 = 10;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -249,7 +249,7 @@ pub(crate) fn burn_script_public_key() -> ScriptPublicKey {
 /// `emission_start_daa_score`. 4-year halvings are implemented by decaying
 /// the per-second reward as `S0 × 2^(−month / KRX_HALVING_PERIOD_MONTHS)`.
 /// The schedule terminates when the integer per-second reward truncates to 0
-/// (~1760 months / ~146 years at the genesis constant above).
+/// (1552 months / ~129 years at the genesis constant above).
 fn build_emission_schedule(bps: u64) -> Vec<u64> {
     let mut schedule = Vec::new();
     let mut month: u32 = 0;
@@ -277,7 +277,7 @@ pub struct CoinbaseManager {
     /// Network block rate (blocks per second). Fixed at 10 for Keryx mainnet.
     bps: u64,
     /// Per-block reward indexed by calendar month since `emission_start_daa_score`.
-    /// Covers ≈ 34 years of annual-halving emission.
+    /// Covers ~129 years of 4-year-halving emission.
     emission_schedule: Vec<u64>,
     /// Per-block subsidy applied indefinitely once `emission_schedule` is exhausted.
     tail_emission_per_block: u64,
@@ -726,8 +726,8 @@ impl CoinbaseManager {
     ///
     /// Three-phase emission layout:
     /// 1. `daa_score < emission_start_daa_score` → flat `pre_emission_base_subsidy`
-    /// 2. Month index within `emission_schedule` → annual-halving reward (≈ 34 years)
-    /// 3. Past the schedule                      → `tail_emission_per_block` (200+ years)
+    /// 2. Month index within `emission_schedule` → 4-year-halving reward (~129 years)
+    /// 3. Past the schedule                      → `tail_emission_per_block`
     pub fn calc_block_subsidy(&self, daa_score: u64) -> u64 {
         if daa_score < self.emission_start_daa_score {
             return self.pre_emission_base_subsidy;

@@ -1,8 +1,11 @@
 use crate::imports::*;
 use keryx_consensus_core::collateral::{PrivateCohortSeed, private_cohort_rank, private_cohort_seed, private_target_cohort};
 use keryx_consensus_core::config::params::{
-    GEMMA_4_12B_ABLITERATED_MODEL_ID, GLM_4_9B_0414_MODEL_ID, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
-    KIMI_LINEAR_48B_MODEL_ID, Params, QWEN3_5_9B_ABLITERATED_MODEL_ID, QWEN3_6_27B_MODEL_ID, QWEN3_8_27B_MODEL_ID, service_tiers,
+    DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
+    GLM_5_3_FLASH_MODEL_ID, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
+    INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
+    QWEN3_5_9B_ABLITERATED_MODEL_ID, QWEN3_6_27B_MODEL_ID, QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
+    safe_prompt_len, service_tiers,
 };
 use keryx_consensus_core::constants::{SOMPI_PER_KASPA, TX_VERSION};
 use keryx_consensus_core::sign::{Signed, sign_with_multiple_v2};
@@ -16,19 +19,30 @@ use keryx_inference::{
 };
 use keryx_rpc_core::{RpcHash, RpcTransaction};
 use keryx_txscript::pay_to_address_script;
+use keryx_verifiable_inference::decision::{
+    ANSWER_MAGIC, DecisionAnswer, DecisionOption, DecisionRequest, MAX_OPTIONS, QuestionType, probabilities,
+};
 use keryx_wallet_core::account::{BIP32_ACCOUNT_KIND, KEYPAIR_ACCOUNT_KIND};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use workflow_core::task::sleep;
 
-/// Display names of the tier models, H6 and H14 lineups.
-const MODEL_NAMES: [([u8; 32], &str); 6] = [
+/// Display names of the tier models, H6, H14 and H18 lineups.
+const MODEL_NAMES: [([u8; 32], &str); 14] = [
     (QWEN3_5_9B_ABLITERATED_MODEL_ID, "Qwen3.5-9B"),
     (GLM_4_9B_0414_MODEL_ID, "GLM-4-9B"),
     (GEMMA_4_12B_ABLITERATED_MODEL_ID, "Gemma-4-12B"),
     (QWEN3_6_27B_MODEL_ID, "Qwen3.6-27B"),
     (QWEN3_8_27B_MODEL_ID, "Qwen3.8-27B"),
     (KIMI_LINEAR_48B_MODEL_ID, "Kimi-Linear-48B"),
+    (KEV_4B_MODEL_ID, "Kev-4B"),
+    (GLIDE_9B_MODEL_ID, "GLiDE-9B"),
+    (GEMMA_4_26B_A4B_MODEL_ID, "Gemma-4-26B"),
+    (INKLING_2_MINI_MODEL_ID, "Inkling-2-Mini"),
+    (QWEN3_8_27B_TURBO_MODEL_ID, "Qwen3.8-27B-Turbo"),
+    (LING_3_2_AIR_MODEL_ID, "Ling-3.2-Air"),
+    (GLM_5_3_FLASH_MODEL_ID, "GLM-5.3-Flash"),
+    (DEEPSEEK_V4_1_FLASH_MODEL_ID, "DeepSeek-V4.1"),
 ];
 /// A request always leaves at least this much change: a tiny change output makes the KIP-9
 /// storage mass of the transaction exceed the standard limit and the mempool rejects it.
@@ -57,6 +71,7 @@ impl Inference {
         match sub.as_str() {
             "providers" => self.providers(&ctx, &argv[1..]).await,
             "send" => self.send(&ctx, &argv[1..]).await,
+            "decide" => self.decide(&ctx, &argv[1..]).await,
             "fetch" => self.fetch(&ctx, &argv[1..]).await,
             "decrypt" => self.decrypt(&ctx, &argv[1..]).await,
             _ => self.display_help(ctx).await,
@@ -70,6 +85,10 @@ impl Inference {
                 (
                     "inference send --tier <n> [--max-tokens N] [--reward KRX] [--fee KRX] [--wait SECS] <prompt | @file>",
                     "Seal a prompt to the whole cohort of the tier and submit the AiRequest",
+                ),
+                (
+                    "inference decide --tier <n> [--type yesno|choice|score] [--state @<file>] [--reward KRX] [--fee KRX] [--wait SECS] <question> [| option[: description]]...",
+                    "Ask a decision model: yes/no without options, else one of the options",
                 ),
                 (
                     "inference fetch <request id> <secret> [--since <block hash>] [--timeout SECS]",
@@ -89,7 +108,7 @@ impl Inference {
 
     async fn providers(&self, ctx: &Arc<KaspaCli>, args: &[String]) -> Result<()> {
         let tier_filter = match args.first() {
-            Some(t) => Some(t.parse::<u32>().map_err(|_| Error::custom("tier must be a number 0-4"))?),
+            Some(t) => Some(t.parse::<u32>().map_err(|_| Error::custom("tier must be a number"))?),
             None => None,
         };
         let resp = ctx.wallet().rpc_api().get_service_providers(None).await?;
@@ -97,7 +116,7 @@ impl Inference {
         let mut shown = 0;
         for p in resp.providers.iter().filter(|p| tier_filter.is_none_or(|t| t == p.tier)) {
             let name = MODEL_NAMES.iter().find(|(id, _)| *id == p.model_id.as_bytes()).map_or("?", |(_, n)| *n);
-            tprintln!(ctx, "  tier {} {:<16} escrow {}  identity {}", p.tier, name, p.escrow_pubkey, p.identity);
+            tprintln!(ctx, "  tier {} {:<18} escrow {}  identity {}", p.tier, name, p.escrow_pubkey, p.identity);
             shown += 1;
         }
         if shown == 0 {
@@ -113,72 +132,79 @@ impl Inference {
     // ── send ────────────────────────────────────────────────────────────────────────────────
 
     async fn send(&self, ctx: &Arc<KaspaCli>, args: &[String]) -> Result<()> {
-        let mut tier: Option<usize> = None;
-        let mut model: Option<[u8; 32]> = None;
-        let mut max_tokens = DEFAULT_MAX_TOKENS;
-        let mut reward: Option<u64> = None;
-        let mut fee = MIN_AI_REQUEST_PRIORITY_FEE;
-        let mut wait: Option<u64> = None;
-        let mut prompt_words: Vec<String> = Vec::new();
-
-        let mut i = 0;
-        while i < args.len() {
-            let arg = args[i].as_str();
-            let value = |i: usize| -> Result<&String> { args.get(i + 1).ok_or_else(|| Error::custom(format!("{arg} needs a value"))) };
-            match arg {
-                "--to" => {
-                    return Err(Error::custom("--to is gone: a request is sealed to the whole cohort of its tier"));
-                }
-                "--tier" => {
-                    tier = Some(value(i)?.parse::<usize>().map_err(|_| Error::custom("--tier must be a number 0-4"))?);
-                    i += 2;
-                }
-                "--model" => {
-                    model = Some(parse_hex32(value(i)?, "model id")?);
-                    i += 2;
-                }
-                "--max-tokens" => {
-                    max_tokens = value(i)?.parse::<u32>().map_err(|_| Error::custom("--max-tokens must be a number"))?;
-                    i += 2;
-                }
-                "--reward" => {
-                    reward = Some(try_parse_required_nonzero_kaspa_as_sompi_u64(Some(value(i)?))?);
-                    i += 2;
-                }
-                "--fee" => {
-                    fee = try_parse_required_nonzero_kaspa_as_sompi_u64(Some(value(i)?))?;
-                    i += 2;
-                }
-                "--wait" => {
-                    wait = Some(value(i)?.parse::<u64>().map_err(|_| Error::custom("--wait must be seconds"))?);
-                    i += 2;
-                }
-                _ => {
-                    prompt_words.push(args[i].clone());
-                    i += 1;
-                }
-            }
+        let options = RequestOptions::parse(args)?;
+        if options.kind.is_some() || options.state.is_some() {
+            return Err(Error::custom("--type and --state belong to `inference decide`"));
         }
+        let (model_id, daa) = self.resolve_model(ctx, &options).await?;
+        if is_decision_model(&model_id) {
+            return Err(Error::custom("this model only answers decisions: use `inference decide`"));
+        }
+        let prompt = read_text_argument(&options.words)?;
+        if prompt.is_empty() {
+            return Err(Error::custom("the prompt is empty: pass it as words after the options, or as @<file>"));
+        }
+        let max_tokens = options.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+        self.submit(ctx, &options, model_id, daa, max_tokens, prompt.as_bytes(), None).await
+    }
 
-        let model_id = match (model, tier) {
+    // ── decide ────────────────────────────────────────────────────────
+
+    async fn decide(&self, ctx: &Arc<KaspaCli>, args: &[String]) -> Result<()> {
+        let options = RequestOptions::parse(args)?;
+        if options.max_tokens.is_some() {
+            return Err(Error::custom("a decision generates no tokens: drop --max-tokens"));
+        }
+        let (model_id, daa) = self.resolve_model(ctx, &options).await?;
+        if !is_decision_model(&model_id) {
+            return Err(Error::custom("this model does not answer decisions: use `inference send`"));
+        }
+        let state = match options.state.as_deref() {
+            Some(arg) => read_text_argument(&[arg.to_string()])?,
+            None => String::new(),
+        };
+        let request = parse_decision(options.kind.as_deref(), state, &options.words.join(" "))?;
+        let plain = request.encode();
+        let tier = service_tiers(true, true).iter().position(|t| t.model_id == model_id).unwrap_or_default() as u8;
+        let limit = safe_prompt_len(tier, 0, Lineup::H18).unwrap_or_default() as usize;
+        if plain.len() > limit {
+            return Err(Error::custom(format!("the decision takes {} bytes, the model accepts {limit}", plain.len())));
+        }
+        self.submit(ctx, &options, model_id, daa, 0, &plain, Some(&request)).await
+    }
+
+    /// The model named by the options at the node's DAA score, and that score.
+    async fn resolve_model(&self, ctx: &Arc<KaspaCli>, options: &RequestOptions) -> Result<([u8; 32], u64)> {
+        let params = Params::from(ctx.wallet().network_id()?);
+        let daa = ctx.wallet().rpc_api().get_service_providers(None).await?.virtual_daa_score;
+        let model_id = match (options.model, options.tier) {
             (Some(m), _) => m,
             (None, Some(t)) => {
-                let params = Params::from(ctx.wallet().network_id()?);
-                let daa = ctx.wallet().rpc_api().get_service_providers(None).await?.virtual_daa_score;
                 let tiers = service_tiers(params.private_inference_activation.is_active(daa), params.h18_activation.is_active(daa));
                 tiers.get(t).map(|m| m.model_id).ok_or_else(|| Error::custom(format!("--tier must be 0-{}", tiers.len() - 1)))?
             }
             (None, None) => return Err(Error::custom("choose the model with --tier <n> or --model <hex>")),
         };
-        let prompt = read_text_argument(&prompt_words)?;
-        if prompt.is_empty() {
-            return Err(Error::custom("the prompt is empty: pass it as words after the options, or as @<file>"));
-        }
-        let reward = match reward {
+        Ok((model_id, daa))
+    }
+
+    /// Seals `plain` to the cohort of `model_id`, funds and submits the request.
+    #[allow(clippy::too_many_arguments)]
+    async fn submit(
+        &self,
+        ctx: &Arc<KaspaCli>,
+        options: &RequestOptions,
+        model_id: [u8; 32],
+        daa: u64,
+        max_tokens: u32,
+        plain: &[u8],
+        decision: Option<&DecisionRequest>,
+    ) -> Result<()> {
+        let params = Params::from(ctx.wallet().network_id()?);
+        let fee = options.fee.unwrap_or(MIN_AI_REQUEST_PRIORITY_FEE);
+        let reward = match options.reward {
             Some(r) => r,
             None => {
-                let params = Params::from(ctx.wallet().network_id()?);
-                let daa = ctx.wallet().rpc_api().get_service_providers(None).await?.virtual_daa_score;
                 let flat = params.private_inference_activation.is_active(daa);
                 let table = if params.h18_activation.is_active(daa) {
                     INFERENCE_REWARD_MINIMUMS_H18
@@ -231,11 +257,9 @@ impl Inference {
         let recipients = cohort_recipients(ctx, &model_id, &seed).await?;
 
         // Seal the prompt: only the tier's escrow keys can open it, and only this secret opens the answers.
-        let params = Params::from(ctx.wallet().network_id()?);
-        let daa = ctx.wallet().rpc_api().get_service_providers(None).await?.virtual_daa_score;
         let seal = if params.verifiable_inference_activation.is_active(daa) { seal_request } else { seal_request_v1 };
         let (payload, secret) =
-            seal(model_id, max_tokens, reward, fee, prompt.as_bytes(), &recipients).map_err(|e| Error::custom(e.to_string()))?;
+            seal(model_id, max_tokens, reward, fee, plain, &recipients).map_err(|e| Error::custom(e.to_string()))?;
 
         let change = total - reward - fee;
         let change_address = account.change_address()?;
@@ -282,9 +306,9 @@ impl Inference {
         tprintln!(ctx, "");
         tprintln!(ctx, "Fetch the answer later with: inference fetch {request_id} {} --since {since}", secret.to_hex());
 
-        if let Some(timeout) = wait {
+        if let Some(timeout) = options.wait {
             tprintln!(ctx, "");
-            self.wait_for_answer(ctx, request_id.as_bytes(), &secret, since, timeout).await?;
+            self.wait_for_answer(ctx, request_id.as_bytes(), &secret, since, timeout, decision).await?;
         }
         Ok(())
     }
@@ -344,7 +368,7 @@ impl Inference {
             Some(h) => h,
             None => ctx.wallet().rpc_api().get_block_dag_info().await?.sink,
         };
-        self.wait_for_answer(ctx, request_hash, &secret, since, timeout).await
+        self.wait_for_answer(ctx, request_hash, &secret, since, timeout, None).await
     }
 
     /// Polls the mempool and every block past `since` for a signed `AiResponse` to
@@ -356,6 +380,7 @@ impl Inference {
         secret: &PrivateRequestSecret,
         since: RpcHash,
         timeout: u64,
+        decision: Option<&DecisionRequest>,
     ) -> Result<()> {
         let rpc = ctx.wallet().rpc_api();
         let deadline = Instant::now() + Duration::from_secs(timeout);
@@ -401,7 +426,7 @@ impl Inference {
                                 resp.response_length
                             );
                             tprintln!(ctx, "");
-                            tprintln!(ctx, "{}", String::from_utf8_lossy(&answer));
+                            tprintln!(ctx, "{}", answer_text(decision, &answer));
                             return Ok(());
                         }
                         Err(e) => tprintln!(
@@ -455,8 +480,110 @@ impl Inference {
             None => hex::decode(args[3].trim()).map_err(|_| Error::custom("the answer body must be @<file> or hex"))?,
         };
         let answer = open_response(&secret, &request_hash, &responder, &body).map_err(|e| Error::custom(e.to_string()))?;
-        tprintln!(ctx, "{}", String::from_utf8_lossy(&answer));
+        tprintln!(ctx, "{}", answer_text(None, &answer));
         Ok(())
+    }
+}
+
+/// Options shared by `send` and `decide`; `words` is the rest of the line.
+#[derive(Default, Debug, PartialEq)]
+struct RequestOptions {
+    tier: Option<usize>,
+    model: Option<[u8; 32]>,
+    max_tokens: Option<u32>,
+    reward: Option<u64>,
+    fee: Option<u64>,
+    wait: Option<u64>,
+    kind: Option<String>,
+    state: Option<String>,
+    words: Vec<String>,
+}
+
+impl RequestOptions {
+    fn parse(args: &[String]) -> Result<Self> {
+        let mut options = Self::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let name = arg.as_str();
+            if !matches!(name, "--to" | "--tier" | "--model" | "--max-tokens" | "--reward" | "--fee" | "--wait" | "--type" | "--state") {
+                options.words.push(arg.clone());
+                continue;
+            }
+            if name == "--to" {
+                return Err(Error::custom("--to is gone: a request is sealed to the whole cohort of its tier"));
+            }
+            let value = args.next().ok_or_else(|| Error::custom(format!("{name} needs a value")))?;
+            let number = || value.parse::<u64>().map_err(|_| Error::custom(format!("{name} must be a number")));
+            match name {
+                "--tier" => options.tier = Some(number()? as usize),
+                "--model" => options.model = Some(parse_hex32(value, "model id")?),
+                "--max-tokens" => {
+                    options.max_tokens = Some(u32::try_from(number()?).map_err(|_| Error::custom("--max-tokens is too large"))?)
+                }
+                "--reward" => options.reward = Some(try_parse_required_nonzero_kaspa_as_sompi_u64(Some(value))?),
+                "--fee" => options.fee = Some(try_parse_required_nonzero_kaspa_as_sompi_u64(Some(value))?),
+                "--wait" => options.wait = Some(number()?),
+                "--type" => options.kind = Some(value.clone()),
+                "--state" if value.starts_with('@') => options.state = Some(value.clone()),
+                "--state" => return Err(Error::custom("--state takes @<file>")),
+                _ => unreachable!(),
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// A decision from `<question> [| option[: description]]...`. Without a type, no option means a
+/// yes/no question and options mean a choice.
+fn parse_decision(kind: Option<&str>, state: String, line: &str) -> Result<DecisionRequest> {
+    let mut parts = line.split('|').map(str::trim);
+    let instructions = parts.next().unwrap_or_default().to_string();
+    let rows: Vec<&str> = parts.filter(|p| !p.is_empty()).collect();
+    if instructions.is_empty() {
+        return Err(Error::custom("the question is empty: pass it after the options"));
+    }
+    let kind = match kind {
+        None if rows.is_empty() => QuestionType::Noul,
+        None | Some("choice") => QuestionType::Choice,
+        Some("yesno") => QuestionType::Noul,
+        Some("score") => QuestionType::Score,
+        Some(other) => return Err(Error::custom(format!("unknown decision type {other}: yesno, choice or score"))),
+    };
+    let option = |key: &str, description: &str| DecisionOption { key: key.trim().to_string(), description: description.trim().to_string() };
+    let options: Vec<DecisionOption> = match kind {
+        QuestionType::Noul if !rows.is_empty() => return Err(Error::custom("a yes/no question takes no options")),
+        QuestionType::Noul => vec![option("false", ""), option("true", "")],
+        QuestionType::Score => rows.iter().enumerate().map(|(i, row)| option(&(i + 1).to_string(), row)).collect(),
+        QuestionType::Choice => rows.iter().map(|row| row.split_once(':').map_or_else(|| option(row, ""), |(k, d)| option(k, d))).collect(),
+    };
+    if options.len() > MAX_OPTIONS || options.iter().any(|o| o.key.len().max(o.description.len()) > u16::MAX as usize) {
+        return Err(Error::custom(format!("at most {MAX_OPTIONS} options, under 64 KiB each")));
+    }
+    let request = DecisionRequest { kind, state, instructions, options };
+    DecisionRequest::decode(&request.encode()).ok_or_else(|| Error::custom("give the options after the question, separated by |"))
+}
+
+/// Readable form of an answer: its text, or the options of a decision by decreasing probability.
+fn answer_text(decision: Option<&DecisionRequest>, body: &[u8]) -> String {
+    let answer = match body.starts_with(ANSWER_MAGIC).then(|| DecisionAnswer::decode(body)).flatten() {
+        Some(answer) if answer.scores.iter().all(|s| s.is_finite()) => answer,
+        _ => return String::from_utf8_lossy(body).into_owned(),
+    };
+    let labels = decision.filter(|r| r.options.len() == answer.scores.len()).map(|r| r.options.iter().map(|o| option_label(r.kind, o)));
+    let labels: Vec<String> =
+        labels.map_or_else(|| (1..=answer.scores.len()).map(|i| format!("option {i}")).collect(), |labels| labels.collect());
+    let mut rows: Vec<(f64, String)> = probabilities(&answer.scores, 1.0).into_iter().zip(labels).collect();
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    rows.iter().map(|(p, label)| format!("{:>6.1}%  {label}", p * 100.0)).collect::<Vec<_>>().join("\n")
+}
+
+fn option_label(kind: QuestionType, option: &DecisionOption) -> String {
+    match kind {
+        QuestionType::Noul if option.key == "true" => "yes".to_string(),
+        QuestionType::Noul => "no".to_string(),
+        QuestionType::Score => format!("{}. {}", option.key, option.description),
+        QuestionType::Choice if option.description.is_empty() => option.key.clone(),
+        QuestionType::Choice => format!("{}: {}", option.key, option.description),
     }
 }
 
@@ -499,4 +626,59 @@ fn read_text_argument(words: &[String]) -> Result<String> {
         return std::fs::read_to_string(path).map_err(|e| Error::custom(format!("cannot read {path}: {e}")));
     }
     Ok(words.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn options_come_before_or_after_the_text() {
+        let options = RequestOptions::parse(&words("--tier 1 is it --wait 30 safe ?")).unwrap();
+        assert_eq!((options.tier, options.wait), (Some(1), Some(30)));
+        assert_eq!(options.words.join(" "), "is it safe ?");
+        assert!(RequestOptions::parse(&words("--tier")).is_err());
+        assert!(RequestOptions::parse(&words("--tier x")).is_err());
+        assert!(RequestOptions::parse(&words("--state text")).is_err());
+    }
+
+    #[test]
+    fn decisions_parse_from_one_line() {
+        let parse = |kind, line| parse_decision(kind, String::new(), line);
+        let yesno = parse(None, "is it safe ?").unwrap();
+        assert_eq!((yesno.kind, yesno.options.len()), (QuestionType::Noul, 2));
+        let choice = parse(None, "which one ? | A: cheap | B").unwrap();
+        assert_eq!(choice.kind, QuestionType::Choice);
+        assert_eq!(choice.options[0], DecisionOption { key: "A".into(), description: "cheap".into() });
+        assert_eq!(choice.options[1], DecisionOption { key: "B".into(), description: String::new() });
+        let score = parse(Some("score"), "how risky ? | low | high").unwrap();
+        assert_eq!(score.options[1], DecisionOption { key: "2".into(), description: "high".into() });
+
+        assert!(parse(None, "").is_err());
+        assert!(parse(Some("choice"), "which one ?").is_err());
+        assert!(parse(Some("yesno"), "which one ? | A").is_err());
+        assert!(parse(Some("other"), "which one ? | A").is_err());
+        assert!(parse(None, &format!("q{}", " | a".repeat(MAX_OPTIONS + 1))).is_err());
+    }
+
+    #[test]
+    fn decision_answers_are_listed_by_probability() {
+        let request = parse_decision(None, String::new(), "is it safe ?").unwrap();
+        let body = DecisionAnswer { positions: vec![3, 5], scores: vec![0.0, 2.0] }.encode();
+        assert_eq!(answer_text(Some(&request), &body), "  88.1%  yes\n  11.9%  no");
+        assert_eq!(answer_text(None, &body), "  88.1%  option 2\n  11.9%  option 1");
+        assert_eq!(answer_text(None, b"plain text"), "plain text");
+        assert_eq!(answer_text(None, b"KXDA is not a decision"), "KXDA is not a decision");
+    }
+
+    #[test]
+    fn every_tier_model_has_a_name() {
+        for (private, h18) in [(false, false), (true, false), (true, true)] {
+            assert!(service_tiers(private, h18).iter().all(|t| MODEL_NAMES.iter().any(|(id, _)| *id == t.model_id)));
+        }
+    }
 }

@@ -2853,8 +2853,8 @@ pub struct Params {
     /// against the model embedding (`keryx_verifiable_inference::prefix`); implies the shape
     /// rule. Changes the audit fold. `never()` = dormant.
     pub trace_prefix_activation: ForkActivation,
-    /// Every traced response is audited, and a trace root is admitted once within the ledger
-    /// memory. Changes the audit fold. `never()` = dormant.
+    /// Every traced response is audited, at most once within the ledger memory. Changes the
+    /// audit fold. `never()` = dormant.
     pub trace_audit_activation: ForkActivation,
     /// A missing opening strikes without the strike interval guard, and a traced response under
     /// the audit rule resets the streak at its accepted opening instead of at the response.

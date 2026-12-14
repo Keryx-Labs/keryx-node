@@ -166,6 +166,42 @@ impl Factory {
         });
         interface.replace_method(KaspadPayloadOps::GetBlockTemplate, method);
 
+        let method: KaspadMethod = Method::new(|server_ctx: ServerContext, connection: Connection, request: KaspadRequest| {
+            Box::pin(async move {
+                let mut response: KaspadResponse = match request.payload {
+                    Some(Payload::SubmitBlockRequest(ref req)) => match keryx_rpc_core::SubmitBlockRequest::try_from(req) {
+                        Ok(rpc_req) => {
+                            let conn: Arc<dyn keryx_rpc_core::api::connection::RpcConnection> = Arc::new(connection);
+                            server_ctx.core_service.submit_block_call(Some(&conn), rpc_req).await.into()
+                        }
+                        Err(err) => SubmitBlockResponseMessage::from(Err::<keryx_rpc_core::SubmitBlockResponse, _>(err)).into(),
+                    },
+                    _ => return Err(GrpcServerError::InvalidRequestPayload),
+                };
+                response.id = request.id;
+                Ok(response)
+            })
+        });
+        interface.replace_method(KaspadPayloadOps::SubmitBlock, method);
+
+        let method: KaspadMethod = Method::new(|server_ctx: ServerContext, connection: Connection, request: KaspadRequest| {
+            Box::pin(async move {
+                let mut response: KaspadResponse = match request.payload {
+                    Some(Payload::GetAwaitedOpeningsRequest(ref req)) => match keryx_rpc_core::GetAwaitedOpeningsRequest::try_from(req) {
+                        Ok(rpc_req) => {
+                            let conn: Arc<dyn keryx_rpc_core::api::connection::RpcConnection> = Arc::new(connection);
+                            server_ctx.core_service.get_awaited_openings_call(Some(&conn), rpc_req).await.into()
+                        }
+                        Err(err) => GetAwaitedOpeningsResponseMessage::from(Err::<keryx_rpc_core::GetAwaitedOpeningsResponse, _>(err)).into(),
+                    },
+                    _ => return Err(GrpcServerError::InvalidRequestPayload),
+                };
+                response.id = request.id;
+                Ok(response)
+            })
+        });
+        interface.replace_method(KaspadPayloadOps::GetAwaitedOpenings, method);
+
         // Methods with special properties
         let network_bps = network_bps as usize;
         interface.set_method_properties(

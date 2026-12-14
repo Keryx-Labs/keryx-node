@@ -5,9 +5,22 @@ use keryx_p2p_lib::{
     common::ProtocolError,
     convert::{block::PomWireFormat, header::HeaderFormat},
     dequeue_with_request_id, make_message, make_response,
-    pb::{InvRelayBlockMessage, RejectMessage, kaspad_message::Payload},
+    pb::{BlockNotFoundMessage, InvRelayBlockMessage, KaspadMessage, RejectMessage, kaspad_message::Payload},
 };
+use keryx_hashes::Hash;
 use std::sync::Arc;
+
+/// First protocol version that understands `BlockNotFound`.
+pub(crate) const BLOCK_NOT_FOUND_PROTOCOL_VERSION: u32 = 15;
+
+/// The reply to a request for a block we cannot serve in full. Older peers only know `Reject`.
+fn cannot_serve_reply(protocol_version: u32, hash: Hash, reason: String, request_id: u32) -> KaspadMessage {
+    if protocol_version >= BLOCK_NOT_FOUND_PROTOCOL_VERSION {
+        make_response!(Payload::BlockNotFound, BlockNotFoundMessage { hash: Some(hash.into()) }, request_id)
+    } else {
+        make_message!(Payload::Reject, RejectMessage { reason })
+    }
+}
 
 pub struct HandleRelayBlockRequests {
     ctx: FlowContext,
@@ -15,6 +28,7 @@ pub struct HandleRelayBlockRequests {
     incoming_route: IncomingRoute,
     header_format: HeaderFormat,
     pom_format: PomWireFormat,
+    protocol_version: u32,
 }
 
 #[async_trait::async_trait]
@@ -35,8 +49,9 @@ impl HandleRelayBlockRequests {
         incoming_route: IncomingRoute,
         header_format: HeaderFormat,
         pom_format: PomWireFormat,
+        protocol_version: u32,
     ) -> Self {
-        Self { ctx, router, incoming_route, header_format, pom_format }
+        Self { ctx, router, incoming_route, header_format, pom_format, protocol_version }
     }
 
     async fn start_impl(&mut self) -> Result<(), ProtocolError> {
@@ -52,13 +67,11 @@ impl HandleRelayBlockRequests {
             let session = self.ctx.consensus().unguarded_session();
 
             for hash in hashes {
-                // A block we cannot serve in full gets an immediate reject but keeps the peer: a
-                // re-proof re-fetch asks any peer, so honest peers ask for bodies we never had.
                 let block = match session.async_get_block(hash).await {
                     Ok(block) => block,
                     Err(e) => {
                         debug!("cannot serve block {} to peer {}: {}", hash, self.router, e);
-                        self.router.enqueue(make_message!(Payload::Reject, RejectMessage { reason: e.to_string() })).await?;
+                        self.router.enqueue(cannot_serve_reply(self.protocol_version, hash, e.to_string(), request_id)).await?;
                         continue;
                     }
                 };
@@ -89,5 +102,20 @@ impl HandleRelayBlockRequests {
         }
         self.router.enqueue(make_message!(Payload::InvRelayBlock, InvRelayBlockMessage { hash: Some(sink.into()) })).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unservable_block_reply_follows_the_protocol_version() {
+        let hash = Hash::from_u64_word(7);
+        let old = cannot_serve_reply(BLOCK_NOT_FOUND_PROTOCOL_VERSION - 1, hash, "missing".to_string(), 42);
+        assert!(matches!(old.payload, Some(Payload::Reject(RejectMessage { reason })) if reason == "missing"));
+        let new = cannot_serve_reply(BLOCK_NOT_FOUND_PROTOCOL_VERSION, hash, "missing".to_string(), 42);
+        assert_eq!(new.response_id, 42);
+        assert!(matches!(new.payload, Some(Payload::BlockNotFound(BlockNotFoundMessage { hash: Some(h) })) if h == hash.into()));
     }
 }

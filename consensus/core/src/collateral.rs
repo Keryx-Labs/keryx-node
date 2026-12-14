@@ -84,6 +84,11 @@ pub fn parse_escrow_pubkey(extra_data: &[u8]) -> Option<[u8; 32]> {
     parse_hex_after_marker::<32>(extra_data, ESCROW_MARKER)
 }
 
+/// Whether an announced escrow key is a valid x-only public key.
+pub fn is_valid_escrow_pubkey(escrow_pubkey: &[u8; 32]) -> bool {
+    secp256k1::XOnlyPublicKey::from_slice(escrow_pubkey).is_ok()
+}
+
 /// The escrow delegation signature in a coinbase extra_data, if any.
 pub fn parse_escrow_esig(extra_data: &[u8]) -> Option<[u8; 64]> {
     parse_hex_after_marker::<64>(extra_data, ESIG_MARKER)
@@ -839,6 +844,13 @@ pub fn private_target_cohort(seed: &PrivateCohortSeed, cohort: &[Hash]) -> Vec<H
         keys.sort_unstable();
     }
     keys
+}
+
+/// The escrow keys of the [`private_target_cohort`] a request is sealed to.
+pub fn sealable_private_cohort(seed: &PrivateCohortSeed, cohort: &[Hash]) -> Vec<Hash> {
+    let target = private_target_cohort(seed, cohort);
+    let sealable: Vec<Hash> = target.iter().copied().filter(|k| is_valid_escrow_pubkey(&k.as_bytes())).collect();
+    if target.len() - sealable.len() > private_cohort_tolerance(target.len()) { target } else { sealable }
 }
 
 /// Standing evaluation lag AND probation length (~14 h at 10 BPS): an identity is in standing at
@@ -4262,7 +4274,8 @@ mod tests {
         assert!(ProductionIndexSnapshot::from_bytes(&padded).is_err());
     }
     use super::{
-        eligible_pairs, private_cohort_rank, private_cohort_tolerance, private_target_cohort, service_window_daa, service_window_daa_at,
+        eligible_pairs, is_valid_escrow_pubkey, private_cohort_rank, private_cohort_tolerance, private_target_cohort,
+        sealable_private_cohort, service_window_daa, service_window_daa_at,
         strike_penalty, strike_penalty_at, update_strikes, FoldOutcome, PRIVATE_COHORT_TARGET, ServiceLedger, ServicePenalty, ServiceReward,
         StrikeEntry, AI_REQUEST_MAX_TOKENS_CAP, SERVICE_EARLY_RESPONSE_HORIZON_DAA, SERVICE_LEDGER_HORIZON_DAA,
         SERVICE_STRIKE_INTERVAL_DAA, STRIKE_1_BURN_CLAIMS,
@@ -4388,6 +4401,28 @@ mod tests {
         shuffled.push(big[0]);
         assert_eq!(private_target_cohort(&seed, &shuffled), target);
         assert_ne!(private_target_cohort(&[4u8; 36], &big), target);
+    }
+
+    #[test]
+    fn sealable_cohort_drops_invalid_keys_within_the_tolerance() {
+        let (valid, invalid): (Vec<Hash>, Vec<Hash>) =
+            (1..2_000u64).map(Hash::from_u64_word).partition(|k| is_valid_escrow_pubkey(&k.as_bytes()));
+        let seed = [3u8; 36];
+        let cohort = |v: usize, i: usize| [&valid[..v], &invalid[..i]].concat();
+        let sorted = |mut keys: Vec<Hash>| {
+            keys.sort_unstable();
+            keys
+        };
+
+        assert_eq!(sealable_private_cohort(&seed, &cohort(5, 0)), sorted(cohort(5, 0)));
+        assert_eq!(sealable_private_cohort(&seed, &cohort(5, 3)), sorted(cohort(5, 0)));
+        assert_eq!(sealable_private_cohort(&seed, &cohort(5, 4)), sorted(cohort(5, 4)));
+        assert!(sealable_private_cohort(&seed, &cohort(0, 2)).is_empty());
+
+        let big = cohort(PRIVATE_COHORT_TARGET + 40, 10);
+        let client = private_target_cohort(&seed, &valid[..PRIVATE_COHORT_TARGET + 40]);
+        let required = sealable_private_cohort(&seed, &big);
+        assert!(required.iter().all(|k| is_valid_escrow_pubkey(&k.as_bytes()) && client.contains(k)));
     }
 
     /// Above the cap the coverage is measured against the target cohort: sealing to it is served,

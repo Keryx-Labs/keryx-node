@@ -240,7 +240,8 @@ were active recently, so a requester can seal to them too. Op `156`, gRPC messag
 
 ```text
 inference providers [tier]
-inference send --tier <0-4> [--max-tokens N] [--reward KRX] [--fee KRX] [--wait SECS] <prompt | @file>
+inference send --tier <n> [--max-tokens N] [--reward KRX] [--fee KRX] [--wait SECS] <prompt | @file>
+inference decide --tier <n> [--type yesno|choice|score] [--state @<file>] [--reward KRX] [--fee KRX] [--wait SECS] <question> [| option[: description]]...
 inference fetch <request id> <secret> [--since <block hash>] [--timeout SECS]
 inference decrypt <request id> <secret> <responder escrow> <@file | hex>
 ```
@@ -260,6 +261,11 @@ mempool and the blocks past `--since` for a signed response to the request, decr
 inline body that opens, and otherwise prints the IPFS CID to fetch and `decrypt` by hand. The
 change output is at least 1 KRX because a smaller one pushes the transaction's KIP-9 storage mass
 over the standard limit.
+
+`decide` asks a decision model (tiers 0 and 1 from H18): a yes/no question when no option is given,
+else a choice between the options separated by `|`, or a `score` with one level per option. It
+prints the options by decreasing probability; `fetch` numbers them, since it does not know their
+names.
 
 ## 7. Miner integration (`keryx-miner`, not in this repository)
 

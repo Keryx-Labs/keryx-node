@@ -44,6 +44,7 @@ keryx-inference.workspace = true
 keryx-metrics-core.workspace = true
 keryx-rpc-core.workspace = true
 keryx-utils.workspace = true
+keryx-verifiable-inference.workspace = true
 keryx-wallet-core.workspace = true
 keryx-wallet-keys.workspace = true
 keryx-wallet-pskt.workspace = true

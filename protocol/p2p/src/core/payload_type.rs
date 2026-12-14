@@ -63,6 +63,7 @@ pub enum KaspadMessagePayloadType {
     PruningPointProofChunksEnd,
     TrustedDataChunk,
     TrustedDataChunksEnd,
+    BlockNotFound,
 }
 
 impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
@@ -134,6 +135,7 @@ impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
             KaspadMessagePayload::PruningPointProofChunksEnd(_) => KaspadMessagePayloadType::PruningPointProofChunksEnd,
             KaspadMessagePayload::TrustedDataChunk(_) => KaspadMessagePayloadType::TrustedDataChunk,
             KaspadMessagePayload::TrustedDataChunksEnd(_) => KaspadMessagePayloadType::TrustedDataChunksEnd,
+            KaspadMessagePayload::BlockNotFound(_) => KaspadMessagePayloadType::BlockNotFound,
         }
     }
 }

@@ -450,4 +450,8 @@ impl RpcConnection for Connection {
         // Use the lower 64 bits of the UUID as a stable unique identifier.
         self.inner.connection_id.as_u128() as u64
     }
+
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        Some(self.inner.net_address.ip())
+    }
 }

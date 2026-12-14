@@ -159,6 +159,10 @@ message RequestRelayBlocksMessage{
   repeated Hash hashes = 1;
 }
 
+message BlockNotFoundMessage{
+  Hash hash = 1;
+}
+
 message RequestTransactionsMessage {
   repeated TransactionId ids = 1;
 }

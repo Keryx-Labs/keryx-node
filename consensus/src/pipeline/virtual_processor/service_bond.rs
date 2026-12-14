@@ -7,7 +7,8 @@ use crate::model::stores::{
     selected_chain::SelectedChainStoreReader,
 };
 use keryx_consensus_core::collateral::{
-    eligible_pairs, escrow_miner_key, miner_key, private_cohort_seed, private_target_cohort, verify_responder_signature, EscrowClaim,
+    eligible_pairs, escrow_miner_key, is_valid_escrow_pubkey, miner_key, private_cohort_seed, sealable_private_cohort,
+    verify_responder_signature, EscrowClaim,
     FoldOutcome, PrivateCohortSeed, RewardEntry, ServiceLedger,
     ProductionIndexSnapshot, ServiceLedgerSnapshot,
     ServiceMiss, ServicePenalty, ServiceProvider, ServiceProvidersSnapshot, ServiceReward, ServiceStrikesSnapshot, StrikeEntry,
@@ -625,6 +626,9 @@ impl VirtualStateProcessor {
         .enumerate()
         {
             for (identity, escrow) in self.service_eligible_miners_in(&*sc, sink, tier as u8, window, own_pp) {
+                if !is_valid_escrow_pubkey(&escrow.as_bytes()) {
+                    continue;
+                }
                 providers.push(ServiceProvider { tier: tier as u8, model_id: model.model_id, identity, escrow_pubkey: escrow.as_bytes() });
             }
         }
@@ -634,7 +638,7 @@ impl VirtualStateProcessor {
 
     /// The escrow keys a private AiRequest for `model_id` seeded with `seed` must be sealed to at
     /// the chain tip: the target cohort of the cohort its tier would arm with now. `None` before
-    /// the private-inference activation or for a model outside the tier set.
+    /// the private-inference activation or for a model outside the tier set. Not a consensus rule.
     pub(crate) fn private_cohort_escrows(
         &self,
         virtual_daa_score: u64,
@@ -653,7 +657,7 @@ impl VirtualStateProcessor {
             .into_iter()
             .map(|(_, escrow)| escrow)
             .collect();
-        Some(private_target_cohort(seed, &cohort).into_iter().map(|k| k.as_bytes()).collect())
+        Some(sealable_private_cohort(seed, &cohort).into_iter().map(|k| k.as_bytes()).collect())
     }
 
     /// Escrow claims created by committed chain block `hash`'s coinbase, keyed by producing miner:

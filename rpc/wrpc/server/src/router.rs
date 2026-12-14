@@ -1,6 +1,9 @@
 use crate::{connection::*, server::*};
 use keryx_notify::scope::Scope;
-use keryx_rpc_core::{api::ops::RpcApiOps, prelude::*};
+use keryx_rpc_core::{
+    api::{connection::DynRpcConnection, ops::RpcApiOps},
+    prelude::*,
+};
 use keryx_rpc_macros::build_wrpc_server_interface;
 use std::sync::Arc;
 use workflow_rpc::server::prelude::*;
@@ -43,7 +46,6 @@ impl Router {
                 GetUtxoEntriesByOutpoints,
                 GetServiceStrikes,
                 GetServiceProviders,
-                GetAwaitedOpenings,
                 GetTierReserve,
                 GetBlock,
                 GetBlockCount,
@@ -80,11 +82,36 @@ impl Router {
                 GetSeqCommitLaneProof,
                 ResolveFinalityConflict,
                 Shutdown,
-                SubmitBlock,
                 SubmitTransaction,
                 SubmitTransactionReplacement,
                 Unban,
             ]
+        );
+
+        interface.method(
+            RpcApiOps::SubmitBlock,
+            workflow_rpc::server::Method::new(move |manager: Server, connection: Connection, request: Serializable<SubmitBlockRequest>| {
+                Box::pin(async move {
+                    let service = manager.rpc_service(&connection);
+                    let connection: DynRpcConnection = Arc::new(connection);
+                    let response = service.submit_block_call(Some(&connection), request.into_inner()).await;
+                    Ok(Serializable(response.map_err(|e| ServerError::Text(e.to_string()))?))
+                })
+            }),
+        );
+
+        interface.method(
+            RpcApiOps::GetAwaitedOpenings,
+            workflow_rpc::server::Method::new(
+                move |manager: Server, connection: Connection, request: Serializable<GetAwaitedOpeningsRequest>| {
+                    Box::pin(async move {
+                        let service = manager.rpc_service(&connection);
+                        let connection: DynRpcConnection = Arc::new(connection);
+                        let response = service.get_awaited_openings_call(Some(&connection), request.into_inner()).await;
+                        Ok(Serializable(response.map_err(|e| ServerError::Text(e.to_string()))?))
+                    })
+                },
+            ),
         );
 
         interface.method(

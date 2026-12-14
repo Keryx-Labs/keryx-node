@@ -10,6 +10,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+parking_lot.workspace = true
 keryx-addresses.workspace = true
 keryx-consensus-core.workspace = true
 keryx-consensus-notify.workspace = true

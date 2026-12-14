@@ -3,6 +3,7 @@
 use super::collector::{CollectorFromConsensus, CollectorFromIndex};
 use crate::converter::feerate_estimate::{FeeEstimateConverter, FeeEstimateVerboseConverter};
 use crate::converter::{consensus::ConsensusConverter, index::IndexConverter, protocol::ProtocolConverter};
+use crate::limits::AddressLimiter;
 use async_trait::async_trait;
 use keryx_consensus_core::api::counters::ProcessingCounters;
 use keryx_consensus_core::daa_score_timestamp::DaaScoreTimestamp;
@@ -124,9 +125,20 @@ pub struct RpcCoreService {
     mining_rule_engine: Arc<MiningRuleEngine>,
     /// Per-connection inference challenge state, keyed by connection id.
     inference_challenge_states: Arc<Mutex<HashMap<u64, ChallengeState>>>,
+    /// Keys a client may look up through `GetAwaitedOpenings`.
+    awaited_lookups: AddressLimiter,
+    /// Blocks a client may have rejected through `SubmitBlock`.
+    rejected_blocks: AddressLimiter,
 }
 
 const RPC_CORE: &str = "rpc-core";
+
+/// Refill per second and capacity of the awaited lookups of one client address.
+const AWAITED_LOOKUPS_LIMIT: (u32, u32) = (20_000, 100_000);
+/// Lookups one `GetAwaitedOpenings` call counts for, on top of its keys.
+const AWAITED_LOOKUPS_PER_CALL: u32 = 16;
+/// Refill per second and capacity of the rejected blocks of one client address.
+const REJECTED_BLOCKS_LIMIT: (u32, u32) = (5, 100);
 
 /// Re-challenge interval: issue a new inference challenge every N DAA scores (~1 h at 10 BPS).
 const INFERENCE_CHALLENGE_INTERVAL_DAA: u64 = 36_000;
@@ -242,6 +254,8 @@ impl RpcCoreService {
             p2p_tower_counters,
             grpc_tower_counters,
             system_info,
+            awaited_lookups: AddressLimiter::new(AWAITED_LOOKUPS_LIMIT.0, AWAITED_LOOKUPS_LIMIT.1),
+            rejected_blocks: AddressLimiter::new(REJECTED_BLOCKS_LIMIT.0, REJECTED_BLOCKS_LIMIT.1),
             fee_estimate_cache: ExpiringCache::new(Duration::from_millis(500), Duration::from_millis(1000)),
             fee_estimate_verbose_cache: ExpiringCache::new(Duration::from_millis(500), Duration::from_millis(1000)),
             mining_rule_engine,
@@ -310,7 +324,7 @@ impl RpcCoreService {
 impl RpcApi for RpcCoreService {
     async fn submit_block_call(
         &self,
-        _connection: Option<&DynRpcConnection>,
+        connection: Option<&DynRpcConnection>,
         request: SubmitBlockRequest,
     ) -> RpcResult<SubmitBlockResponse> {
         let session = self.consensus_manager.consensus().unguarded_session();
@@ -329,9 +343,15 @@ impl RpcApi for RpcCoreService {
             return Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::IsInIBD) });
         }
 
+        let client = connection.and_then(|c| c.peer_ip());
+        if !self.rejected_blocks.has_tokens(client) {
+            return Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::RouteIsFull) });
+        }
+
         let try_block: RpcResult<Block> = request.block.try_into();
         if let Err(err) = &try_block {
             trace!("incoming SubmitBlockRequest with block conversion error: {}", err);
+            self.rejected_blocks.charge(client, 1);
             // error = format!("Could not parse block: {0}", err)
             return Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::BlockInvalid) });
         }
@@ -356,6 +376,7 @@ impl RpcApi for RpcCoreService {
         match self.flow_context.submit_rpc_block(&session, block.clone()).await {
             Ok(_) => Ok(SubmitBlockResponse { report: SubmitBlockReport::Success }),
             Err(ProtocolError::RuleError(RuleError::BadMerkleRoot(h1, h2))) => {
+                self.rejected_blocks.charge(client, 1);
                 warn!(
                     "The RPC submitted block {} triggered a {} error: {}.
 NOTE: This error usually indicates an RPC conversion error between the node and the miner. This is likely to reflect using a NON-SUPPORTED miner.",
@@ -363,13 +384,20 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                     stringify!(RuleError::BadMerkleRoot),
                     RuleError::BadMerkleRoot(h1, h2)
                 );
-                if self.config.net.is_mainnet() {
-                    warn!("Printing the full block for debug purposes:\n{:?}", block);
-                }
+                debug!("Rejected block: {:?}", block);
                 Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::BlockInvalid) })
             }
             Err(err) => {
-                warn!("The RPC submitted block triggered an error: {}\nPrinting the full block for debug purposes:\n{:?}", err, block);
+                self.rejected_blocks.charge(client, 1);
+                warn!(
+                    "The RPC submitted block {} (DAA {}, tier {}, {} transactions) triggered an error: {}",
+                    hash,
+                    block.header.daa_score,
+                    block.header.pom_tier,
+                    block.transactions.len(),
+                    err
+                );
+                debug!("Rejected block: {:?}", block);
                 Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::BlockInvalid) })
             }
         }
@@ -404,7 +432,9 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         // loudly instead of letting a misconfigured miner mine into the void. The cert is a
         // schnorr signature by the pay-address key over the announced escrow key.
         if self.config.pom_v3_activation.is_active(session.get_virtual_daa_score()) {
-            use keryx_consensus_core::collateral::{parse_escrow_esig, parse_escrow_pubkey, verify_escrow_delegation};
+            use keryx_consensus_core::collateral::{
+                is_valid_escrow_pubkey, parse_escrow_esig, parse_escrow_pubkey, verify_escrow_delegation,
+            };
             let (Some(escrow_pubkey), Some(esig)) = (parse_escrow_pubkey(&extra_data_bytes), parse_escrow_esig(&extra_data_bytes))
             else {
                 return Err(RpcError::General(
@@ -412,6 +442,9 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                         .to_string(),
                 ));
             };
+            if !is_valid_escrow_pubkey(&escrow_pubkey) {
+                return Err(RpcError::General("the announced escrow key is not a valid public key — regenerate it".to_string()));
+            }
             if !verify_escrow_delegation(script_public_key.version(), script_public_key.script(), &escrow_pubkey, &esig) {
                 return Err(RpcError::General(
                     "H6: escrow delegation cert does not verify against the pay address — regenerate it with delegate-escrow"
@@ -1110,7 +1143,7 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
 
     async fn get_awaited_openings_call(
         &self,
-        _connection: Option<&DynRpcConnection>,
+        connection: Option<&DynRpcConnection>,
         request: GetAwaitedOpeningsRequest,
     ) -> RpcResult<GetAwaitedOpeningsResponse> {
         const MAX_TXIDS: usize = 1_024;
@@ -1119,6 +1152,10 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         }
         if request.request_hashes.len() > MAX_TXIDS {
             return Err(RpcError::General(format!("at most {MAX_TXIDS} request hashes per call")));
+        }
+        let lookups = AWAITED_LOOKUPS_PER_CALL + (request.response_txids.len() + request.request_hashes.len()) as u32;
+        if !self.awaited_lookups.try_take(connection.and_then(|c| c.peer_ip()), lookups) {
+            return Err(RpcError::General("too many lookups from this address, retry later".to_string()));
         }
         let txids: Vec<[u8; 32]> = request.response_txids.iter().map(|t| t.as_bytes()).collect();
         let session = self.consensus_manager.consensus().unguarded_session();
