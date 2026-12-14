@@ -955,7 +955,7 @@ pub const POM_TIERS_H19: &[crate::pom::PomTier] = &[
 ];
 
 /// Context pad tiles of each `POM_TIERS_H19` tier.
-pub const POM_V5_PAD_TILES_H19: &[u64] = &[2_345_984, 1_465_344, 0, 0, 0, 0, 11_763_712, 2_916_352, 9_437_184];
+pub const POM_V5_PAD_TILES_H19: &[u64] = &[3_216_384, 2_129_920, 2_331_648, 5_058_560, 0, 0, 11_763_712, 2_916_352, 9_437_184];
 
 const _: () = assert!(POM_TIERS_H19.len() == H19_TIER_COUNT && POM_V5_PAD_TILES_H19.len() == H19_TIER_COUNT);
 
@@ -1578,6 +1578,8 @@ const INKLING_2_MINI_PREFIX: TracePrefix = TracePrefix { offset: 5, embd_entry: 
 
 const QWEN3_8_TURBO_PREFIX: TracePrefix = TracePrefix { embd_entry: 496, norm_entry: 497, ..QWEN3_5_PREFIX };
 
+const CERNO_27B_PREFIX: TracePrefix = TracePrefix { offset: 3, embd_entry: 497, norm_entry: 498, ..QWEN3_5_PREFIX };
+
 const LING_3_2_AIR_PREFIX: TracePrefix = TracePrefix { embd_entry: 569, norm_entry: 570, ..QWEN3_5_PREFIX };
 
 /// No norm weight: the first product of the layer-0 half reads the repeated embedding normed without weight.
@@ -2069,9 +2071,198 @@ impl TraceRules {
     }
 }
 
+/// Trace data of the models H19 adds to the lineup.
+static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
+    (
+        GEMMA_4_26B_A4B_SMALL_MODEL_ID,
+        TraceTierH18 {
+            prefix_manifest: TraceManifest {
+                m_t: [
+                    0x58, 0x3d, 0x46, 0x4c, 0x2d, 0x97, 0x31, 0xc8, 0x8d, 0xcd, 0xbf, 0x23, 0x1f, 0xf4, 0xeb, 0x27,
+                    0x2d, 0x1c, 0x33, 0x48, 0x8f, 0xed, 0x81, 0x1f, 0xec, 0xd7, 0xcb, 0x10, 0x49, 0x66, 0x3c, 0x71,
+                ],
+                n_entries: 268,
+                n_products: 266,
+            },
+            chain: TraceChain {
+                manifest: TraceManifest {
+                    m_t: [
+                        0xb6, 0xd1, 0xb9, 0x70, 0x31, 0x1c, 0x7c, 0x9f, 0xbd, 0xfb, 0x55, 0x4c, 0xd8, 0x4f, 0x3b, 0x02,
+                        0x95, 0x11, 0xc1, 0x8e, 0x5e, 0x1b, 0x36, 0xd8, 0x04, 0x21, 0x09, 0xce, 0x42, 0xde, 0x2c, 0xfe,
+                    ],
+                    n_entries: 598,
+                    n_products: 266,
+                },
+                ctx: keryx_verifiable_inference::chain::ChainCtx {
+                    output_role_feed: false,
+                    recur_out_f16: true,
+                    n_sel: 0,
+                    n_comp: 0,
+                    n_engram: 0,
+                    n_moe_out: 30,
+                    n_layers: 30,
+                    layer_base: 568,
+                    embd_entry: 266,
+                    eps: 9.999999974752427e-07,
+                    embd_scale: 53.06599807739258,
+                    trim_last: true,
+                    n_used: 8,
+                    n_attn: 0,
+                    n_recur: 0,
+                    seq_heads: 0,
+                },
+                prefix: GEMMA_4_26B_A4B_PREFIX,
+            },
+            attn: TraceNext {
+                manifest: TraceManifest {
+                    m_t: [
+                        0x2f, 0x8f, 0x2c, 0x52, 0x78, 0x64, 0x3f, 0xf2, 0x80, 0xd3, 0x9a, 0x6f, 0xd8, 0xea, 0xf1, 0xca,
+                        0xb2, 0x0b, 0xb8, 0xcb, 0xee, 0xe2, 0x85, 0xdb, 0x8d, 0x4e, 0x49, 0x1a, 0xc6, 0x70, 0x14, 0x21,
+                    ],
+                    n_entries: 659,
+                    n_products: 266,
+                },
+                n_attn: 30,
+                n_recur: 0,
+                seq_heads: 8,
+                n_sel: 0,
+                n_comp: 0,
+                n_engram: 0,
+            },
+            decision: None,
+        },
+    ),
+    (
+        CERNO_27B_MODEL_ID,
+        TraceTierH18 {
+            prefix_manifest: TraceManifest {
+                m_t: [
+                    0xf0, 0x92, 0x63, 0x38, 0xe7, 0x9c, 0xfc, 0x19, 0xb1, 0xe8, 0x53, 0x5a, 0xb0, 0x7f, 0xdc, 0x1e,
+                    0xc8, 0x91, 0x0a, 0x61, 0xa6, 0x15, 0xcc, 0x40, 0x82, 0xe7, 0x04, 0xe6, 0xe9, 0x7e, 0x8e, 0xb8,
+                ],
+                n_entries: 499,
+                n_products: 497,
+            },
+            chain: TraceChain {
+                manifest: TraceManifest {
+                    m_t: [
+                        0xdd, 0xea, 0xfc, 0x0c, 0x94, 0x34, 0xa1, 0xcd, 0x4b, 0x18, 0xc5, 0x56, 0xde, 0x31, 0x95, 0xdc,
+                        0x89, 0x7f, 0xda, 0x20, 0x6a, 0x45, 0x73, 0xb6, 0xe2, 0x46, 0xf3, 0xeb, 0x92, 0xea, 0xfa, 0xb1,
+                    ],
+                    n_entries: 691,
+                    n_products: 497,
+                },
+                ctx: keryx_verifiable_inference::chain::ChainCtx {
+                    output_role_feed: false,
+                    recur_out_f16: true,
+                    n_sel: 0,
+                    n_comp: 0,
+                    n_engram: 0,
+                    n_moe_out: 0,
+                    n_layers: 64,
+                    layer_base: 627,
+                    embd_entry: 497,
+                    eps: 9.999999974752427e-07,
+                    embd_scale: 1.0,
+                    trim_last: true,
+                    n_used: 0,
+                    n_attn: 0,
+                    n_recur: 0,
+                    seq_heads: 0,
+                },
+                prefix: CERNO_27B_PREFIX,
+            },
+            attn: TraceNext {
+                manifest: TraceManifest {
+                    m_t: [
+                        0x60, 0x9f, 0xc4, 0xda, 0x29, 0x2c, 0xfa, 0x06, 0x19, 0xc1, 0xc2, 0xe7, 0xa4, 0x6f, 0x9c, 0x07,
+                        0xaa, 0x6a, 0x72, 0x4c, 0x56, 0x80, 0x3e, 0x08, 0xfb, 0x35, 0x35, 0x67, 0xf8, 0x62, 0x11, 0x12,
+                    ],
+                    n_entries: 915,
+                    n_products: 497,
+                },
+                n_attn: 16,
+                n_recur: 48,
+                seq_heads: 48,
+                n_sel: 0,
+                n_comp: 0,
+                n_engram: 0,
+            },
+            decision: Some(keryx_verifiable_inference::decision::DecisionCtx {
+                head_rank: 496,
+                marker_tok: keryx_verifiable_inference::manifest::NONE,
+                pointer_tok: 318,
+                labels: &GLIDE_9B_LABELS,
+            }),
+        },
+    ),
+    (
+        INKLING_2_MINI_Q6_MODEL_ID,
+        TraceTierH18 {
+            prefix_manifest: TraceManifest {
+                m_t: [
+                    0x90, 0x86, 0x5e, 0xa6, 0xad, 0x46, 0x3d, 0xc4, 0x37, 0xc9, 0x5b, 0x9c, 0x98, 0x70, 0xe0, 0x10,
+                    0x0f, 0x59, 0x72, 0x26, 0xe8, 0x8c, 0x8e, 0x85, 0x3f, 0xc1, 0x48, 0x6c, 0x0a, 0xc9, 0x77, 0x29,
+                ],
+                n_entries: 739,
+                n_products: 737,
+            },
+            chain: TraceChain {
+                manifest: TraceManifest {
+                    m_t: [
+                        0x2b, 0xfa, 0x13, 0x00, 0xd2, 0x43, 0x41, 0x7a, 0x08, 0xa5, 0x2e, 0x69, 0x75, 0x77, 0x50, 0x0f,
+                        0x76, 0xdf, 0x99, 0xe8, 0x65, 0x4a, 0x41, 0xeb, 0xc1, 0xa9, 0x30, 0xd6, 0xde, 0xbb, 0x76, 0x3d,
+                    ],
+                    n_entries: 1120,
+                    n_products: 737,
+                },
+                ctx: keryx_verifiable_inference::chain::ChainCtx {
+                    output_role_feed: false,
+                    recur_out_f16: true,
+                    n_sel: 0,
+                    n_comp: 0,
+                    n_engram: 0,
+                    n_moe_out: 48,
+                    n_layers: 48,
+                    layer_base: 1072,
+                    embd_entry: 737,
+                    eps: 9.999999974752427e-07,
+                    embd_scale: 1.0,
+                    trim_last: false,
+                    n_used: 8,
+                    n_attn: 0,
+                    n_recur: 0,
+                    seq_heads: 0,
+                },
+                prefix: INKLING_2_MINI_PREFIX,
+            },
+            attn: TraceNext {
+                manifest: TraceManifest {
+                    m_t: [
+                        0x2b, 0xfa, 0x13, 0x00, 0xd2, 0x43, 0x41, 0x7a, 0x08, 0xa5, 0x2e, 0x69, 0x75, 0x77, 0x50, 0x0f,
+                        0x76, 0xdf, 0x99, 0xe8, 0x65, 0x4a, 0x41, 0xeb, 0xc1, 0xa9, 0x30, 0xd6, 0xde, 0xbb, 0x76, 0x3d,
+                    ],
+                    n_entries: 1120,
+                    n_products: 737,
+                },
+                n_attn: 48,
+                n_recur: 0,
+                seq_heads: 8,
+                n_sel: 0,
+                n_comp: 0,
+                n_engram: 0,
+            },
+            decision: None,
+        },
+    ),
+];
+
 /// Trace data of `tier` from H18: it follows the model, whatever tier the model serves.
 fn trace_tier(tier: u8, lineup: Lineup) -> Option<TraceTierH18> {
     let model = lineup.tiers().get(tier as usize)?.model_id;
+    if let Some((_, trace)) = TRACE_MODELS_H19.iter().find(|(m, _)| *m == model) {
+        return Some(trace.clone());
+    }
     let index = POM_TIERS_H18.iter().position(|t| t.model_id == model)?;
     TRACE_TIERS_H18.get(index)?.clone()
 }
@@ -2265,7 +2456,7 @@ pub const TIER_REWARD_BPS_H6: [u64; 5] = [6_000, 7_000, 8_000, 9_000, 10_000];
 pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [4_500, 6_000, 7_500, 8_500, 9_500, 25_000, 28_000, 54_000];
 
 /// H19 (9-tier) tier-reward schedule, gated by `h19_activation`.
-pub const TIER_REWARD_BPS_H19: [u64; H19_TIER_COUNT] = [3_500, 5_000, 6_500, 7_500, 8_500, 15_000, 25_000, 28_000, 54_000];
+pub const TIER_REWARD_BPS_H19: [u64; H19_TIER_COUNT] = [3_500, 5_000, 6_500, 7_500, 8_500, 15_000, 28_000, 33_000, 100_000];
 
 /// Ceiling of the tier reserve, in sompi (about six hours of inflow); inflow above it is burned.
 pub const TIER_RESERVE_CAP_SOMPI: u64 = 360_000 * crate::constants::SOMPI_PER_KASPA;
@@ -4335,6 +4526,21 @@ mod pad_table_tests {
     }
 
     #[test]
+    fn h19_traces_its_new_models() {
+        for (t, n_products) in [(2u8, 266u64), (3, 497), (4, 737)] {
+            let tier = &POM_TIERS_H19[t as usize];
+            let r = trace_rules(t, true, true, true, true, Lineup::H19).unwrap();
+            assert_eq!((r.ctx.r_t, r.ctx.n_chunks, r.ctx.n_products), (tier.root, tier.chunks, n_products));
+            assert!(r.attention && r.chain_parts);
+            assert_eq!(r.decision.is_some(), is_decision_model(&tier.model_id, Lineup::H19));
+        }
+        let cerno = trace_rules(3, true, true, true, true, Lineup::H19).unwrap();
+        let head = cerno.decision.unwrap();
+        assert_eq!((head.head_rank as u64, head.labels.len()), (cerno.ctx.n_products - 1, 255));
+        assert_eq!(cerno.prefix.unwrap().offset, 3);
+    }
+
+    #[test]
     fn h18_traces_tiers_0_and_1() {
         for t in (0..H18_TIER_COUNT as u8).filter(|t| *t > 7) {
             assert!(trace_rules(t, true, true, true, true, Lineup::H18).is_none());
@@ -4553,7 +4759,7 @@ mod pad_table_tests {
         let bps = tier_reward_bps(true, true, true, true);
         assert_eq!(bps, &TIER_REWARD_BPS_H19);
         assert!(bps.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(bps[6..], TIER_REWARD_BPS_H18[5..]);
+        assert_eq!(bps[6..], [28_000, 33_000, 100_000]);
     }
 
     #[test]
