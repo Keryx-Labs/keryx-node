@@ -506,6 +506,16 @@ pub trait RpcApi: Sync + Send + AnySync {
         request: GetTierReserveRequest,
     ) -> RpcResult<GetTierReserveResponse>;
 
+    /// The sealed prompt of the pending request `request_hash`, when it is sent in parts.
+    async fn get_request_prompt(&self, request_hash: RpcHash) -> RpcResult<GetRequestPromptResponse> {
+        self.get_request_prompt_call(None, GetRequestPromptRequest { request_hash }).await
+    }
+    async fn get_request_prompt_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetRequestPromptRequest,
+    ) -> RpcResult<GetRequestPromptResponse>;
+
     async fn get_daa_score_timestamp_estimate(&self, daa_scores: Vec<u64>) -> RpcResult<Vec<u64>> {
         Ok(self.get_daa_score_timestamp_estimate_call(None, GetDaaScoreTimestampEstimateRequest { daa_scores }).await?.timestamps)
     }

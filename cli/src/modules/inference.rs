@@ -5,19 +5,19 @@ use keryx_consensus_core::collateral::{
 use keryx_consensus_core::config::params::{
     DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
     GLM_5_3_FLASH_MODEL_ID, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
-    inference_price_floor_h19, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
+    inference_price_floor_h19, inference_price_h19, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
     QWEN3_5_9B_ABLITERATED_MODEL_ID, QWEN3_6_27B_MODEL_ID, QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
     safe_prompt_len, service_tiers,
 };
 use keryx_consensus_core::constants::{SOMPI_PER_KASPA, TX_VERSION};
 use keryx_consensus_core::sign::{Signed, sign_with_multiple_v2};
-use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_RESPONSE};
+use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART, SUBNETWORK_ID_AI_RESPONSE};
 use keryx_consensus_core::tx::{
     MutableTransaction, ScriptPublicKey, Transaction, TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry,
 };
 use keryx_inference::{
-    AiResponsePayload, INFERENCE_REWARD_TOKEN_STEP, INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
-    PrivateRequestSecret, open_response, seal_request, seal_request_v1,
+    AiRequestPart, AiResponsePayload, INFERENCE_REWARD_TOKEN_STEP, INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
+    PrivateRequestSecret, max_private_prompt_len_h19, open_response, seal_request, seal_request_in_parts, seal_request_v1,
 };
 use keryx_rpc_core::{RpcHash, RpcTransaction};
 use keryx_txscript::pay_to_address_script;
@@ -207,16 +207,16 @@ impl Inference {
         let params = Params::from(ctx.wallet().network_id()?);
         let h19 = params.h19_activation.is_active(daa);
         let (floor_reward, floor_fee) = inference_price_floor_h19(&model_id, plain.len()).filter(|_| h19).unwrap_or((0, MIN_AI_REQUEST_PRIORITY_FEE));
-        // The floors are the price at 1 USD per KRX.
-        let at_rate = |sompi: u64| options.rate.map(|rate| ((sompi as f64 / rate).ceil() as u64).max(sompi));
+        let (unit_reward, unit_fee) = inference_price_h19(&model_id, plain.len()).filter(|_| h19).unwrap_or((0, 0));
+        let at_rate = |unit: u64, floor: u64| options.rate.map(|rate| ((unit as f64 / rate).ceil() as u64).max(floor));
         let fee = match options.fee {
             Some(fee) => fee,
-            None if h19 => at_rate(floor_fee).unwrap_or(floor_fee),
+            None if h19 => at_rate(unit_fee, floor_fee).unwrap_or(floor_fee),
             None => MIN_AI_REQUEST_PRIORITY_FEE,
         };
         let reward = match options.reward {
             Some(r) => r,
-            None if h19 => at_rate(floor_reward)
+            None if h19 => at_rate(unit_reward, floor_reward)
                 .filter(|reward| *reward > 0)
                 .ok_or_else(|| Error::custom("pass the market rate with --rate <USD per KRX>, or --reward <KRX>"))?,
             None => {
@@ -273,8 +273,12 @@ impl Inference {
 
         // Seal the prompt: only the tier's escrow keys can open it, and only this secret opens the answers.
         let seal = if params.verifiable_inference_activation.is_active(daa) { seal_request } else { seal_request_v1 };
-        let (payload, secret) =
-            seal(model_id, max_tokens, reward, fee, plain, &recipients).map_err(|e| Error::custom(e.to_string()))?;
+        let (payload, parts, secret) = if h19 && plain.len() > max_private_prompt_len_h19(recipients.len()) {
+            seal_request_in_parts(model_id, max_tokens, reward, fee, plain, &recipients)
+        } else {
+            seal(model_id, max_tokens, reward, fee, plain, &recipients).map(|(payload, secret)| (payload, Vec::new(), secret))
+        }
+        .map_err(|e| Error::custom(e.to_string()))?;
 
         let change = total - reward - fee;
         let change_address = account.change_address()?;
@@ -319,6 +323,15 @@ impl Inference {
         );
         tprintln!(ctx, "  sealed to  : {} escrow keys of the tier cohort", recipients.len());
         tprintln!(ctx, "  since block: {since}");
+        let parts_total = parts.len();
+        for (index, data) in parts.into_iter().enumerate() {
+            let payload = AiRequestPart { request_txid: request_id.as_bytes(), index: index as u8, data }.serialize();
+            let part = Transaction::new(0, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, payload);
+            rpc.submit_transaction((&part).into(), false).await?;
+        }
+        if parts_total > 0 {
+            tprintln!(ctx, "  prompt     : sent in {parts_total} parts");
+        }
         tprintln!(ctx, "");
         tprintln!(ctx, "Fetch the answer later with: inference fetch {request_id} {} --since {since}", secret.to_hex());
 

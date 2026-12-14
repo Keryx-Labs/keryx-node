@@ -341,6 +341,40 @@ try_from! ( args: GetAwaitedOpeningsResponse, IGetAwaitedOpeningsResponse, {
 });
 
 declare! {
+    IGetRequestPromptRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRequestPromptRequest {
+        requestHash: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: IGetRequestPromptRequest, GetRequestPromptRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetRequestPromptResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRequestPromptResponse {
+        partsTotal: number;
+        partsAccepted: number;
+        sealedPrompt: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: GetRequestPromptResponse, IGetRequestPromptResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+declare! {
     IGetTierReserveRequest,
     r#"
     /**

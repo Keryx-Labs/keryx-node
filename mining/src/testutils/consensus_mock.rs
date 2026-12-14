@@ -36,6 +36,8 @@ pub(crate) struct ConsensusMock {
     awaited_pieces: RwLock<HashMap<[u8; 32], u8>>,
     awaited_responses: RwLock<HashMap<([u8; 32], [u8; 32]), u64>>,
     drawn_requests: RwLock<std::collections::HashSet<[u8; 32]>>,
+    /// Parts each request held by the ledger still misses.
+    missing_parts: RwLock<HashMap<[u8; 32], Vec<u8>>>,
     opening_deadlines: RwLock<HashMap<[u8; 32], u64>>,
     private_recipients: RwLock<HashMap<[u8; 32], Vec<[u8; 32]>>>,
     response_rule: RwLock<bool>,
@@ -57,6 +59,7 @@ impl ConsensusMock {
             awaited_pieces: RwLock::new(HashMap::default()),
             awaited_responses: RwLock::new(HashMap::default()),
             drawn_requests: RwLock::new(std::collections::HashSet::default()),
+            missing_parts: RwLock::new(HashMap::default()),
             opening_deadlines: RwLock::new(HashMap::default()),
             private_recipients: RwLock::new(HashMap::default()),
             response_rule: RwLock::new(false),
@@ -81,6 +84,10 @@ impl ConsensusMock {
 
     pub(crate) fn await_opening(&self, response_txid: [u8; 32], escrow_pubkey: [u8; 32]) {
         self.awaited_openings.write().insert(response_txid, escrow_pubkey);
+    }
+
+    pub(crate) fn set_missing_parts(&self, request_hash: [u8; 32], indexes: Vec<u8>) {
+        self.missing_parts.write().insert(request_hash, indexes);
     }
 
     pub(crate) fn set_response_rule(&self, active: bool) {
@@ -190,6 +197,10 @@ impl ConsensusApi for ConsensusMock {
 
     fn private_request_recipients(&self, request_hash: &[u8; 32]) -> Option<Vec<[u8; 32]>> {
         self.private_recipients.read().get(request_hash).cloned()
+    }
+
+    fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, _part_hash: &[u8; 32]) -> Option<bool> {
+        self.missing_parts.read().get(request_hash).map(|missing| missing.contains(&index))
     }
 
     fn ai_request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {

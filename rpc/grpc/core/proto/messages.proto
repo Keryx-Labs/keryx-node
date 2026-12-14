@@ -75,6 +75,7 @@ message KaspadRequest {
     GetTierReserveRequestMessage getTierReserveRequest = 1128;
     GetBlockRewardInfoRequestMessage getBlockRewardInfoRequest = 1130;
     GetSeqCommitLaneProofRequestMessage getSeqCommitLaneProofRequest = 1132;
+    GetRequestPromptRequestMessage getRequestPromptRequest = 1134;
   }
 }
 
@@ -150,6 +151,7 @@ message KaspadResponse {
     GetTierReserveResponseMessage getTierReserveResponse = 1129;
     GetBlockRewardInfoResponseMessage getBlockRewardInfoResponse = 1131;
     GetSeqCommitLaneProofResponseMessage getSeqCommitLaneProofResponse = 1133;
+    GetRequestPromptResponseMessage getRequestPromptResponse = 1135;
   }
 }
 

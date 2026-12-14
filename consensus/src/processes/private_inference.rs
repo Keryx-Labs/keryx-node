@@ -1,9 +1,13 @@
 //! Private-inference era rules for AI transactions, shared by the block body check (validity)
 //! and mempool admission (the same rule evaluated at the virtual score).
 
-use keryx_consensus_core::{collateral::SERVICE_LEDGER_HORIZON_DAA, config::params::ForkActivation, tx::Transaction};
+use keryx_consensus_core::{
+    collateral::SERVICE_LEDGER_HORIZON_DAA,
+    config::params::{ForkActivation, max_split_prompt_len_h19},
+    tx::Transaction,
+};
 use keryx_inference::{
-    AI_RESPONSE_PAYLOAD_V2_LEN, AiRequestPayload, AiResponsePayload, MAX_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN,
+    AI_RESPONSE_PAYLOAD_V2_LEN, AiRequestPart, AiRequestPayload, AiResponsePayload, MAX_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN,
     PrivateRequestEnvelope,
 };
 
@@ -19,6 +23,8 @@ pub enum PrivateEraViolation {
     RequestNotPrivate(String),
     /// An AiResponse without an inline body once the transition window is over.
     ResponseWithoutBody,
+    /// A request part before H19, or one that does not decode or carries anything but its payload.
+    BadRequestPart(&'static str),
 }
 
 impl std::fmt::Display for PrivateEraViolation {
@@ -35,6 +41,7 @@ impl std::fmt::Display for PrivateEraViolation {
             }
             Self::RequestNotPrivate(e) => write!(f, "AiRequest prompt is not a private-inference envelope: {e}"),
             Self::ResponseWithoutBody => write!(f, "AiResponse carries no inline private body"),
+            Self::BadRequestPart(e) => write!(f, "AiRequestPart {e}"),
         }
     }
 }
@@ -44,8 +51,20 @@ impl std::fmt::Display for PrivateEraViolation {
 /// Before the gate: an AiRequest stays within the historical maximum and an AiResponse carries no
 /// inline body. From the gate on: every AiRequest prompt is a well-formed envelope. From the gate
 /// plus the ledger horizon on: every AiResponse carries an inline body. An AiRequest grows past the
-/// H14 maximum from H19 only.
+/// H14 maximum, or sends its prompt in parts, from H19 only.
 pub fn check_private_inference_era(tx: &Transaction, daa_score: u64, activation: ForkActivation, h19_activation: ForkActivation) -> Result<(), PrivateEraViolation> {
+    if tx.is_ai_request_part() {
+        if !h19_activation.is_active(daa_score) {
+            return Err(PrivateEraViolation::BadRequestPart("before the H19 activation"));
+        }
+        if tx.version != 0 || !tx.inputs.is_empty() || !tx.outputs.is_empty() || tx.lock_time != 0 || tx.gas != 0 {
+            return Err(PrivateEraViolation::BadRequestPart("carries inputs, outputs, a lock time, gas or a version other than zero"));
+        }
+        return match AiRequestPart::deserialize(&tx.payload) {
+            Some(_) => Ok(()),
+            None => Err(PrivateEraViolation::BadRequestPart("does not decode")),
+        };
+    }
     if !activation.is_active(daa_score) {
         if tx.is_ai_request() && tx.payload.len() > MAX_AI_REQUEST_PAYLOAD_LEN {
             return Err(PrivateEraViolation::RequestTooLongBeforeActivation(tx.payload.len()));
@@ -61,7 +80,16 @@ pub fn check_private_inference_era(tx: &Transaction, daa_score: u64, activation:
     if tx.is_ai_request() {
         let req = AiRequestPayload::deserialize(&tx.payload)
             .ok_or_else(|| PrivateEraViolation::RequestNotPrivate("undecodable payload".to_string()))?;
-        PrivateRequestEnvelope::parse(&req.prompt).map_err(|e| PrivateEraViolation::RequestNotPrivate(e.to_string()))?;
+        let envelope = PrivateRequestEnvelope::parse(&req.prompt).map_err(|e| PrivateEraViolation::RequestNotPrivate(e.to_string()))?;
+        if envelope.split.is_some() {
+            if !h19_activation.is_active(daa_score) {
+                return Err(PrivateEraViolation::RequestNotPrivate("sent in parts before the H19 activation".to_string()));
+            }
+            let max = max_split_prompt_len_h19(&req.model_id).unwrap_or(0);
+            if envelope.sealed_len() > max {
+                return Err(PrivateEraViolation::RequestNotPrivate(format!("sealed prompt of {} bytes exceeds {max}", envelope.sealed_len())));
+            }
+        }
     }
     if tx.is_ai_response() && daa_score >= activation.daa_score().saturating_add(SERVICE_LEDGER_HORIZON_DAA) {
         let has_body = AiResponsePayload::deserialize(&tx.payload).is_some_and(|r| r.private_body.is_some());
@@ -75,8 +103,8 @@ pub fn check_private_inference_era(tx: &Transaction, daa_score: u64, activation:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_RESPONSE};
-    use keryx_inference::{AiResponder, escrow_pubkey_of, seal_request};
+    use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART, SUBNETWORK_ID_AI_RESPONSE};
+    use keryx_inference::{AiResponder, escrow_pubkey_of, seal_request, seal_request_in_parts};
 
     const GATE: u64 = 1_000;
     const NEVER: ForkActivation = ForkActivation::never();
@@ -154,6 +182,34 @@ mod tests {
             Err(PrivateEraViolation::RequestTooLongBeforeH19(MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN + 1))
         );
         assert!(check_private_inference_era(&request(new), 2 * GATE, gate, h19).is_ok());
+    }
+
+    #[test]
+    fn a_prompt_is_sent_in_parts_from_h19_only() {
+        use keryx_consensus_core::config::params::KEV_4B_MODEL_ID;
+        let (gate, h19) = (ForkActivation::new(GATE), ForkActivation::new(2 * GATE));
+        let key = escrow_pubkey_of(&[7u8; 32]).unwrap();
+        let check = |tx: &Transaction, daa| check_private_inference_era(tx, daa, gate, h19);
+        let request = |model, len| {
+            let (payload, parts, _) = seal_request_in_parts(model, 0, 1, 1, &vec![b'p'; len], &[key]).unwrap();
+            (tx(SUBNETWORK_ID_AI_REQUEST, payload.serialize()), parts)
+        };
+        let max = max_split_prompt_len_h19(&KEV_4B_MODEL_ID).unwrap() - keryx_inference::private::PRIVATE_TAG_LEN;
+        let (fits, parts) = request(KEV_4B_MODEL_ID, max);
+        assert!(check(&fits, 2 * GATE).is_ok());
+        for (refused, daa) in [(&fits, 2 * GATE - 1), (&request(KEV_4B_MODEL_ID, max + 1).0, 2 * GATE), (&request([5; 32], 10).0, 2 * GATE)] {
+            assert!(matches!(check(refused, daa), Err(PrivateEraViolation::RequestNotPrivate(_))));
+        }
+
+        let payload = |index| AiRequestPart { request_txid: fits.id().as_bytes(), index, data: parts[0].clone() }.serialize();
+        let part = tx(SUBNETWORK_ID_AI_REQUEST_PART, payload(0));
+        assert!(check(&part, 2 * GATE).is_ok());
+        let mut gas = part.clone();
+        gas.gas = 1;
+        let bad_index = tx(SUBNETWORK_ID_AI_REQUEST_PART, payload(keryx_inference::MAX_PROMPT_PARTS as u8));
+        for (refused, daa) in [(&part, 2 * GATE - 1), (&part, 0), (&gas, 2 * GATE), (&bad_index, 2 * GATE)] {
+            assert!(matches!(check(refused, daa), Err(PrivateEraViolation::BadRequestPart(_))));
+        }
     }
 
     #[test]

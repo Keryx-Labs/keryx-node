@@ -244,6 +244,12 @@ pub enum RuleError {
     #[error("block carries {0} opening transactions, at most one is allowed")]
     TooManyAiOpenings(usize),
 
+    #[error("request part tx {0}: {1}")]
+    BadAiRequestPart(TransactionId, String),
+
+    #[error("block carries {0} request part transactions, at most one is allowed")]
+    TooManyAiRequestParts(usize),
+
     #[error("AiRequest tx {0} max_tokens {1} exceeds the cap {2}")]
     AiRequestMaxTokensExceeded(TransactionId, u32, u32),
 

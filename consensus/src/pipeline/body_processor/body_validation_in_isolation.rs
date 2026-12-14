@@ -199,7 +199,9 @@ impl BlockBodyProcessor {
     }
 
     /// AI transactions must match the private-inference era of the block, trusted blocks included.
+    /// A block carries at most one request part.
     fn check_private_inference_era(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
+        let mut parts = 0usize;
         for tx in block.transactions.iter().skip(1) {
             if let Err(v) = check_private_inference_era(tx, block.header.daa_score, self.private_inference_activation, self.h19_activation) {
                 return Err(match v {
@@ -207,8 +209,13 @@ impl BlockBodyProcessor {
                     PrivateEraViolation::ResponseBodyBeforeActivation(_) => RuleError::AiResponseBodyBeforeActivation(tx.id()),
                     PrivateEraViolation::RequestNotPrivate(e) => RuleError::AiRequestNotPrivate(tx.id(), e),
                     PrivateEraViolation::ResponseWithoutBody => RuleError::AiResponseWithoutPrivateBody(tx.id()),
+                    PrivateEraViolation::BadRequestPart(e) => RuleError::BadAiRequestPart(tx.id(), e.to_string()),
                 });
             }
+            parts += tx.is_ai_request_part() as usize;
+        }
+        if parts > 1 {
+            return Err(RuleError::TooManyAiRequestParts(parts));
         }
         Ok(())
     }

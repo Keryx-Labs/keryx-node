@@ -156,6 +156,8 @@ pub enum RpcApiOps {
     GetBlockRewardInfo = 159,
     /// Get Seq-Commit Lane Proof
     GetSeqCommitLaneProof = 160,
+    /// Sealed prompt of a pending request sent in parts
+    GetRequestPrompt = 161,
 }
 
 impl RpcApiOps {

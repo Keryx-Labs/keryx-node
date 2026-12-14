@@ -17,7 +17,7 @@ use keryx_consensus_core::{
     tx::{MutableTransaction, Transaction, TransactionId, TransactionOutpoint, UtxoEntry},
 };
 use keryx_core::{debug, info};
-use keryx_inference::{AiChallengePayload, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope};
+use keryx_inference::{AiChallengePayload, AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, part_hash};
 use keryx_verifiable_inference::opening::{SignedPayload, attn_path, seed_block};
 use rand::{Rng, seq::SliceRandom};
 use std::sync::Arc;
@@ -53,6 +53,7 @@ impl Mempool {
         self.validate_ai_response_body(consensus, &transaction)?;
         self.validate_ai_response_awaited(consensus, &transaction)?;
         self.validate_ai_opening(consensus, &transaction)?;
+        self.validate_ai_request_part(consensus, &transaction)?;
         self.validate_private_request_coverage(consensus, &transaction)?;
         let feerate_threshold = self.get_replace_by_fee_constraint(&transaction, rbf_policy, virtual_daa_score)?;
         self.populate_mempool_entries(&mut transaction);
@@ -179,6 +180,10 @@ impl Mempool {
             ids.insert(accepted_transaction.id());
         }
 
+        self.remember_split_request(&accepted_transaction, virtual_daa_score);
+        if accepted_transaction.is_ai_request_part() {
+            self.ai_request_parts.insert(accepted_transaction.id());
+        }
         // Private-inference requests: remember the named responders while the request is here.
         if accepted_transaction.is_ai_request()
             && let Some(req) = AiRequestPayload::deserialize(&accepted_transaction.payload)
@@ -337,6 +342,57 @@ impl Mempool {
         Ok(())
     }
 
+    /// Remembers the part hashes of `tx` when it is a request sent in parts.
+    pub(crate) fn remember_split_request(&mut self, tx: &Transaction, daa_score: u64) {
+        if tx.is_ai_request()
+            && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
+            && PrivateRequestEnvelope::is_split(&req.prompt)
+            && let Ok(PrivateRequestEnvelope { split: Some(split), .. }) = PrivateRequestEnvelope::parse(&req.prompt)
+        {
+            self.ai_split_requests.insert(tx.id().as_bytes(), (split.parts, daa_score));
+        }
+    }
+
+    /// Admission policy for request parts: one the ledger still misses, or one of a request it
+    /// does not hold yet that is pending here or was just carried by a block. Policy only.
+    fn validate_ai_request_part(&self, consensus: &dyn ConsensusApi, transaction: &MutableTransaction) -> RuleResult<()> {
+        if !transaction.tx.is_ai_request_part() {
+            return Ok(());
+        }
+        let id = transaction.id();
+        if self.carried_openings.get(&id).is_some_and(|&at| consensus.get_virtual_daa_score() < at + super::CARRIED_OPENING_HOLD_DAA) {
+            return Err(RuleError::RejectAlreadyAccepted(id));
+        }
+        if !self.request_part_wanted(consensus, &transaction.tx) {
+            return Err(RuleError::RejectAiRequestPartNotAwaited(id));
+        }
+        Ok(())
+    }
+
+    fn request_part_wanted(&self, consensus: &dyn ConsensusApi, tx: &Transaction) -> bool {
+        let Some(part) = AiRequestPart::deserialize(&tx.payload) else { return false };
+        let hash = part_hash(&part.data);
+        consensus.prompt_part_awaited(&part.request_txid, part.index, &hash).unwrap_or_else(|| {
+            self.ai_split_requests.get(&part.request_txid).is_some_and(|(parts, _)| parts.get(part.index as usize) == Some(&hash))
+        })
+    }
+
+    /// Request parts in the mempool that are of no use anymore.
+    pub(crate) fn collect_stale_request_parts(&self, consensus: &dyn ConsensusApi) -> Vec<TransactionId> {
+        self.ai_request_parts
+            .iter()
+            .filter(|id| self.transaction_pool.get(id).is_none_or(|tx| !self.request_part_wanted(consensus, &tx.mtx.tx)))
+            .copied()
+            .collect()
+    }
+
+    /// A random request part the ledger misses.
+    fn leading_request_part(&self, consensus: &dyn ConsensusApi) -> Option<&MempoolTransaction> {
+        let mut ids: Vec<&TransactionId> = self.ai_request_parts.iter().collect();
+        ids.shuffle(&mut rand::thread_rng());
+        ids.into_iter().filter_map(|id| self.transaction_pool.get(id)).find(|tx| self.ai_tx_awaited(consensus, &tx.mtx.tx))
+    }
+
     /// Key of `tx` when an opening still awaited already holds it in the mempool.
     fn awaited_opening_holding_key(&self, consensus: &dyn ConsensusApi, tx: &Transaction) -> Option<OpeningKey> {
         let key = ai_opening_key(&tx.payload)?;
@@ -391,6 +447,13 @@ impl Mempool {
                 mass += m;
             }
         }
+        if let Some(part) = self.leading_request_part(consensus) {
+            let m = FeerateTransactionKey::from_tx(part, &cofactors).mass;
+            if mass + m <= max_mass {
+                leads.push(part.mtx.tx.clone());
+                mass += m;
+            }
+        }
         (leads, mass)
     }
 
@@ -418,10 +481,14 @@ impl Mempool {
         due.into_iter().filter_map(|(deadline, id)| self.transaction_pool.get(&id).map(|tx| (tx, deadline))).collect()
     }
 
-    /// Whether `tx` is an opening or a response the consensus awaits.
+    /// Whether `tx` is an opening, a response or a request part the consensus awaits.
     fn ai_tx_awaited(&self, consensus: &dyn ConsensusApi, tx: &Transaction) -> bool {
         if tx.is_ai_opening() {
             return self.opening_awaited(consensus, tx);
+        }
+        if tx.is_ai_request_part() {
+            return AiRequestPart::deserialize(&tx.payload)
+                .is_some_and(|p| consensus.prompt_part_awaited(&p.request_txid, p.index, &part_hash(&p.data)) == Some(true));
         }
         if !tx.is_ai_response() {
             return false;
@@ -431,7 +498,7 @@ impl Mempool {
             .is_some_and(|(rh, escrow)| consensus.awaited_response_deadline(&rh, &escrow).is_some())
     }
 
-    /// Ids of the openings and responses in the mempool the consensus awaits.
+    /// Ids of the openings, responses and request parts in the mempool the consensus awaits.
     fn awaited_ai_ids(&self, consensus: &dyn ConsensusApi) -> std::collections::HashSet<TransactionId> {
         let mut ids: std::collections::HashSet<TransactionId> = self
             .ai_opening_index
@@ -439,6 +506,12 @@ impl Mempool {
             .filter(|id| self.transaction_pool.get(id).is_some_and(|tx| self.opening_awaited(consensus, &tx.mtx.tx)))
             .copied()
             .collect();
+        ids.extend(
+            self.ai_request_parts
+                .iter()
+                .filter(|id| self.transaction_pool.get(id).is_some_and(|tx| self.ai_tx_awaited(consensus, &tx.mtx.tx)))
+                .copied(),
+        );
         let entries: Vec<(([u8; 32], [u8; 32]), TransactionId)> = self
             .ai_response_index
             .iter()

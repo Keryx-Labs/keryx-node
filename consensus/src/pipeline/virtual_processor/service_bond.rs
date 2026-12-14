@@ -14,7 +14,7 @@ use keryx_consensus_core::collateral::{
     ProductionIndexSnapshot, ServiceLedgerSnapshot,
     ServiceMiss, ServicePenalty, ServiceProvider, ServiceProvidersSnapshot, ServiceReward, ServiceStrikesSnapshot, StrikeEntry,
     MAX_SERVICE_PROVIDERS_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA_V2, SERVICE_SUSPENSION_DAA,
-    TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature,
+    PromptPartEvent, RequestPrompt, TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature,
 };
 use keryx_consensus_core::config::params::{Lineup, POM_TIERS_H6, POM_TIERS_H14, lineup_tier_replaced, service_tiers, trace_rules};
 use keryx_consensus_core::tx::{ScriptPublicKey, Transaction, TransactionOutpoint};
@@ -24,7 +24,7 @@ use keryx_consensus_core::blockhash::BlockHashExtensions;
 use keryx_core::{error, info, warn};
 use keryx_hashes::Hash;
 use keryx_inference::private::PRIVATE_TAG_LEN;
-use keryx_inference::{AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, PrivateResponseEnvelope};
+use keryx_inference::{AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, PrivateResponseEnvelope, part_hash};
 use keryx_txscript::{pay_to_address_script, script_class::ScriptClass};
 
 const _: () = assert!(keryx_consensus_core::collateral::PRIVATE_COHORT_TARGET == keryx_inference::private::MAX_PRIVATE_RECIPIENTS);
@@ -347,6 +347,8 @@ impl VirtualStateProcessor {
         let mut request_recipients = Vec::new();
         let mut request_prompt_lens = Vec::new();
         let mut control = Vec::new();
+        let mut split_prompts = Vec::new();
+        let mut prompt_parts = Vec::new();
         let mut responses = Vec::new();
         let acceptance = self.acceptance_data_store.get(hash).unwrap();
         for mbad in acceptance.iter() {
@@ -383,7 +385,19 @@ impl VirtualStateProcessor {
                             recipients.sort_unstable();
                             recipients.dedup();
                             request_recipients.push((request_hash, private_cohort_seed(&first.previous_outpoint), recipients));
+                            if let Some(split) = envelope.split {
+                                split_prompts.push((request_hash, split.parts));
+                            }
                         }
+                    }
+                } else if tx.is_ai_request_part() {
+                    if let Some(part) = AiRequestPart::deserialize(&tx.payload) {
+                        prompt_parts.push(PromptPartEvent {
+                            request_hash: part.request_txid,
+                            index: part.index,
+                            part_hash: part_hash(&part.data),
+                            block: mbad.block_hash,
+                        });
                     }
                 } else if tx.is_ai_response()
                     && let Some(resp) = AiResponsePayload::deserialize(&tx.payload)
@@ -392,7 +406,7 @@ impl VirtualStateProcessor {
                 }
             }
         }
-        ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, responses }
+        ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, responses }
     }
 
     /// Traced responses with a verified responder, and correctly signed openings, accepted by
@@ -614,6 +628,38 @@ impl VirtualStateProcessor {
         self.service_ledger.lock().ledger.request_is_drawn(request_hash)
     }
 
+    pub(crate) fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
+        self.service_ledger.lock().ledger.prompt_part_awaited(request_hash, index, part_hash)
+    }
+
+    /// Whether the request part `tx` is one the ledger still misses.
+    pub(crate) fn request_part_awaited(&self, tx: &Transaction) -> bool {
+        AiRequestPart::deserialize(&tx.payload)
+            .is_some_and(|p| self.prompt_part_awaited(&p.request_txid, p.index, &part_hash(&p.data)) == Some(true))
+    }
+
+    /// The sealed prompt of a pending request sent in parts, read back from the blocks that
+    /// carried them; empty while one is missing.
+    pub(crate) fn request_prompt(&self, request_hash: &[u8; 32]) -> Option<RequestPrompt> {
+        let blocks = self.service_ledger.lock().ledger.prompt_part_blocks(request_hash)?;
+        let parts_total = blocks.len() as u32;
+        let parts_accepted = blocks.iter().flatten().count() as u32;
+        let mut prompt = RequestPrompt { parts_total, parts_accepted, sealed: Vec::new() };
+        if parts_accepted < parts_total {
+            return Some(prompt);
+        }
+        for (index, block) in blocks.into_iter().flatten().enumerate() {
+            let txs = self.block_transactions_store.get(block).ok()?;
+            let part = txs
+                .iter()
+                .filter(|tx| tx.is_ai_request_part())
+                .filter_map(|tx| AiRequestPart::deserialize(&tx.payload))
+                .find(|p| p.request_txid == *request_hash && p.index as usize == index)?;
+            prompt.sealed.extend_from_slice(&part.data);
+        }
+        Some(prompt)
+    }
+
     pub(crate) fn private_request_recipients(&self, request_hash: &[u8; 32]) -> Option<Vec<[u8; 32]>> {
         let sync = self.service_ledger.lock();
         sync.ledger.private_recipients(request_hash).map(|keys| keys.iter().map(|k| k.as_bytes()).collect())
@@ -753,7 +799,7 @@ impl VirtualStateProcessor {
         ledger.set_h18_activation(self.h18_activation.daa_score());
         ledger.set_h19_activation(self.h19_activation.daa_score());
         ledger.set_burnable_window(self.service_burnable_window_daa);
-        let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, responses } = self
+        let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, responses } = self
             .service_events_of_chain_block(
                 hash,
                 self.reward_routing_activation.is_active(daa),
@@ -836,6 +882,8 @@ impl VirtualStateProcessor {
                 audit_queue: self.audit_queue_activation.is_active(daa),
                 service_draw: self.h19_activation.is_active(daa).then_some(&drawable as &dyn Fn(u8) -> Vec<(Hash, Hash, u64)>),
                 control: &control,
+                split_prompts: &split_prompts,
+                prompt_parts: &prompt_parts,
             };
             if warmup {
                 let burned = self.service_burned.read();
@@ -871,7 +919,7 @@ impl VirtualStateProcessor {
                 }
                 for (rh, miner) in outcome.excused.iter() {
                     info!(
-                        "service-bond: silence of miner {} on request {} excused (prompt may exceed the tier context floor)",
+                        "service-bond: silence of miner {} on request {} excused (prompt may exceed the tier context floor, or price below the guaranteed one)",
                         miner,
                         hex::encode(rh)
                     );
@@ -1805,6 +1853,8 @@ struct ServiceEvents {
     request_recipients: Vec<([u8; 32], PrivateCohortSeed, Vec<Hash>)>,
     request_prompt_lens: Vec<([u8; 32], u32)>,
     control: Vec<[u8; 32]>,
+    split_prompts: Vec<([u8; 32], Vec<[u8; 32]>)>,
+    prompt_parts: Vec<PromptPartEvent>,
     responses: Vec<([u8; 32], Option<Hash>)>,
 }
 
@@ -1818,7 +1868,7 @@ fn is_paid_by(tx: &Transaction, spent: &UtxoCollection, key: &Hash) -> bool {
 /// Plaintext length of a request prompt: the sealed length without the envelope, else the bytes.
 pub(super) fn plaintext_prompt_len(prompt: &[u8]) -> u32 {
     match PrivateRequestEnvelope::parse(prompt) {
-        Ok(envelope) => envelope.ciphertext.len().saturating_sub(PRIVATE_TAG_LEN) as u32,
+        Ok(envelope) => envelope.sealed_len().saturating_sub(PRIVATE_TAG_LEN) as u32,
         Err(_) => prompt.len().min(u32::MAX as usize) as u32,
     }
 }

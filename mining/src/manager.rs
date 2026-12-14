@@ -637,6 +637,11 @@ impl MiningManager {
         Ok(accepted_transactions)
     }
 
+    #[cfg(test)]
+    pub(crate) fn mempool_leads(&self, consensus: &dyn ConsensusApi) -> (Vec<Arc<Transaction>>, u64) {
+        self.mempool.read().leading_transactions(consensus)
+    }
+
     pub fn expire_low_priority_transactions(&self, consensus: &dyn ConsensusApi) {
         // very fine-grained write locks on mempool
         debug!("<> Expiring low priority transactions...");
@@ -649,16 +654,21 @@ impl MiningManager {
         // accepted transaction cache
         self.mempool.write().expire_accepted_transactions(consensus);
 
-        // openings no longer awaited, whatever their priority
-        let stale_openings = self.mempool.read().collect_stale_openings(consensus);
+        // openings and request parts no longer awaited, whatever their priority
+        let stale_openings = {
+            let mempool = self.mempool.read();
+            let mut stale = mempool.collect_stale_openings(consensus);
+            stale.extend(mempool.collect_stale_request_parts(consensus));
+            stale
+        };
         if !stale_openings.is_empty() {
             let mut mempool = self.mempool.write();
             for tx in stale_openings.iter() {
                 if let Err(err) = mempool.remove_transaction(tx, true, TxRemovalReason::Muted, "") {
-                    warn!("Failed to remove stale opening {} from mempool: {}", tx, err);
+                    warn!("Failed to remove stale transaction {} from mempool: {}", tx, err);
                 }
             }
-            debug!("Removed {} openings no longer awaited", stale_openings.len());
+            debug!("Removed {} openings or request parts no longer awaited", stale_openings.len());
         }
 
         // mempool

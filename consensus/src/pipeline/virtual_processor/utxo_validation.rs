@@ -2904,7 +2904,7 @@ mod tests {
         };
         let by_size = RequestPrice::BySize;
         let (reward, fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_MODEL_ID, 50_000).unwrap();
-        assert_eq!((reward, fee), (45_000, 5_000));
+        assert_eq!((reward, fee), (4_500_000, 500_000));
         for recipients in [1, 20] {
             assert!(check(GEMMA_4_26B_A4B_MODEL_ID, reward, fee, 50_000, recipients, by_size).is_ok(), "the envelope is not charged");
         }

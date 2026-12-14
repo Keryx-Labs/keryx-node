@@ -2256,6 +2256,60 @@ impl Deserializer for GetTierReserveResponse {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRequestPromptRequest {
+    /// Transaction id of the request.
+    pub request_hash: RpcHash,
+}
+
+impl Serializer for GetRequestPromptRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.request_hash, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRequestPromptRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let request_hash = load!(RpcHash, reader)?;
+        Ok(Self { request_hash })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRequestPromptResponse {
+    /// Parts the prompt is sent in; zero when the node holds no such pending request.
+    pub parts_total: u32,
+    pub parts_accepted: u32,
+    /// The sealed prompt; empty until every part is accepted.
+    #[serde(with = "hex::serde")]
+    pub sealed_prompt: Vec<u8>,
+}
+
+impl Serializer for GetRequestPromptResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(u32, &self.parts_total, writer)?;
+        store!(u32, &self.parts_accepted, writer)?;
+        store!(Vec<u8>, &self.sealed_prompt, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRequestPromptResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let parts_total = load!(u32, reader)?;
+        let parts_accepted = load!(u32, reader)?;
+        let sealed_prompt = load!(Vec<u8>, reader)?;
+        Ok(Self { parts_total, parts_accepted, sealed_prompt })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PingRequest {}

@@ -449,6 +449,67 @@ mod tests {
         assert!(!contained_by(opening.id(), &selected), "fee selection alone leaves the opening out");
     }
 
+    /// Request parts are admitted once their request is known, lead a template one at a time once
+    /// the ledger misses them, and leave the mempool with their use.
+    #[test]
+    fn test_request_parts_follow_their_request() {
+        use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART, SUBNETWORK_ID_COINBASE};
+        use keryx_inference::{AiRequestPart, escrow_pubkey_of, seal_request_in_parts};
+
+        let consensus = Arc::new(ConsensusMock::new());
+        let mining_manager = new_mining_manager(Arc::new(MiningCounters::default()));
+        let insert = |tx: Transaction| {
+            into_mempool_result(mining_manager.validate_and_insert_transaction(
+                consensus.as_ref(),
+                tx,
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            ))
+        };
+        let key = escrow_pubkey_of(&[7u8; 32]).unwrap();
+        let (payload, parts, _) = seal_request_in_parts([5; 32], 64, 1, 1, &vec![b'p'; 80_000], &[key]).unwrap();
+        let request = Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.serialize());
+        let hash = request.id().as_bytes();
+        let part = |index: u8, data: &[u8]| {
+            let payload = AiRequestPart { request_txid: hash, index, data: data.to_vec() }.serialize();
+            Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, payload)
+        };
+        let txs: Vec<Transaction> = parts.iter().enumerate().map(|(i, data)| part(i as u8, data)).collect();
+        assert_eq!(txs.len(), 3);
+        let refused = |tx: &Transaction| Err(RuleError::RejectAiRequestPartNotAwaited(tx.id()));
+        assert_eq!(insert(txs[0].clone()), refused(&txs[0]), "unknown request");
+
+        // A block carries the request; the ledger does not hold it yet.
+        let coinbase = Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_COINBASE, 0, vec![]);
+        mining_manager.handle_new_block_transactions(consensus.as_ref(), 10, &[coinbase.clone(), request]).unwrap();
+        let swapped = part(1, &parts[0]);
+        assert_eq!(insert(swapped.clone()), refused(&swapped), "not the bytes the request commits to");
+        for tx in txs.iter() {
+            insert(tx.clone()).unwrap();
+        }
+        let (_, mass) = mining_manager.mempool_leads(consensus.as_ref());
+        assert_eq!(mass, 0, "no part leads before the ledger holds the request");
+
+        consensus.set_missing_parts(hash, vec![0, 2]);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let (leads, _) = mining_manager.mempool_leads(consensus.as_ref());
+            assert_eq!(leads.len(), 1);
+            seen.insert(leads[0].id());
+        }
+        assert_eq!(seen, [txs[0].id(), txs[2].id()].into());
+        mining_manager.expire_low_priority_transactions(consensus.as_ref());
+        assert_eq!(insert(txs[1].clone()), refused(&txs[1]), "the accepted part left the mempool");
+
+        // A part a block carried is refused for a while, then admitted again if still missing.
+        mining_manager.handle_new_block_transactions(consensus.as_ref(), 20, &[coinbase.clone(), txs[0].clone()]).unwrap();
+        consensus.set_virtual_daa_score(20);
+        assert_eq!(insert(txs[0].clone()), Err(RuleError::RejectAlreadyAccepted(txs[0].id())));
+        consensus.set_virtual_daa_score(120);
+        insert(txs[0].clone()).unwrap();
+    }
+
     /// Awaited responses lead the template by deadline, within their share of the block mass.
     #[test]
     fn test_awaited_responses_lead_the_template() {

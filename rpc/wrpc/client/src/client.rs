@@ -633,6 +633,7 @@ impl RpcApi for KaspaRpcClient {
             GetServiceProviders,
             GetAwaitedOpenings,
             GetTierReserve,
+            GetRequestPrompt,
             GetBlock,
             GetBlockCount,
             GetBlockDagInfo,

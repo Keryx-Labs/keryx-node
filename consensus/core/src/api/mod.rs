@@ -269,6 +269,19 @@ pub trait ConsensusApi: Send + Sync {
         false
     }
 
+    /// Whether the ledger still misses the part `index` of `request_hash`, committed to as
+    /// `part_hash`; `None` when it does not hold the request.
+    fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
+        let _ = (request_hash, index, part_hash);
+        None
+    }
+
+    /// The sealed prompt of a pending request sent in parts.
+    fn request_prompt(&self, request_hash: &[u8; 32]) -> Option<crate::collateral::RequestPrompt> {
+        let _ = request_hash;
+        None
+    }
+
     /// The window end of an armed audit still awaiting a response signed by `escrow_pubkey`.
     fn awaited_response_deadline(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> Option<u64> {
         let _ = (request_hash, escrow_pubkey);

@@ -89,8 +89,8 @@ impl TransactionValidator {
     }
 
     fn check_transaction_inputs_count(&self, tx: &Transaction) -> TxResult<()> {
-        // Coinbase, AiResponse, AiChallenge and openings are data-publication transactions with no inputs.
-        if !tx.is_coinbase() && !tx.is_ai_response() && !tx.is_ai_challenge() && !tx.is_ai_opening() && tx.inputs.is_empty() {
+        // Coinbase, AiResponse, AiChallenge, openings and request parts are data-publication transactions with no inputs.
+        if !tx.is_coinbase() && !tx.is_ai_response() && !tx.is_ai_challenge() && !tx.is_ai_opening() && !tx.is_ai_request_part() && tx.inputs.is_empty() {
             return Err(TxRuleError::NoTxInputs);
         }
 
@@ -227,6 +227,8 @@ fn check_ai_payload_len(tx: &Transaction) -> TxResult<()> {
         (MIN_AI_CHALLENGE_PAYLOAD_LEN, MAX_AI_CHALLENGE_PAYLOAD_LEN)
     } else if tx.is_ai_opening() {
         (keryx_verifiable_inference::opening::MIN_PAYLOAD_LEN, keryx_verifiable_inference::opening::MAX_PAYLOAD_LEN)
+    } else if tx.is_ai_request_part() {
+        (keryx_inference::MIN_AI_REQUEST_PART_PAYLOAD_LEN, keryx_inference::MAX_AI_REQUEST_PART_PAYLOAD_LEN)
     } else {
         return Ok(());
     };
@@ -502,7 +504,7 @@ mod tests {
         tv.validate_tx_in_isolation(&valid_tx).unwrap();
 
         let mut tx: Transaction = valid_tx.clone();
-        tx.subnetwork_id = SubnetworkId::from_byte(7); // bytes 3-6 are now AI subnetworks
+        tx.subnetwork_id = SubnetworkId::from_byte(8); // bytes 3-7 are AI subnetworks
         assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::SubnetworksDisabled(_)));
 
         let mut tx = valid_tx.clone();
@@ -581,8 +583,8 @@ mod tests {
 
     #[test]
     fn only_known_system_subnetworks_are_accepted() {
-        // Native, coinbase, AiRequest, AiResponse, AiChallenge and AiOpening.
-        const ACCEPTED: [u8; 6] = [0, 1, 3, 4, 5, 6];
+        // Native, coinbase, AiRequest, AiResponse, AiChallenge, AiOpening and AiRequestPart.
+        const ACCEPTED: [u8; 7] = [0, 1, 3, 4, 5, 6, 7];
         for version in [TX_VERSION, TX_VERSION_TOCCATA] {
             for byte in 0..=u8::MAX {
                 let mut tx = Transaction::new(version, vec![], vec![], 0, SubnetworkId::from_byte(byte), 0, vec![]);
@@ -623,11 +625,11 @@ mod tests {
             super::check_transaction_subnetwork(&tx_with(SUBNETWORK_ID_COINBASE, version)).unwrap();
         }
 
-        // [x, 0×19] for any x ∉ {NATIVE, COINBASE} → rejected at every version.
+        // [x, 0×19] for any x ∉ {NATIVE, COINBASE, the AI subnetworks} → rejected at every version.
         // The 19-suffix shape is reserved for system use; only the two system
         // first bytes are valid. A namespace of `[x, 0, 0, 0]` must NOT sneak
         // through to the user-lane arm.
-        for byte in [0x02u8, 0x07, 0xff] {
+        for byte in [0x02u8, 0x08, 0xff] {
             let reserved_shape = SubnetworkId::from_byte(byte);
             for version in [TX_VERSION, TX_VERSION_TOCCATA] {
                 assert_match!(

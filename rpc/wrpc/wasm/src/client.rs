@@ -947,6 +947,8 @@ build_wrpc_wasm_bindgen_interface!(
         GetAwaitedOpenings,
         /// Retrieves the tier reserve after a chain block (the sink by default).
         GetTierReserve,
+        /// Retrieves the sealed prompt of a pending request sent in parts.
+        GetRequestPrompt,
         /// Retrieves information about the peers connected to the Kaspa node.
         /// Returned information: Peer ID, IP address and port, connection
         /// status, protocol version.

@@ -815,6 +815,14 @@ impl ConsensusApi for Consensus {
         self.virtual_processor.ai_request_is_drawn(request_hash)
     }
 
+    fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
+        self.virtual_processor.prompt_part_awaited(request_hash, index, part_hash)
+    }
+
+    fn request_prompt(&self, request_hash: &[u8; 32]) -> Option<keryx_consensus_core::collateral::RequestPrompt> {
+        self.virtual_processor.request_prompt(request_hash)
+    }
+
     fn awaited_response_deadline(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> Option<u64> {
         self.virtual_processor.awaited_response_deadline(request_hash, escrow_pubkey)
     }

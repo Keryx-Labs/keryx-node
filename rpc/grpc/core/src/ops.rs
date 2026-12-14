@@ -75,6 +75,7 @@ pub enum KaspadPayloadOps {
     GetServiceProviders,
     GetAwaitedOpenings,
     GetTierReserve,
+    GetRequestPrompt,
     GetBalanceByAddress,
     GetBalancesByAddresses,
     GetSinkBlueScore,

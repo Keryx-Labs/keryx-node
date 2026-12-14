@@ -1255,6 +1255,22 @@ mod mockery {
 
     test!(GetTierReserveResponse);
 
+    impl Mock for GetRequestPromptRequest {
+        fn mock() -> Self {
+            GetRequestPromptRequest { request_hash: mock() }
+        }
+    }
+
+    test!(GetRequestPromptRequest);
+
+    impl Mock for GetRequestPromptResponse {
+        fn mock() -> Self {
+            GetRequestPromptResponse { parts_total: 2, parts_accepted: 2, sealed_prompt: vec![1, 2, 3] }
+        }
+    }
+
+    test!(GetRequestPromptResponse);
+
     impl Mock for GetCoinSupplyResponse {
         fn mock() -> Self {
             GetCoinSupplyResponse { max_sompi: mock(), circulating_sompi: mock() }

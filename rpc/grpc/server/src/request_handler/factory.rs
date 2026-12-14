@@ -69,6 +69,7 @@ impl Factory {
                 GetServiceProviders,
                 GetAwaitedOpenings,
                 GetTierReserve,
+                GetRequestPrompt,
                 GetBalanceByAddress,
                 GetBalancesByAddresses,
                 GetSinkBlueScore,

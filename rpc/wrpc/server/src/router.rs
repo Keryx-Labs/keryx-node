@@ -47,6 +47,7 @@ impl Router {
                 GetServiceStrikes,
                 GetServiceProviders,
                 GetTierReserve,
+                GetRequestPrompt,
                 GetBlock,
                 GetBlockCount,
                 GetBlockDagInfo,

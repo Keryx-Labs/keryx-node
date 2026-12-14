@@ -161,8 +161,8 @@ impl Mempool {
             }
         }
 
-        // AiResponse, AiChallenge and AiOpening transactions carry no inputs or outputs and are feeless by design.
-        if transaction.tx.is_ai_response() || transaction.tx.is_ai_challenge() || transaction.tx.is_ai_opening() {
+        // AiResponse, AiChallenge, AiOpening and AiRequestPart transactions carry no inputs or outputs and are feeless by design.
+        if transaction.tx.is_ai_response() || transaction.tx.is_ai_challenge() || transaction.tx.is_ai_opening() || transaction.tx.is_ai_request_part() {
             return Ok(());
         }
 

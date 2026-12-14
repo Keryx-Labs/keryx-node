@@ -468,7 +468,7 @@ pub const INFERENCE_REWARD_MINIMUMS_H18: &[([u8; 32], u64)] = &[
 ];
 
 /// Price of a request from `h19_activation`, in units of 1e-8 USD per 1 000 sealed prompt bytes
-/// (about 1 000 tokens). Read in sompi it is the network floor, the price at 1 USD per KRX.
+/// (about 1 000 tokens). Read in sompi it is the price at 1 USD per KRX.
 pub const INFERENCE_PRICES_H19: &[([u8; 32], u64)] = &[
     (KEV_4B_MODEL_ID,              500),
     (GLIDE_9B_MODEL_ID,            800),
@@ -483,13 +483,39 @@ pub const INFERENCE_PRICES_H19: &[([u8; 32], u64)] = &[
 /// Sealed prompt bytes a request pays for, at least.
 pub const INFERENCE_PRICE_MIN_BYTES_H19: u64 = 1_000;
 
+/// KRX per USD of the network floor: the price at 0.01 USD per KRX.
+pub const INFERENCE_FLOOR_KRX_PER_USD_H19: u64 = 100;
+/// KRX per USD from which a drawn miner must answer: the price at 0.001 USD per KRX.
+pub const INFERENCE_GUARANTEED_KRX_PER_USD_H19: u64 = 1_000;
+
+const _: () = assert!(INFERENCE_FLOOR_KRX_PER_USD_H19 < INFERENCE_GUARANTEED_KRX_PER_USD_H19);
+
+/// `(inference_reward, priority_fee)`, in sompi, of a price of `per_kilobyte` at `krx_per_usd`
+/// for `sealed_len` prompt bytes: nine tenths to the responder, one tenth burned.
+fn inference_price_split_h19(per_kilobyte: u64, sealed_len: usize, krx_per_usd: u64) -> (u64, u64) {
+    let price = (per_kilobyte * krx_per_usd * (sealed_len as u64).max(INFERENCE_PRICE_MIN_BYTES_H19)).div_ceil(1_000);
+    let fee = price.div_ceil(10);
+    (price - fee, fee)
+}
+
+/// `(inference_reward, priority_fee)`, in sompi, of a request to `model_id` at 1 USD per KRX.
+pub fn inference_price_h19(model_id: &[u8; 32], sealed_len: usize) -> Option<(u64, u64)> {
+    let (_, per_kilobyte) = INFERENCE_PRICES_H19.iter().find(|(id, _)| id == model_id)?;
+    Some(inference_price_split_h19(*per_kilobyte, sealed_len, 1))
+}
+
 /// `(inference_reward, priority_fee)` floors, in sompi, of a request to `model_id` whose prompt
-/// takes `sealed_len` bytes: nine tenths of the price to the responder, one tenth burned.
+/// takes `sealed_len` bytes.
 pub fn inference_price_floor_h19(model_id: &[u8; 32], sealed_len: usize) -> Option<(u64, u64)> {
     let (_, per_kilobyte) = INFERENCE_PRICES_H19.iter().find(|(id, _)| id == model_id)?;
-    let price = (per_kilobyte * (sealed_len as u64).max(INFERENCE_PRICE_MIN_BYTES_H19)).div_ceil(1_000);
-    let fee = price.div_ceil(10);
-    Some((price - fee, fee))
+    Some(inference_price_split_h19(*per_kilobyte, sealed_len, INFERENCE_FLOOR_KRX_PER_USD_H19))
+}
+
+/// Least `inference_reward`, in sompi, that obligates the miners of `tier` to answer a request
+/// whose prompt takes `sealed_len` bytes.
+pub fn inference_reward_guaranteed_h19(tier: u8, sealed_len: usize) -> Option<u64> {
+    let (_, per_kilobyte) = INFERENCE_PRICES_H19.get(tier as usize)?;
+    Some(inference_price_split_h19(*per_kilobyte, sealed_len, INFERENCE_GUARANTEED_KRX_PER_USD_H19).0)
 }
 
 // --- Proof-of-Model possession (post-PoW). See POM_CONSENSUS_SPEC.md. ---
@@ -2028,6 +2054,13 @@ pub fn context_floor(tier: u8, lineup: Lineup) -> Option<u32> {
 /// token spans at least one byte.
 pub fn safe_prompt_len(tier: u8, max_tokens: u32, lineup: Lineup) -> Option<u32> {
     Some(context_floor(tier, lineup)?.saturating_sub(max_tokens.saturating_add(CONTEXT_OVERHEAD_TOKENS)))
+}
+
+/// Largest sealed prompt a request to `model_id` may send in parts: two bytes per token of the
+/// tier context floor.
+pub fn max_split_prompt_len_h19(model_id: &[u8; 32]) -> Option<usize> {
+    let tier = POM_TIERS_H18.iter().position(|t| t.model_id == *model_id)?;
+    Some(2 * context_floor(tier as u8, Lineup::H19)? as usize)
 }
 
 /// Whether a traced prompt of `n_prompt` positions fits the context floor of `tier` with its
@@ -4341,12 +4374,21 @@ mod pad_table_tests {
         assert_eq!(INFERENCE_PRICES_H19.iter().map(|(id, _)| *id).collect::<Vec<_>>(), POM_TIERS_H18.iter().map(|t| t.model_id).collect::<Vec<_>>());
         assert!(INFERENCE_PRICES_H19.windows(2).all(|w| w[0].1 < w[1].1));
         let floor = |model: &[u8; 32], len| inference_price_floor_h19(model, len);
-        assert_eq!(floor(&KEV_4B_MODEL_ID, 0), Some((450, 50)));
-        assert_eq!(floor(&KEV_4B_MODEL_ID, 1_000), Some((450, 50)));
-        assert_eq!(floor(&KEV_4B_MODEL_ID, 1_001), Some((450, 51)));
-        // 64 000 bytes on the top tier: 0.0016 USD, that is 160 000 sompi at 1 USD per KRX.
-        assert_eq!(floor(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 64_000), Some((144_000, 16_000)));
+        assert_eq!(floor(&KEV_4B_MODEL_ID, 0), Some((45_000, 5_000)));
+        assert_eq!(floor(&KEV_4B_MODEL_ID, 1_000), Some((45_000, 5_000)));
+        assert_eq!(floor(&KEV_4B_MODEL_ID, 1_001), Some((45_045, 5_005)));
+        assert_eq!(inference_price_h19(&KEV_4B_MODEL_ID, 1_001), Some((450, 51)));
+        // 64 000 bytes on the top tier: 0.0016 USD.
+        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 64_000), Some((144_000, 16_000)));
+        assert_eq!(floor(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 64_000), Some((14_400_000, 1_600_000)));
+        assert_eq!(inference_reward_guaranteed_h19(7, 64_000), Some(144_000_000));
         assert_eq!(floor(&QWEN3_8_27B_MODEL_ID, 1_000), None);
+        assert_eq!(inference_reward_guaranteed_h19(POM_TIERS_H18.len() as u8, 1_000), None);
+        for (tier, (model, _)) in INFERENCE_PRICES_H19.iter().enumerate() {
+            for len in [0, 1_001, 64_000, 512 * 1024] {
+                assert!(floor(model, len).unwrap().0 < inference_reward_guaranteed_h19(tier as u8, len).unwrap());
+            }
+        }
     }
 
     #[test]

@@ -213,6 +213,26 @@ pub struct AwaitedOpening {
     pub attention_path: Vec<u64>,
 }
 
+/// A part of a long prompt accepted in a chain block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptPartEvent {
+    pub request_hash: [u8; 32],
+    pub index: u8,
+    /// Hash of the carried bytes, as the request commits to them.
+    pub part_hash: [u8; 32],
+    /// Block that carries the part.
+    pub block: Hash,
+}
+
+/// The sealed prompt of a pending request sent in parts, as far as it was accepted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestPrompt {
+    pub parts_total: u32,
+    pub parts_accepted: u32,
+    /// The joined parts; empty until all are accepted.
+    pub sealed: Vec<u8>,
+}
+
 /// An opening accepted in a chain block whose signature verifies under `escrow_pubkey`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceOpeningEvent {
@@ -266,6 +286,10 @@ pub struct TraceInputs<'a> {
     pub service_draw: Option<&'a dyn Fn(u8) -> Vec<(Hash, Hash, u64)>>,
     /// Control requests accepted by this block: the whole cohort answers them, without a draw.
     pub control: &'a [[u8; 32]],
+    /// Part hashes of the accepted requests that send their prompt in parts.
+    pub split_prompts: &'a [([u8; 32], Vec<[u8; 32]>)],
+    /// Request parts accepted by this block.
+    pub prompt_parts: &'a [PromptPartEvent],
 }
 
 const TRACE_TIER_UNKNOWN: u8 = u8::MAX;
@@ -976,7 +1000,10 @@ pub const REWARD_DRAW_DOMAIN: &[u8] = b"KeryxRewardDrawV1";
 pub const SERVICE_DRAW_MINERS: usize = 3;
 /// Rounds of a service draw, at most.
 pub const SERVICE_DRAW_ROUNDS: u8 = 3;
-/// Delay between a request's acceptance and the chain block that seeds its first round.
+/// DAA after the acceptance of a request sent in parts by which they must all be accepted.
+pub const PROMPT_PARTS_WINDOW_DAA: u64 = 600;
+/// Delay between a request's acceptance, or that of its last part, and the chain block that seeds
+/// its first round.
 pub const SERVICE_DRAW_DELAY_DAA: u64 = 10;
 /// Unanswered requests from which a miner is only drawn when nobody else is left.
 pub const SERVICE_DRAW_BUSY_REQUESTS: usize = 2;
@@ -1242,6 +1269,42 @@ struct PendingRequest {
     draw: Option<RewardDraw>,
     /// Present for a request under the service draw rule.
     service_draw: Option<ServiceDraw>,
+    /// Present for a request that sends its prompt in parts.
+    parts: Option<PromptParts>,
+}
+
+/// The accepted parts of a long prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PromptParts {
+    hashes: Vec<[u8; 32]>,
+    /// Block that carried each part, once accepted.
+    blocks: Vec<Option<Hash>>,
+    /// DAA score the last missing part was accepted at; zero before.
+    complete_daa: u64,
+}
+
+impl PromptParts {
+    fn new(hashes: Vec<[u8; 32]>) -> Self {
+        Self { blocks: vec![None; hashes.len()], hashes, complete_daa: 0 }
+    }
+
+    fn awaits(&self, index: u8, part_hash: &[u8; 32]) -> bool {
+        let i = index as usize;
+        self.hashes.get(i) == Some(part_hash) && self.blocks[i].is_none()
+    }
+
+    fn is_complete(&self) -> bool {
+        self.blocks.iter().all(Option::is_some)
+    }
+
+    fn accept(&mut self, part: &PromptPartEvent, daa: u64) {
+        if self.awaits(part.index, &part.part_hash) {
+            self.blocks[part.index as usize] = Some(part.block);
+            if self.is_complete() {
+                self.complete_daa = daa;
+            }
+        }
+    }
 }
 
 /// Progress of the service draw of a request.
@@ -1281,6 +1344,21 @@ impl PendingRequest {
     fn reference_work(&self, lineup: Lineup) -> u64 {
         let (p, g) = self.reference_shape(lineup);
         service_work_daa(self.tier, p, g, lineup)
+    }
+
+    /// DAA score the whole prompt is on chain from; `None` while a part is missing.
+    fn ready_daa(&self) -> Option<u64> {
+        match &self.parts {
+            None => Some(self.accepted_daa),
+            Some(p) => p.is_complete().then_some(p.complete_daa),
+        }
+    }
+
+    /// Whether the reward is below the one that obligates a miner to answer.
+    fn is_optional(&self, lineup: Lineup) -> bool {
+        lineup == Lineup::H19
+            && crate::config::params::inference_reward_guaranteed_h19(self.tier, self.prompt_len as usize)
+                .is_some_and(|guaranteed| self.reward < guaranteed)
     }
 }
 
@@ -1751,6 +1829,9 @@ impl ServiceLedger {
                 service_draw: traces
                     .filter(|tr| tr.service_draw.is_some() && !tr.control.contains(rh))
                     .map(|_| ServiceDraw::default()),
+                parts: traces
+                    .and_then(|tr| tr.split_prompts.iter().find(|(h, _)| h == rh))
+                    .map(|(_, hashes)| PromptParts::new(hashes.clone())),
             });
             if let Some(tr) = traces.filter(|tr| tr.shape) {
                 let rules = (tr.tier)(entry.tier, daa);
@@ -1797,6 +1878,12 @@ impl ServiceLedger {
                         entry.early_responders.push(key);
                     }
                 }
+            }
+        }
+
+        for part in traces.map(|tr| tr.prompt_parts).unwrap_or_default() {
+            if let Some(parts) = self.pending.get_mut(&part.request_hash).and_then(|req| req.parts.as_mut()) {
+                parts.accept(part, daa);
             }
         }
 
@@ -2008,6 +2095,13 @@ impl ServiceLedger {
                 self.early_shapes.retain(|(h, _), _| *h != rh);
                 continue;
             }
+            let Some(ready_daa) = req.ready_daa() else {
+                if daa > req.accepted_daa + PROMPT_PARTS_WINDOW_DAA {
+                    self.pending.remove(&rh);
+                    self.early_shapes.retain(|(h, _), _| *h != rh);
+                }
+                continue;
+            };
             match &req.audit {
                 Some(a) if daa > a.window_end_daa => {
                     let audit = a.clone();
@@ -2049,6 +2143,7 @@ impl ServiceLedger {
                             lineup_from(self.lineup_gates, req.accepted_daa),
                         )
                         .is_some_and(|safe| req.prompt_len > safe);
+                    let optional = req.is_optional(lineup_from(self.lineup_gates, req.accepted_daa));
                     let relay = req.service_draw.as_ref().is_some_and(|d| d.round < SERVICE_DRAW_ROUNDS)
                         && !audit.cohort.iter().any(|m| audit.responded.contains(m));
                     self.drop_draw_candidates(&rh, &late);
@@ -2058,8 +2153,9 @@ impl ServiceLedger {
                     let one_miss = traces.is_some_and(|tr| tr.one_miss);
                     for miner in audit.cohort.iter().filter(|m| !audit.responded.contains(m) || late.contains(m)) {
                         let is_late = late.contains(miner);
+                        let spared = optional || (excused && !is_late);
                         if one_miss {
-                            if excused && !is_late {
+                            if spared {
                                 if !warmup {
                                     outcome.excused.push((rh, *miner));
                                 }
@@ -2072,7 +2168,7 @@ impl ServiceLedger {
                             // and its strike lives in the baseline.
                             continue;
                         }
-                        if excused && !is_late {
+                        if spared {
                             outcome.excused.push((rh, *miner));
                             continue;
                         }
@@ -2110,11 +2206,11 @@ impl ServiceLedger {
                     }
                 }
                 Some(_) => {}
-                None if daa > req.accepted_daa => {
+                None if daa > ready_daa => {
                     let drawn = match traces.and_then(|tr| tr.service_draw.filter(|_| req.service_draw.is_some()).map(|pool| (tr, pool))) {
                         Some((tr, pool)) => {
                             let waits = req.service_draw.as_ref().is_some_and(|d| d.checked && d.round == 0);
-                            if waits && daa < req.accepted_daa + SERVICE_DRAW_DELAY_DAA {
+                            if waits && daa < ready_daa + SERVICE_DRAW_DELAY_DAA {
                                 continue;
                             }
                             let pool = pool(req.tier);
@@ -2644,6 +2740,18 @@ impl ServiceLedger {
         Some(if sealed && relayed { RequestAwait::Undrawn } else { RequestAwait::Closed })
     }
 
+    /// Whether `request_hash` still misses its part `index`, committed to as `part_hash`; `None`
+    /// when the request is not pending.
+    pub fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
+        Some(self.pending.get(request_hash)?.parts.as_ref().is_some_and(|p| p.awaits(index, part_hash)))
+    }
+
+    /// Blocks that carried the parts of `request_hash`, in order; `None` when the request is not
+    /// pending or does not send its prompt in parts.
+    pub fn prompt_part_blocks(&self, request_hash: &[u8; 32]) -> Option<Vec<Option<Hash>>> {
+        Some(self.pending.get(request_hash)?.parts.as_ref()?.blocks.clone())
+    }
+
     /// Whether `request_hash` is pending under the service draw rule.
     pub fn request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {
         self.pending.get(request_hash).is_some_and(|r| r.service_draw.is_some())
@@ -2950,6 +3058,7 @@ impl ServiceLedger {
     /// escrow key)` pairs otherwise, empty when the request can no longer be served.
     fn draw_service_round(&mut self, rh: &[u8; 32], chain_hash: &Hash, daa: u64, mut pool: Vec<(Hash, Hash, u64)>) -> Option<Vec<(Hash, Hash)>> {
         let req = self.pending.get(rh)?;
+        let ready_daa = req.ready_daa()?;
         let state = req.service_draw.as_ref()?;
         if !req.recipients.is_empty() {
             if !state.checked {
@@ -2967,7 +3076,7 @@ impl ServiceLedger {
         for (id, _, n) in pool.iter() {
             *weights.entry(*id).or_default() += n;
         }
-        let waits = state.round == 0 && weights.len() > SERVICE_DRAW_MINERS && daa < req.accepted_daa + SERVICE_DRAW_DELAY_DAA;
+        let waits = state.round == 0 && weights.len() > SERVICE_DRAW_MINERS && daa < ready_daa + SERVICE_DRAW_DELAY_DAA;
         let round = state.round + 1;
         let busy = if waits { Default::default() } else { self.busy_miners() };
         let state = self.pending.get_mut(rh)?.service_draw.as_mut()?;
@@ -2982,10 +3091,11 @@ impl ServiceLedger {
         Some(pool.into_iter().filter(|(id, _, _)| drawn.binary_search(id).is_ok()).map(|(id, escrow, _)| (id, escrow)).collect())
     }
 
-    /// Identities that owe [`SERVICE_DRAW_BUSY_REQUESTS`] answers or more.
+    /// Identities that owe [`SERVICE_DRAW_BUSY_REQUESTS`] answers or more, optional ones not counted.
     fn busy_miners(&self) -> std::collections::BTreeSet<Hash> {
         let mut owed: std::collections::BTreeMap<Hash, usize> = Default::default();
-        for audit in self.pending.values().filter_map(|r| r.audit.as_ref()) {
+        let owed_requests = self.pending.values().filter(|r| !r.is_optional(lineup_from(self.lineup_gates, r.accepted_daa)));
+        for audit in owed_requests.filter_map(|r| r.audit.as_ref()) {
             for id in audit.cohort.iter().filter(|id| !audit.responded.contains(id)) {
                 *owed.entry(*id).or_default() += 1;
             }
@@ -3181,6 +3291,10 @@ const SNAPSHOT_ENCODING_VERSION_SEL_PARTS: u8 = 17;
 /// the service draw rule (`[n: u32] n × [request_hash: 32] [checked: u8] [round: u8] [k: u32]
 /// k × [identity: 32]`, pending order, ascending identities), not empty.
 const SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW: u8 = 18;
+/// Sections of version 18 (possibly empty) followed by the pending requests sent in parts
+/// (`[n: u32] n × [request_hash: 32] [k: u8] k × ([part hash: 32] [accepted: u8] [block: 32 when
+/// accepted]) [complete_daa: u64]`, pending order).
+const SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS: u8 = 19;
 /// Children an attention phase may commit.
 const MAX_ATTN_CHILDREN: u64 = 1 << 16;
 
@@ -3275,7 +3389,10 @@ impl ServiceLedgerSnapshot {
             self.trace_audits.iter().filter(|(_, a)| a.trace_parts != 0 || a.sel_parts != 0).map(|(k, a)| (k, a.trace_parts, a.sel_parts)).collect();
         let service_drawn: Vec<(&[u8; 32], &ServiceDraw)> =
             self.pending.iter().filter_map(|(rh, r)| r.service_draw.as_ref().map(|d| (rh, d))).collect();
-        let version = if !service_drawn.is_empty() {
+        let split: Vec<(&[u8; 32], &PromptParts)> = self.pending.iter().filter_map(|(rh, r)| r.parts.as_ref().map(|p| (rh, p))).collect();
+        let version = if !split.is_empty() {
+            SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
+        } else if !service_drawn.is_empty() {
             SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW
         } else if parted.iter().any(|&(_, _, sel)| sel != 0) {
             SNAPSHOT_ENCODING_VERSION_SEL_PARTS
@@ -3579,6 +3696,21 @@ impl ServiceLedgerSnapshot {
                 put_hashes(&mut out, &d.drawn);
             }
         }
+        if version >= SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS {
+            out.extend_from_slice(&(split.len() as u32).to_le_bytes());
+            for (rh, p) in split {
+                out.extend_from_slice(rh);
+                out.push(p.hashes.len() as u8);
+                for (hash, block) in p.hashes.iter().zip(p.blocks.iter()) {
+                    out.extend_from_slice(hash);
+                    out.push(block.is_some() as u8);
+                    if let Some(block) = block {
+                        out.extend_from_slice(&block.as_bytes());
+                    }
+                }
+                out.extend_from_slice(&p.complete_daa.to_le_bytes());
+            }
+        }
         out
     }
 
@@ -3605,6 +3737,7 @@ impl ServiceLedgerSnapshot {
                 | SNAPSHOT_ENCODING_VERSION_PARTS
                 | SNAPSHOT_ENCODING_VERSION_SEL_PARTS
                 | SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW
+                | SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
         ) {
             return Err("unsupported snapshot encoding".into());
         }
@@ -3669,6 +3802,7 @@ impl ServiceLedgerSnapshot {
                 fit_proven: false,
                 draw: None,
                 service_draw: None,
+                parts: None,
             };
             if snap.pending.insert(rh, req).is_some() {
                 return Err("malformed pending".into());
@@ -4049,7 +4183,7 @@ impl ServiceLedgerSnapshot {
         }
         if version >= SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW {
             let n = r.u32()?;
-            if n == 0 {
+            if n == 0 && version == SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW {
                 return Err("empty service draw section".into());
             }
             for _ in 0..n {
@@ -4065,6 +4199,31 @@ impl ServiceLedgerSnapshot {
                 match snap.pending.get_mut(&rh) {
                     Some(p) if ok && p.service_draw.is_none() => p.service_draw = Some(ServiceDraw { checked, round, drawn }),
                     _ => return Err("malformed service draw section".into()),
+                }
+            }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS {
+            let n = r.u32()?;
+            if n == 0 {
+                return Err("empty prompt parts section".into());
+            }
+            for _ in 0..n {
+                let rh = r.key()?;
+                let k = r.u8()? as usize;
+                let mut parts = PromptParts::new(Vec::with_capacity(k));
+                for _ in 0..k {
+                    parts.hashes.push(r.key()?);
+                    parts.blocks.push(match r.u8()? {
+                        0 => None,
+                        1 => Some(r.hash()?),
+                        _ => return Err("malformed prompt parts section".into()),
+                    });
+                }
+                parts.complete_daa = r.u64()?;
+                let ok = k > 0 && parts.is_complete() == (parts.complete_daa != 0);
+                match snap.pending.get_mut(&rh) {
+                    Some(p) if ok && p.parts.is_none() => p.parts = Some(parts),
+                    _ => return Err("malformed prompt parts section".into()),
                 }
             }
         }
@@ -5815,6 +5974,8 @@ mod tests {
                     seed_bind: self.seed_bind,
                     service_draw: None,
                     control: &[],
+                    split_prompts: &[],
+                    prompt_parts: &[],
                     untraced_silence: false,
                     own_shape: self.own_shape,
                     one_miss: false,
@@ -6455,6 +6616,8 @@ mod tests {
                     seed_bind: false,
                     service_draw: None,
                     control: &[],
+                    split_prompts: &[],
+                    prompt_parts: &[],
                     untraced_silence: false,
                     own_shape: false,
                     one_miss: false,
@@ -7369,6 +7532,12 @@ mod tests {
             control: Vec<[u8; 32]>,
             /// Sealed prompt length of the requests; the shape rule is on when set.
             prompt_len: Option<u32>,
+            /// Reward of the requests.
+            reward: u64,
+            /// Part hashes of the requests sent in parts.
+            split_prompts: Vec<([u8; 32], Vec<[u8; 32]>)>,
+            /// Parts accepted by the next folds.
+            prompt_parts: Vec<PromptPartEvent>,
         }
 
         impl Net {
@@ -7393,6 +7562,9 @@ mod tests {
                     service_draw: None,
                     control: Vec::new(),
                     prompt_len: None,
+                    reward: REWARD,
+                    split_prompts: Vec::new(),
+                    prompt_parts: Vec::new(),
                 }
             }
 
@@ -7456,6 +7628,8 @@ mod tests {
                     seed_bind: false,
                     service_draw: self.service_draw.map(|_| &drawable as &dyn Fn(u8) -> Vec<(Hash, Hash, u64)>),
                     control: &self.control,
+                    split_prompts: &self.split_prompts,
+                    prompt_parts: &self.prompt_parts,
                     untraced_silence: self.untraced_silence,
                     own_shape: self.own_shape,
                     one_miss: self.one_miss,
@@ -7463,7 +7637,7 @@ mod tests {
                     audit_queue: false,
                 };
                 let reqs: Vec<([u8; 32], u8, u32)> = requests.iter().map(|(h, m)| (*h, 0, *m)).collect();
-                let rewards: Vec<([u8; 32], u64)> = requests.iter().map(|(h, _)| (*h, REWARD)).collect();
+                let rewards: Vec<([u8; 32], u64)> = requests.iter().map(|(h, _)| (*h, self.reward)).collect();
                 let sealed: Vec<([u8; 32], PrivateCohortSeed, Vec<Hash>)> = if self.recipients.is_empty() {
                     Vec::new()
                 } else {
@@ -7606,6 +7780,7 @@ mod tests {
                 let mut net = draw_net(2);
                 net.own_shape = true;
                 net.prompt_len = Some(1_000);
+                net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000).unwrap();
                 net.ledger.set_h18_activation(0);
                 net.ledger.set_h19_activation(if h19 { 0 } else { u64::MAX });
                 net.fold(100, chain(1), &[(RH, 256)], &[]);
@@ -7618,6 +7793,115 @@ mod tests {
                 struck.extend(Net::struck(&net.fold(end.max(801) + 1, chain(4), &[], &[])));
                 assert_eq!(struck.is_empty(), h19, "h19 {h19}: {struck:?}");
             }
+        }
+
+        #[test]
+        fn from_h19_a_request_below_the_guaranteed_price_obligates_nobody() {
+            let guaranteed = crate::config::params::inference_reward_guaranteed_h19(0, 1_000).unwrap();
+            for (h19, reward, optional) in [(true, guaranteed - 1, true), (true, guaranteed, false), (false, guaranteed - 1, false)] {
+                let mut net = draw_net(2);
+                net.prompt_len = Some(1_000);
+                net.reward = reward;
+                net.ledger.set_h18_activation(0);
+                net.ledger.set_h19_activation(if h19 { 0 } else { u64::MAX });
+                net.fold(100, chain(1), &[(RH, 256), (RH2, 256)], &[]);
+                net.fold(101, chain(2), &[], &[]);
+                assert_eq!(cohort(&net, &RH), net.cohort, "still drawn");
+                assert_eq!(net.ledger.busy_miners().is_empty(), optional, "h19 {h19}, reward {reward}");
+                let end = net.window_end(&RH).max(net.window_end(&RH2));
+                let out = net.fold(end + 1, chain(3), &[], &[]);
+                assert_eq!(Net::struck(&out).is_empty(), optional, "h19 {h19}, reward {reward}");
+                assert_eq!(out.excused.is_empty(), !optional);
+            }
+        }
+
+        fn part(index: u8) -> PromptPartEvent {
+            PromptPartEvent { request_hash: RH, index, part_hash: [0xA0 + index; 32], block: chain(0x70 + index) }
+        }
+
+        /// A net whose request of DAA 100 is sent in `n` parts.
+        fn split_net(n: u8) -> Net {
+            let mut net = draw_net(10);
+            net.split_prompts = vec![(RH, (0..n).map(|i| part(i).part_hash).collect())];
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net
+        }
+
+        #[test]
+        fn a_request_sent_in_parts_is_drawn_once_they_are_all_accepted() {
+            let mut net = split_net(3);
+            let wrong = PromptPartEvent { part_hash: [9; 32], ..part(1) };
+            let unknown = PromptPartEvent { index: 3, ..part(0) };
+            net.prompt_parts = vec![part(2), wrong, unknown, part(0)];
+            net.fold(150, chain(2), &[], &[]);
+            assert_eq!(net.ledger.prompt_part_blocks(&RH), Some(vec![Some(part(0).block), None, Some(part(2).block)]));
+            assert_eq!(net.ledger.prompt_part_awaited(&RH, 1, &part(1).part_hash), Some(true));
+            assert_eq!(net.ledger.prompt_part_awaited(&RH, 0, &part(0).part_hash), Some(false));
+            assert_eq!(net.ledger.prompt_part_awaited(&RH, 1, &[9; 32]), Some(false));
+            assert_eq!(net.ledger.prompt_part_awaited(&RH2, 0, &part(0).part_hash), None);
+            assert!(cohort(&net, &RH).is_empty());
+
+            // The first carrier of a part is kept.
+            net.prompt_parts = vec![PromptPartEvent { block: chain(0x60), ..part(0) }, part(1)];
+            net.fold(400, chain(3), &[], &[]);
+            net.prompt_parts.clear();
+            assert_eq!(net.ledger.prompt_part_blocks(&RH).unwrap()[0], Some(part(0).block));
+            net.fold(400 + SERVICE_DRAW_DELAY_DAA - 1, chain(4), &[], &[]);
+            assert!(cohort(&net, &RH).is_empty(), "the draw waits from the last part");
+            net.fold(400 + SERVICE_DRAW_DELAY_DAA, chain(5), &[], &[]);
+            assert_eq!(cohort(&net, &RH).len(), SERVICE_DRAW_MINERS);
+        }
+
+        #[test]
+        fn a_request_missing_a_part_is_dropped_without_a_strike() {
+            let mut net = split_net(2);
+            net.prompt_parts = vec![part(0)];
+            net.fold(101, chain(2), &[], &[]);
+            net.prompt_parts.clear();
+            net.fold(100 + PROMPT_PARTS_WINDOW_DAA, chain(3), &[], &[]);
+            assert_eq!(net.ledger.pending_len(), 1);
+            let out = net.fold(101 + PROMPT_PARTS_WINDOW_DAA, chain(4), &[], &[]);
+            assert_eq!(net.ledger.pending_len(), 0);
+            assert!(out.misses.is_empty() && out.rewards.is_empty());
+        }
+
+        #[test]
+        fn a_request_sent_in_parts_resumes_from_a_snapshot() {
+            let mut net = split_net(2);
+            let mut other = draw_net(10);
+            other.split_prompts = net.split_prompts.clone();
+            let reserve = Some(crate::coinbase::TierReserve { reserve: 1, ask_average: 1 });
+            for (step, accepted) in [vec![], vec![part(1)], vec![part(0)], vec![], vec![]].into_iter().enumerate() {
+                let snap = ServiceLedgerSnapshot { tier_reserve: reserve, ..net.ledger.snapshot() };
+                let bytes = snap.to_bytes();
+                assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS);
+                assert_eq!(ServiceLedgerSnapshot::from_bytes(&bytes).unwrap(), snap);
+                assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+                other.ledger.restore_snapshot(&snap);
+                let daa = 110 + 20 * step as u64;
+                net.prompt_parts = accepted.clone();
+                other.prompt_parts = accepted;
+                net.fold(daa, chain(2 + step as u8), &[], &[]);
+                other.fold(daa, chain(2 + step as u8), &[], &[]);
+                assert_eq!(net.ledger.pending, other.ledger.pending);
+            }
+            assert_eq!(cohort(&net, &RH).len(), SERVICE_DRAW_MINERS);
+        }
+
+        #[test]
+        fn an_answer_below_the_guaranteed_price_is_paid() {
+            let mut net = draw_net(2);
+            net.prompt_len = Some(1_000);
+            net.ledger.set_h18_activation(0);
+            net.ledger.set_h19_activation(0);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            let end = net.window_end(&RH);
+            let mut paid = net.fold(102, chain(3), &[], &[(RH, id(1), Some((100, 300)))]).rewards;
+            let out = net.fold(end + 1, chain(4), &[], &[]);
+            assert!(out.misses.is_empty());
+            paid.extend(out.rewards);
+            assert_eq!(paid.iter().map(|r| (r.winner, r.amount)).collect::<Vec<_>>(), vec![(id(1), REWARD)]);
         }
 
         #[test]

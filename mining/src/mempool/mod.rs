@@ -36,7 +36,7 @@ pub(crate) mod validate_and_insert_transaction;
 /// A pending response: its responder escrow key (`None` for an unsigned v1 responder) and tx id.
 type ResponseEntry = (Option<[u8; 32]>, TransactionId);
 
-/// DAA during which an opening a block carried is refused again.
+/// DAA during which an opening or a request part a block carried is refused again.
 const CARRIED_OPENING_HOLD_DAA: u64 = 100;
 
 /// Mempool contains transactions intended to be inserted into a block and mined.
@@ -77,8 +77,13 @@ pub(crate) struct Mempool {
     /// Openings and responses the consensus awaits, as of a virtual DAA score; read when a full
     /// mempool makes room.
     awaited_ai_cache: Option<(u64, std::collections::HashSet<TransactionId>)>,
-    /// Openings carried by a recent block, by the DAA score of that block.
+    /// Openings and request parts carried by a recent block, by the DAA score of that block.
     carried_openings: HashMap<TransactionId, u64>,
+    /// Requests sent in parts that are pending here or that a recent block carried: their part
+    /// hashes, and the DAA score they were last seen at. Admits their parts ahead of the ledger.
+    ai_split_requests: HashMap<[u8; 32], (Vec<[u8; 32]>, u64)>,
+    /// Request parts in the transaction pool.
+    ai_request_parts: std::collections::HashSet<TransactionId>,
 }
 
 impl Mempool {
@@ -99,6 +104,8 @@ impl Mempool {
             ai_private_request_index: HashMap::new(),
             awaited_ai_cache: None,
             carried_openings: HashMap::new(),
+            ai_split_requests: HashMap::new(),
+            ai_request_parts: Default::default(),
         }
     }
 

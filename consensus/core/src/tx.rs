@@ -416,6 +416,11 @@ impl Transaction {
         self.subnetwork_id == subnets::SUBNETWORK_ID_AI_OPENING
     }
 
+    #[inline(always)]
+    pub fn is_ai_request_part(&self) -> bool {
+        self.subnetwork_id == subnets::SUBNETWORK_ID_AI_REQUEST_PART
+    }
+
     /// Recompute and finalize the tx id based on updated tx fields
     pub fn finalize(&mut self) {
         self.id = hashing::tx::id(self);

@@ -1207,6 +1207,20 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         })
     }
 
+    async fn get_request_prompt_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetRequestPromptRequest,
+    ) -> RpcResult<GetRequestPromptResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let prompt = session.async_get_request_prompt(request.request_hash.as_bytes()).await.unwrap_or_default();
+        Ok(GetRequestPromptResponse {
+            parts_total: prompt.parts_total,
+            parts_accepted: prompt.parts_accepted,
+            sealed_prompt: prompt.sealed,
+        })
+    }
+
     async fn get_coin_supply_call(
         &self,
         _connection: Option<&DynRpcConnection>,

@@ -117,6 +117,9 @@ pub enum RuleError {
     #[error("the opening for response {0} is not awaited or not signed by its responder")]
     RejectAiOpeningNotAwaited(String),
 
+    #[error("the request part {0} is not one its request still misses")]
+    RejectAiRequestPartNotAwaited(TransactionId),
+
     // TODO: This error is added for the tx_relay flow but is never constructed neither in the golang nor in this version. Discuss if it can be removed.
     #[error("transaction {0} is invalid")]
     RejectInvalid(TransactionId),

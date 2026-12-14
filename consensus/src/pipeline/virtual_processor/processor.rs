@@ -2234,6 +2234,7 @@ impl VirtualStateProcessor {
         let mut invalid_transactions = HashMap::new();
         let mut deferred = std::collections::HashSet::new();
         let mut has_opening = false;
+        let mut has_part = false;
         let results = self.validate_block_template_transactions_in_parallel(&txs, &virtual_state, &virtual_utxo_view);
         for (tx, res) in txs.iter().zip(results) {
             match res {
@@ -2249,6 +2250,14 @@ impl VirtualStateProcessor {
                             continue;
                         }
                         has_opening = true;
+                    }
+                    if tx.is_ai_request_part() {
+                        if has_part || !self.request_part_awaited(tx) {
+                            deferred.insert(tx.id());
+                            tx_selector.reject_selection(tx.id());
+                            continue;
+                        }
+                        has_part = true;
                     }
                     calculated_fees.push(fee);
                 }
@@ -2280,6 +2289,14 @@ impl VirtualStateProcessor {
                                 continue;
                             }
                             has_opening = true;
+                        }
+                        if tx.is_ai_request_part() {
+                            if has_part || !self.request_part_awaited(&tx) {
+                                tx_selector.reject_selection(tx.id());
+                                has_rejections = true;
+                                continue;
+                            }
+                            has_part = true;
                         }
                         txs.push(tx);
                         calculated_fees.push(fee);

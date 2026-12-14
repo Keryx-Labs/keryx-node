@@ -386,6 +386,14 @@ impl RpcApi for RpcCoreMock {
         Err(RpcError::NotImplemented)
     }
 
+    async fn get_request_prompt_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetRequestPromptRequest,
+    ) -> RpcResult<GetRequestPromptResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
     async fn get_tier_reserve_call(
         &self,
         _connection: Option<&DynRpcConnection>,

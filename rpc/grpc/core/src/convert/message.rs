@@ -513,6 +513,18 @@ from!(item: RpcResult<&keryx_rpc_core::GetTierReserveResponse>, protowire::GetTi
     }
 });
 
+from!(item: &keryx_rpc_core::GetRequestPromptRequest, protowire::GetRequestPromptRequestMessage, {
+    Self { request_hash: item.request_hash.to_string() }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetRequestPromptResponse>, protowire::GetRequestPromptResponseMessage, {
+    Self {
+        parts_total: item.parts_total,
+        parts_accepted: item.parts_accepted,
+        sealed_prompt: item.sealed_prompt.clone(),
+        error: None,
+    }
+});
+
 from!(item: &keryx_rpc_core::GetDaaScoreTimestampEstimateRequest, protowire::GetDaaScoreTimestampEstimateRequestMessage, {
     Self {
         daa_scores: item.daa_scores.clone()
@@ -1196,6 +1208,13 @@ try_from!(item: &protowire::GetTierReserveResponseMessage, RpcResult<keryx_rpc_c
         reserve: item.reserve,
         ask_average: item.ask_average,
     }
+});
+
+try_from!(item: &protowire::GetRequestPromptRequestMessage, keryx_rpc_core::GetRequestPromptRequest, {
+    Self { request_hash: RpcHash::from_str(&item.request_hash)? }
+});
+try_from!(item: &protowire::GetRequestPromptResponseMessage, RpcResult<keryx_rpc_core::GetRequestPromptResponse>, {
+    Self { parts_total: item.parts_total, parts_accepted: item.parts_accepted, sealed_prompt: item.sealed_prompt.clone() }
 });
 
 try_from!(item: &protowire::GetDaaScoreTimestampEstimateRequestMessage, keryx_rpc_core::GetDaaScoreTimestampEstimateRequest , {

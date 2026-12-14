@@ -1268,6 +1268,20 @@ message GetTierReserveResponseMessage {
   RPCError error = 1000;
 }
 
+message GetRequestPromptRequestMessage {
+  string requestHash = 1;
+}
+
+message GetRequestPromptResponseMessage {
+  // zero when the node holds no such pending request sent in parts
+  uint32 partsTotal = 1;
+  uint32 partsAccepted = 2;
+  // empty until every part is accepted
+  bytes sealedPrompt = 3;
+
+  RPCError error = 1000;
+}
+
 enum BlockColor {
   UNKNOWN = 0;
   BLUE = 1;
