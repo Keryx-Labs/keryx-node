@@ -206,6 +206,66 @@ pub fn pplx_segments(r: &DecisionRequest, codes: &[String]) -> Vec<Segment> {
     ]
 }
 
+/// Temperature of the Cerno scores.
+pub const CERNO_TEMPERATURE: f64 = 1.059;
+/// Longest request, in characters, the Cerno prompt repeats.
+pub const CERNO_REPEAT_CHARS: usize = 10_500;
+/// Options the Cerno prompt writes as plain text; above, each label is its own token.
+const CERNO_TEXT_OPTIONS: usize = 10;
+
+/// Text of option `i` in the Cerno prompt, after its label.
+pub fn cerno_option_text(kind: QuestionType, i: usize, o: &DecisionOption) -> String {
+    let desc = |s: &str| if o.description.is_empty() { s.to_string() } else { format!("{s}: {}", o.description) };
+    let text = match kind {
+        QuestionType::Score => format!("{i}: {}", o.description),
+        QuestionType::Choice => desc(&o.key),
+        QuestionType::Noul => desc(if o.key == "true" { "yes" } else { "no" }),
+    };
+    let key = text.trim().to_lowercase();
+    if key.starts_with("none of the above") || ["none", "n/a", "none of these"].contains(&key.as_str()) { "not listed here".into() } else { text }
+}
+
+/// The state of a request as the Cerno prompt carries it: a short request is read twice.
+fn cerno_state(r: &DecisionRequest, instructions: &str) -> String {
+    let chars = |s: &str| s.chars().count();
+    let size = chars(&r.state) + chars(instructions) + r.options.iter().map(|o| chars(&o.key) + chars(&o.description)).sum::<usize>();
+    if size > CERNO_REPEAT_CHARS {
+        return r.state.clone();
+    }
+    let list = |f: &dyn Fn(&DecisionOption) -> String| r.options.iter().map(f).collect::<Vec<_>>().join("; ");
+    let question = match r.kind {
+        QuestionType::Choice => {
+            let options = list(&|o| if o.description.is_empty() || o.description == o.key { o.key.clone() } else { format!("{}: {}", o.key, o.description) });
+            format!("- {instructions} Options: {options}")
+        }
+        QuestionType::Score => format!("- {instructions} Levels: {}", list(&|o| o.description.clone())),
+        QuestionType::Noul => format!("- {instructions} (yes or no)"),
+    };
+    format!("{0}\n\nQuestions:\n{question}\n\nRead the same input again before answering:\n\n{0}", r.state)
+}
+
+/// The Cerno prompt of a request, `codes[i]` the label of option `i`: request prefix, context,
+/// question, options, read at the last token.
+pub fn cerno_segments(r: &DecisionRequest, codes: &[String]) -> Vec<Segment> {
+    let instructions = if r.instructions.is_empty() { "Choose the best matching option." } else { &r.instructions };
+    let mut text = format!("\n\nContext:\n{}\n\nQuestion: {instructions}\nOptions:", cerno_state(r, instructions));
+    let mut s = vec![Segment::Text("Request id:".into()), Segment::Prefix];
+    let options = r.options.iter().enumerate().zip(codes).map(|((i, o), c)| (c, cerno_option_text(r.kind, i, o)));
+    if r.options.len() <= CERNO_TEXT_OPTIONS {
+        for (c, o) in options {
+            text.push_str(&format!("\n({c}) {o}"));
+        }
+        s.push(Segment::Text(text + "\nAnswer: ("));
+        return s;
+    }
+    s.push(Segment::Text(text));
+    for (c, o) in options {
+        s.extend([Segment::Text("\n(".into()), Segment::Text(c.clone()), Segment::Text(format!(") {o}"))]);
+    }
+    s.push(Segment::Text("\nAnswer: (".into()));
+    s
+}
+
 /// Plaintext of a sealed decision answer: the prompt position of each option's marker and its score.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecisionAnswer {
@@ -765,6 +825,42 @@ mod tests {
         assert_eq!(s.iter().filter(|x| **x == Segment::Special(KEV_MARKER)).count(), 2);
         assert!(s.contains(&Segment::Text("no".into())) && s.contains(&Segment::Text("yes: it is".into())));
         assert_eq!(s.last(), Some(&Segment::Special(KEV_POINTER)));
+    }
+
+    fn rendered(s: &[Segment]) -> String {
+        s.iter()
+            .map(|s| match s {
+                Segment::Special(x) => x.to_string(),
+                Segment::Text(x) => x.clone(),
+                Segment::Prefix => "<P>".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_cerno_prompt_reads_a_short_request_twice() {
+        let option = |k: &str, d: &str| DecisionOption { key: k.into(), description: d.into() };
+        let mut r = DecisionRequest { kind: QuestionType::Choice, state: "s".into(), instructions: "q".into(), options: vec![option("a", "first"), option("None", "")] };
+        let codes = label_codes();
+        assert_eq!(
+            rendered(&cerno_segments(&r, &codes)),
+            "Request id:<P>\n\nContext:\ns\n\nQuestions:\n- q Options: a: first; None\n\nRead the same input again before answering:\n\ns\n\n\
+             Question: q\nOptions:\n(A) a: first\n(B) not listed here\nAnswer: ("
+        );
+        r.state = "x".repeat(CERNO_REPEAT_CHARS);
+        assert_eq!(rendered(&cerno_segments(&r, &codes)), format!("Request id:<P>\n\nContext:\n{}\n\nQuestion: q\nOptions:\n(A) a: first\n(B) not listed here\nAnswer: (", r.state));
+    }
+
+    #[test]
+    fn the_cerno_prompt_separates_the_labels_of_a_long_list() {
+        let options = (0..11).map(|i| DecisionOption { key: format!("k{i}"), description: String::new() }).collect();
+        let r = DecisionRequest { kind: QuestionType::Choice, state: "s".into(), instructions: "q".into(), options };
+        let s = cerno_segments(&r, &label_codes());
+        assert_eq!(s.iter().filter(|x| **x == Segment::Text("\n(".into())).count(), 11);
+        assert!(s.contains(&Segment::Text("K".into())) && s.last() == Some(&Segment::Text("\nAnswer: (".into())));
+        assert!(rendered(&s).ends_with("\n(K) k10\nAnswer: ("));
+        assert_eq!(cerno_option_text(QuestionType::Score, 2, &DecisionOption { key: "2".into(), description: "high".into() }), "2: high");
+        assert_eq!(cerno_option_text(QuestionType::Noul, 1, &DecisionOption { key: "true".into(), description: String::new() }), "yes");
     }
 
     #[test]
