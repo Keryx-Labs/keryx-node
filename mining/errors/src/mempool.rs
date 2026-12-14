@@ -96,7 +96,7 @@ pub enum RuleError {
     #[error("request {0} already has the maximum number of pending AiResponses")]
     RejectAiResponsesSaturated(String),
 
-    #[error("the AiResponse for request {0} carries an inline body, but that is not a pending private request naming this responder")]
+    #[error("the AiResponse for request {0} was refused: the request is already closed, unknown, or not sealed to this responder")]
     RejectAiResponseBody(String),
 
     #[error("the AiResponse for request {0} is not awaited from its responder")]
