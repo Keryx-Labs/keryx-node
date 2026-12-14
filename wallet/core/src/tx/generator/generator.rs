@@ -370,6 +370,7 @@ impl Generator {
         abortable: Option<&Abortable>,
         max_transaction_mass: u64,
     ) -> Result<Self> {
+        let daa_score = settings.source_utxo_context.as_ref().and_then(|context| context.processor().current_daa_score());
         let GeneratorSettings {
             version,
             network_id,
@@ -389,7 +390,7 @@ impl Generator {
 
         let network_type = NetworkType::from(network_id);
         let network_params = NetworkParams::from(network_id);
-        let mass_calculator = MassCalculator::new(&network_id.into());
+        let mass_calculator = MassCalculator::new_at(&network_id.into(), daa_score);
 
         if ComputeCommit::version_expects_compute_budget_field(version) && compute_commit.compute_budget().is_none() {
             return Err(Error::custom(format!("transaction version {version} requires computeBudget commit")));

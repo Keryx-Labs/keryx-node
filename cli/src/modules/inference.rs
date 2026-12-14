@@ -5,7 +5,7 @@ use keryx_consensus_core::collateral::{
 use keryx_consensus_core::config::params::{
     DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
     GLM_5_3_FLASH_MODEL_ID, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
-    INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
+    inference_price_floor_h19, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
     QWEN3_5_9B_ABLITERATED_MODEL_ID, QWEN3_6_27B_MODEL_ID, QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
     safe_prompt_len, service_tiers,
 };
@@ -85,11 +85,11 @@ impl Inference {
             &[
                 ("inference providers [tier]", "List the responders eligible right now per tier, with the escrow key to seal requests to"),
                 (
-                    "inference send --tier <n> [--max-tokens N] [--reward KRX] [--fee KRX] [--wait SECS] <prompt | @file>",
+                    "inference send --tier <n> [--max-tokens N] [--rate USD] [--reward KRX] [--fee KRX] [--wait SECS] <prompt | @file>",
                     "Seal a prompt to the whole cohort of the tier and submit the AiRequest",
                 ),
                 (
-                    "inference decide --tier <n> [--type yesno|choice|score] [--state @<file>] [--reward KRX] [--fee KRX] [--wait SECS] <question> [| option[: description]]...",
+                    "inference decide --tier <n> [--type yesno|choice|score] [--state @<file>] [--rate USD] [--reward KRX] [--fee KRX] [--wait SECS] <question> [| option[: description]]...",
                     "Ask a decision model: yes/no without options, else one of the options",
                 ),
                 (
@@ -205,9 +205,20 @@ impl Inference {
         decision: Option<&DecisionRequest>,
     ) -> Result<()> {
         let params = Params::from(ctx.wallet().network_id()?);
-        let fee = options.fee.unwrap_or(MIN_AI_REQUEST_PRIORITY_FEE);
+        let h19 = params.h19_activation.is_active(daa);
+        let (floor_reward, floor_fee) = inference_price_floor_h19(&model_id, plain.len()).filter(|_| h19).unwrap_or((0, MIN_AI_REQUEST_PRIORITY_FEE));
+        // The floors are the price at 1 USD per KRX.
+        let at_rate = |sompi: u64| options.rate.map(|rate| ((sompi as f64 / rate).ceil() as u64).max(sompi));
+        let fee = match options.fee {
+            Some(fee) => fee,
+            None if h19 => at_rate(floor_fee).unwrap_or(floor_fee),
+            None => MIN_AI_REQUEST_PRIORITY_FEE,
+        };
         let reward = match options.reward {
             Some(r) => r,
+            None if h19 => at_rate(floor_reward)
+                .filter(|reward| *reward > 0)
+                .ok_or_else(|| Error::custom("pass the market rate with --rate <USD per KRX>, or --reward <KRX>"))?,
             None => {
                 let flat = params.private_inference_activation.is_active(daa);
                 let table = if params.h18_activation.is_active(daa) {
@@ -225,10 +236,10 @@ impl Inference {
                 if flat { base } else { base + (max_tokens as u64).div_ceil(64) * INFERENCE_REWARD_TOKEN_STEP }
             }
         };
-        if fee < MIN_AI_REQUEST_PRIORITY_FEE {
+        if fee < floor_fee {
             return Err(Error::custom(format!(
                 "--fee is below the network minimum of {} KRX",
-                sompi_to_kaspa_string(MIN_AI_REQUEST_PRIORITY_FEE)
+                sompi_to_kaspa_string(floor_fee)
             )));
         }
 
@@ -498,6 +509,8 @@ struct RequestOptions {
     max_tokens: Option<u32>,
     reward: Option<u64>,
     fee: Option<u64>,
+    /// Market rate, in USD per KRX, the default price is converted at.
+    rate: Option<f64>,
     wait: Option<u64>,
     kind: Option<String>,
     state: Option<String>,
@@ -510,7 +523,7 @@ impl RequestOptions {
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let name = arg.as_str();
-            if !matches!(name, "--to" | "--tier" | "--model" | "--max-tokens" | "--reward" | "--fee" | "--wait" | "--type" | "--state") {
+            if !matches!(name, "--to" | "--tier" | "--model" | "--max-tokens" | "--reward" | "--fee" | "--rate" | "--wait" | "--type" | "--state") {
                 options.words.push(arg.clone());
                 continue;
             }
@@ -527,6 +540,10 @@ impl RequestOptions {
                 }
                 "--reward" => options.reward = Some(try_parse_required_nonzero_kaspa_as_sompi_u64(Some(value))?),
                 "--fee" => options.fee = Some(try_parse_required_nonzero_kaspa_as_sompi_u64(Some(value))?),
+                "--rate" => {
+                    let rate = value.parse::<f64>().ok().filter(|r| r.is_finite() && *r > 0.0);
+                    options.rate = Some(rate.ok_or_else(|| Error::custom("--rate takes the price of one KRX in USD"))?)
+                }
                 "--wait" => options.wait = Some(number()?),
                 "--type" => options.kind = Some(value.clone()),
                 "--state" if value.starts_with('@') => options.state = Some(value.clone()),

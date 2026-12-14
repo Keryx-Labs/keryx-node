@@ -467,6 +467,31 @@ pub const INFERENCE_REWARD_MINIMUMS_H18: &[([u8; 32], u64)] = &[
     (KIMI_LINEAR_48B_MODEL_ID,         u64::MAX),
 ];
 
+/// Price of a request from `h19_activation`, in units of 1e-8 USD per 1 000 sealed prompt bytes
+/// (about 1 000 tokens). Read in sompi it is the network floor, the price at 1 USD per KRX.
+pub const INFERENCE_PRICES_H19: &[([u8; 32], u64)] = &[
+    (KEV_4B_MODEL_ID,              500),
+    (GLIDE_9B_MODEL_ID,            800),
+    (GEMMA_4_26B_A4B_MODEL_ID,   1_000),
+    (INKLING_2_MINI_MODEL_ID,    1_300),
+    (QWEN3_8_27B_TURBO_MODEL_ID, 1_600),
+    (LING_3_2_AIR_MODEL_ID,      1_900),
+    (GLM_5_3_FLASH_MODEL_ID,     2_200),
+    (DEEPSEEK_V4_1_FLASH_MODEL_ID, 2_500),
+];
+
+/// Sealed prompt bytes a request pays for, at least.
+pub const INFERENCE_PRICE_MIN_BYTES_H19: u64 = 1_000;
+
+/// `(inference_reward, priority_fee)` floors, in sompi, of a request to `model_id` whose prompt
+/// takes `sealed_len` bytes: nine tenths of the price to the responder, one tenth burned.
+pub fn inference_price_floor_h19(model_id: &[u8; 32], sealed_len: usize) -> Option<(u64, u64)> {
+    let (_, per_kilobyte) = INFERENCE_PRICES_H19.iter().find(|(id, _)| id == model_id)?;
+    let price = (per_kilobyte * (sealed_len as u64).max(INFERENCE_PRICE_MIN_BYTES_H19)).div_ceil(1_000);
+    let fee = price.div_ceil(10);
+    Some((price - fee, fee))
+}
+
 // --- Proof-of-Model possession (post-PoW). See POM_CONSENSUS_SPEC.md. ---
 
 /// Data-dependent 32 B reads per possession-walk attempt (the memory-hard work core).
@@ -4309,6 +4334,19 @@ mod pad_table_tests {
         let p = attn.prefix.unwrap();
         assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table), (1, 250, 251, TRACE_PREFIXES[0].as_ref().unwrap().table));
         assert!(trace_rules(0, true, true, false, false, Lineup::H18).unwrap().decision.is_none());
+    }
+
+    #[test]
+    fn h19_prices_follow_the_tier_and_the_size() {
+        assert_eq!(INFERENCE_PRICES_H19.iter().map(|(id, _)| *id).collect::<Vec<_>>(), POM_TIERS_H18.iter().map(|t| t.model_id).collect::<Vec<_>>());
+        assert!(INFERENCE_PRICES_H19.windows(2).all(|w| w[0].1 < w[1].1));
+        let floor = |model: &[u8; 32], len| inference_price_floor_h19(model, len);
+        assert_eq!(floor(&KEV_4B_MODEL_ID, 0), Some((450, 50)));
+        assert_eq!(floor(&KEV_4B_MODEL_ID, 1_000), Some((450, 50)));
+        assert_eq!(floor(&KEV_4B_MODEL_ID, 1_001), Some((450, 51)));
+        // 64 000 bytes on the top tier: 0.0016 USD, that is 160 000 sompi at 1 USD per KRX.
+        assert_eq!(floor(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 64_000), Some((144_000, 16_000)));
+        assert_eq!(floor(&QWEN3_8_27B_MODEL_ID, 1_000), None);
     }
 
     #[test]

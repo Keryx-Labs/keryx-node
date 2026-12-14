@@ -760,7 +760,7 @@ impl ConsensusApi for Consensus {
     }
 
     fn calculate_transaction_contextual_masses(&self, transaction: &MutableTransaction) -> Option<ContextualMasses> {
-        self.services.mass_calculator.calc_contextual_masses(&transaction.as_verifiable())
+        self.services.transaction_validator.contextual_masses(&transaction.as_verifiable(), self.get_virtual_daa_score())
     }
 
     fn get_stats(&self) -> ConsensusStats {

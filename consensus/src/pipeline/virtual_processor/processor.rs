@@ -2027,7 +2027,7 @@ impl VirtualStateProcessor {
         // Local admission policy over the same rules the block check enforces, evaluated at the
         // virtual score: no gate, and no way for it to reject a block a peer would accept.
         if self.model_cap_enforcement_activation.is_active(virtual_daa_score) {
-            check_ai_request_tx_payload_rules(&mutable_tx.tx, self.ai_reward_minimums(virtual_daa_score), self.ai_reward_token_step(virtual_daa_score), self.reward_routing_activation.is_active(virtual_daa_score))
+            check_ai_request_tx_payload_rules(&mutable_tx.tx, self.ai_reward_minimums(virtual_daa_score), self.ai_request_price(virtual_daa_score), self.reward_routing_activation.is_active(virtual_daa_score))
                 .map_err(|e| TxRuleError::AiRequestPayloadRule(e.to_string()))?;
         }
         // Same admission rules as the block check: signed (v2) AiResponses only after the

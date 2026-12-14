@@ -52,7 +52,7 @@ impl TransactionValidator {
         let total_out = Self::check_transaction_output_values(tx, total_in)?;
         let fee = total_in - total_out;
         if flags != TxValidationFlags::SkipMassCheck {
-            self.check_mass_commitment(tx)?;
+            self.check_mass_commitment(tx, block_daa_score)?;
         }
         Self::check_sequence_lock(tx, pov_daa_score)?;
 
@@ -145,9 +145,9 @@ impl TransactionValidator {
         Ok(total_out)
     }
 
-    fn check_mass_commitment(&self, tx: &impl VerifiableTransaction) -> TxResult<()> {
+    fn check_mass_commitment(&self, tx: &impl VerifiableTransaction, block_daa_score: u64) -> TxResult<()> {
         let calculated_contextual_mass =
-            self.mass_calculator.calc_contextual_masses(tx).ok_or(TxRuleError::MassIncomputable)?.storage_mass;
+            self.contextual_masses(tx, block_daa_score).ok_or(TxRuleError::MassIncomputable)?.storage_mass;
         let committed_contextual_mass = tx.tx().storage_mass();
         if committed_contextual_mass != calculated_contextual_mass {
             return Err(TxRuleError::WrongMass(calculated_contextual_mass, committed_contextual_mass));
@@ -405,6 +405,7 @@ mod tests {
             Default::default(),
             MassCalculator::new(0, 0, 0),
             ForkActivation::always(),
+            ForkActivation::never(),
             ForkActivation::never(),
             params.mass_per_sig_op,
         );

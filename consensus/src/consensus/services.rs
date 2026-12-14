@@ -157,6 +157,7 @@ impl ConsensusServices {
             mass_calculator.clone(),
             params.toccata_activation,
             params.zk_precompiles_activation,
+            params.h19_activation,
             params.mass_per_sig_op,
         );
 

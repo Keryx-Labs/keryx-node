@@ -27,6 +27,9 @@ pub(crate) const DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE: u64 = 100_000;
 /// deflationary pressure on every on-chain transaction.
 pub(crate) const MINIMUM_FLAT_TX_FEE_SOMPI: u64 = 30_000_000;
 
+/// [`MINIMUM_FLAT_TX_FEE_SOMPI`] from H19, which shares the Toccata score: 0.003 KRX.
+pub(crate) const MINIMUM_FLAT_TX_FEE_SOMPI_H19: u64 = 300_000;
+
 /// LEGACY_MINIMUM_RELAY_TRANSACTION_FEE specifies the minimum transaction fee for a transaction to be accepted to
 /// the mempool and relayed prior toccata activates. It is specified in sompi per 1kg (or 1000 grams) of transaction mass.
 /// It was 1 sompi per gram.

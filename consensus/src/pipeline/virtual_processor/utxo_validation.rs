@@ -37,7 +37,7 @@ use crate::model::stores::pruning::PruningStoreReader;
 use crate::model::stores::selected_chain::{DbSelectedChainStore, SelectedChainStoreReader};
 use crate::model::stores::windowed_production_prefix::WindowedProductionPrefixStoreReader;
 use keryx_consensus_core::coin_age::eff_balance_from_buckets;
-use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
+use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, inference_price_floor_h19, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
 use keryx_database::prelude::StoreResultExt;
 use keryx_consensus_core::{
     BlockHashMap, BlockHashSet, ChainPath, HashMapCustomHasher,
@@ -731,7 +731,7 @@ impl VirtualStateProcessor {
             // disqualification, are unchanged, so patched and unpatched nodes agree and no gate
             // is needed. (The complementary fix is upstream — keeping such a tx out of the
             // mempool so honest miners never include it and lose their block.)
-            check_ai_request_payload_rules_all(&txs, self.ai_reward_minimums(header.daa_score), self.ai_reward_token_step(header.daa_score), self.reward_routing_activation.is_active(header.daa_score))?;
+            check_ai_request_payload_rules_all(&txs, self.ai_reward_minimums(header.daa_score), self.ai_request_price(header.daa_score), self.reward_routing_activation.is_active(header.daa_score))?;
         }
 
         // Verify the first parent is the selected parent
@@ -775,7 +775,7 @@ impl VirtualStateProcessor {
 
         // Enforce AiRequest inference_reward minimums and fee coverage after activation.
         if self.model_cap_enforcement_activation.is_active(header.daa_score) {
-            check_ai_request_inference_rewards(&txs, &validated_transactions, self.ai_reward_minimums(header.daa_score), self.ai_reward_token_step(header.daa_score), self.reward_routing_activation.is_active(header.daa_score))?;
+            check_ai_request_inference_rewards(&txs, &validated_transactions, self.ai_reward_minimums(header.daa_score), self.ai_request_price(header.daa_score), self.reward_routing_activation.is_active(header.daa_score))?;
         }
 
         Ok(smt_build)
@@ -804,9 +804,15 @@ impl VirtualStateProcessor {
         }
     }
 
-    /// Per-64-token `inference_reward` surcharge in force at `daa_score`: none from H14 on.
-    pub(super) fn ai_reward_token_step(&self, daa_score: u64) -> u64 {
-        if self.private_inference_activation.is_active(daa_score) { 0 } else { INFERENCE_REWARD_TOKEN_STEP }
+    /// How the `inference_reward` and `priority_fee` floors of a request follow it at `daa_score`.
+    pub(super) fn ai_request_price(&self, daa_score: u64) -> RequestPrice {
+        if self.h19_activation.is_active(daa_score) {
+            RequestPrice::BySize
+        } else if self.private_inference_activation.is_active(daa_score) {
+            RequestPrice::PerStep(0)
+        } else {
+            RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP)
+        }
     }
 
     fn verify_header_pruning_point(
@@ -2073,8 +2079,7 @@ impl VirtualStateProcessor {
         // Calc the contextual storage mass
         let contextual_mass = self
             .transaction_validator
-            .mass_calculator
-            .calc_contextual_masses(&mutable_tx.as_verifiable())
+            .contextual_masses(&mutable_tx.as_verifiable(), pov_daa_score)
             .ok_or(TxRuleError::MassIncomputable)?;
 
         // Set the inner mass field
@@ -2391,6 +2396,20 @@ fn historical_anchor_override(outpoint: &TransactionOutpoint) -> Option<u64> {
         .map(|&(_, _, anchor)| anchor)
 }
 
+/// How the floors of a request follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RequestPrice {
+    /// The base of its model plus this surcharge per 64 requested tokens, and a flat fee.
+    PerStep(u64),
+    /// By its model and the size of its sealed prompt, from `h19_activation`.
+    BySize,
+}
+
+/// Bytes of the sealed prompt, the envelope around it not counted.
+fn sealed_prompt_len(prompt: &[u8]) -> usize {
+    super::service_bond::plaintext_prompt_len(prompt) as usize
+}
+
 /// The `AiRequest` rules that need nothing but the transaction itself: the per-model
 /// `inference_reward` floor (`base[model] + ceil(max_tokens / 64) * TOKEN_STEP`) and the
 /// `priority_fee` floor. Defined once and called from both the pre-UTXO fast path
@@ -2400,17 +2419,25 @@ fn check_ai_request_payload_rules(
     tx: &Transaction,
     req: &AiRequestPayload,
     minimums: &[([u8; 32], u64)],
-    token_step: u64,
+    price: RequestPrice,
 ) -> BlockProcessResult<()> {
-    if let Some(&(_, base_reward)) = minimums.iter().find(|(id, _)| *id == req.model_id) {
-        let token_surcharge = (req.max_tokens as u64).div_ceil(64) * token_step;
-        let effective_min = base_reward + token_surcharge;
+    let sized = (price == RequestPrice::BySize).then(|| inference_price_floor_h19(&req.model_id, sealed_prompt_len(&req.prompt))).flatten();
+    let reward_min = match (sized, price) {
+        (Some((reward, _)), _) => Some(reward),
+        (None, RequestPrice::PerStep(step)) => minimums
+            .iter()
+            .find(|(id, _)| *id == req.model_id)
+            .map(|(_, base)| base + (req.max_tokens as u64).div_ceil(64) * step),
+        (None, RequestPrice::BySize) => minimums.iter().find(|(id, _)| *id == req.model_id).map(|(_, base)| *base),
+    };
+    if let Some(effective_min) = reward_min {
         if req.inference_reward < effective_min {
             return Err(AiRequestInferenceRewardBelowMinimum(tx.id(), req.inference_reward, effective_min, hex::encode(req.model_id)));
         }
     }
-    if req.priority_fee < keryx_inference::MIN_AI_REQUEST_PRIORITY_FEE {
-        return Err(AiRequestPriorityFeeBelowMinimum(tx.id(), req.priority_fee, keryx_inference::MIN_AI_REQUEST_PRIORITY_FEE));
+    let fee_min = sized.map_or(keryx_inference::MIN_AI_REQUEST_PRIORITY_FEE, |(_, fee)| fee);
+    if req.priority_fee < fee_min {
+        return Err(AiRequestPriorityFeeBelowMinimum(tx.id(), req.priority_fee, fee_min));
     }
     Ok(())
 }
@@ -2453,11 +2480,11 @@ fn check_ai_request_escrow_output(tx: &Transaction, req: &AiRequestPayload, rout
 fn check_ai_request_payload_rules_all(
     txs: &[Transaction],
     minimums: &[([u8; 32], u64)],
-    token_step: u64,
+    price: RequestPrice,
     routed: bool,
 ) -> BlockProcessResult<()> {
     for tx in txs.iter().skip(1) {
-        check_ai_request_tx_payload_rules(tx, minimums, token_step, routed)?;
+        check_ai_request_tx_payload_rules(tx, minimums, price, routed)?;
     }
     Ok(())
 }
@@ -2468,14 +2495,14 @@ fn check_ai_request_payload_rules_all(
 pub(super) fn check_ai_request_tx_payload_rules(
     tx: &Transaction,
     minimums: &[([u8; 32], u64)],
-    token_step: u64,
+    price: RequestPrice,
     routed: bool,
 ) -> BlockProcessResult<()> {
     if !tx.is_ai_request() {
         return Ok(());
     }
     if let Some(req) = AiRequestPayload::deserialize(&tx.payload) {
-        check_ai_request_payload_rules(tx, &req, minimums, token_step)?;
+        check_ai_request_payload_rules(tx, &req, minimums, price)?;
         check_ai_request_escrow_output(tx, &req, routed)?;
     }
     Ok(())
@@ -2494,7 +2521,7 @@ fn check_ai_request_inference_rewards(
     txs: &[Transaction],
     validated: &[(keryx_consensus_core::tx::ValidatedTransaction<'_>, u32)],
     minimums: &[([u8; 32], u64)],
-    token_step: u64,
+    price: RequestPrice,
     routed: bool,
 ) -> BlockProcessResult<()> {
     let fee_map: std::collections::HashMap<TransactionId, u64> =
@@ -2506,7 +2533,7 @@ fn check_ai_request_inference_rewards(
         }
         if let Some(req) = AiRequestPayload::deserialize(&tx.payload) {
             // inference_reward and priority_fee minimums (shared with the pre-UTXO fast path).
-            check_ai_request_payload_rules(tx, &req, minimums, token_step)?;
+            check_ai_request_payload_rules(tx, &req, minimums, price)?;
             // The one rule that genuinely needs UTXO validation: the fee covers priority_fee
             // (inference_reward itself goes to the output[1] escrow, not to the fee).
             if let Some(&calculated_fee) = fee_map.get(&tx.id())
@@ -2746,7 +2773,7 @@ mod tests {
         let base = 400_000_000u64;
         let reward = routed_reward(base);
         let txs = vec![make_coinbase_no_caps(), ai_request_with_escrow(model_id, reward, reward, vault_script())];
-        assert!(check_ai_request_payload_rules_all(&txs, &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, true).is_ok());
+        assert!(check_ai_request_payload_rules_all(&txs, &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), true).is_ok());
     }
 
     /// The cutover is sharp in both directions: a client that keeps naming a miner past the gate
@@ -2758,7 +2785,7 @@ mod tests {
         let reward = routed_reward(base);
         let txs = vec![make_coinbase_no_caps(), ai_request_with_escrow(model_id, reward, reward, csv_p2pk_script())];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, true),
+            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), true),
             Err(AiRequestInvalidEscrowScript(_))
         ));
     }
@@ -2770,7 +2797,7 @@ mod tests {
         let reward = routed_reward(base);
         let txs = vec![make_coinbase_no_caps(), ai_request_with_escrow(model_id, reward, reward, vault_script())];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestInvalidEscrowScript(_))
         ));
     }
@@ -2785,7 +2812,7 @@ mod tests {
         let odd_version = ScriptPublicKey::new(1, keryx_inference::INFERENCE_VAULT_SCRIPT.to_vec().into());
         let txs = vec![make_coinbase_no_caps(), ai_request_with_escrow(model_id, reward, reward, odd_version)];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, true),
+            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), true),
             Err(AiRequestInvalidEscrowScript(_))
         ));
     }
@@ -2799,7 +2826,7 @@ mod tests {
         let reward = routed_reward(base);
         let txs = vec![make_coinbase_no_caps(), ai_request_with_escrow(model_id, reward, reward - 1, vault_script())];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, true),
+            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), true),
             Err(AiRequestEscrowBelowInferenceReward(_, _, _))
         ));
     }
@@ -2812,7 +2839,7 @@ mod tests {
         let outputs = vec![TransactionOutput::new(1, ScriptPublicKey::new(0, vec![].into()))];
         let tx = Transaction::new(0, vec![], outputs, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, req.serialize());
         assert!(matches!(
-            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, true),
+            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), true),
             Err(AiRequestMissingEscrowOutput(_))
         ));
     }
@@ -2824,7 +2851,7 @@ mod tests {
         let minimums = [(model_id, base)];
         let effective_min = base + 2 * INFERENCE_REWARD_TOKEN_STEP;
         let txs = vec![make_coinbase_no_caps(), ai_request_with_reward(model_id, effective_min)];
-        assert!(check_ai_request_payload_rules_all(&txs, &minimums, INFERENCE_REWARD_TOKEN_STEP, false).is_ok());
+        assert!(check_ai_request_payload_rules_all(&txs, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false).is_ok());
     }
 
     #[test]
@@ -2835,7 +2862,7 @@ mod tests {
         let effective_min = base + 2 * INFERENCE_REWARD_TOKEN_STEP;
         let txs = vec![make_coinbase_no_caps(), ai_request_with_reward(model_id, effective_min - 1)];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&txs, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))
         ));
     }
@@ -2849,7 +2876,7 @@ mod tests {
         let minimums = [(model_id, base)];
         let txs = vec![make_coinbase_no_caps(), ai_request_with_reward(model_id, base)];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&txs, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))
         ));
     }
@@ -2860,7 +2887,31 @@ mod tests {
     fn unknown_model_id_has_no_minimum() {
         let minimums = [([0x55u8; 32], 400_000_000u64)];
         let txs = vec![make_coinbase_no_caps(), ai_request_with_reward([0x66u8; 32], 1)];
-        assert!(check_ai_request_payload_rules_all(&txs, &minimums, INFERENCE_REWARD_TOKEN_STEP, false).is_ok());
+        assert!(check_ai_request_payload_rules_all(&txs, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false).is_ok());
+    }
+
+    #[test]
+    fn from_h19_a_request_is_priced_by_its_sealed_size() {
+        use keryx_consensus_core::config::params::{GEMMA_4_26B_A4B_MODEL_ID, INFERENCE_REWARD_MINIMUMS_H18, QWEN3_8_27B_MODEL_ID};
+        use keryx_inference::{escrow_pubkey_of, seal_request};
+        let keys: Vec<[u8; 32]> = (1..=20u8).map(|b| escrow_pubkey_of(&[b; 32]).unwrap()).collect();
+        let vault = ScriptPublicKey::new(0, keryx_inference::INFERENCE_VAULT_SCRIPT.to_vec().into());
+        let check = |model, reward, fee, len: usize, recipients: usize, price| {
+            let payload = seal_request(model, 64, reward, fee, &vec![b'p'; len], &keys[..recipients]).unwrap().0.serialize();
+            let outputs = vec![TransactionOutput::new(1, ScriptPublicKey::new(0, vec![].into())), TransactionOutput::new(reward, vault.clone())];
+            let tx = Transaction::new(0, vec![], outputs, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, payload);
+            check_ai_request_tx_payload_rules(&tx, INFERENCE_REWARD_MINIMUMS_H18, price, true)
+        };
+        let by_size = RequestPrice::BySize;
+        let (reward, fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_MODEL_ID, 50_000).unwrap();
+        assert_eq!((reward, fee), (45_000, 5_000));
+        for recipients in [1, 20] {
+            assert!(check(GEMMA_4_26B_A4B_MODEL_ID, reward, fee, 50_000, recipients, by_size).is_ok(), "the envelope is not charged");
+        }
+        assert!(matches!(check(GEMMA_4_26B_A4B_MODEL_ID, reward - 1, fee, 50_000, 1, by_size), Err(AiRequestInferenceRewardBelowMinimum(..))));
+        assert!(matches!(check(GEMMA_4_26B_A4B_MODEL_ID, reward, fee - 1, 50_000, 1, by_size), Err(AiRequestPriorityFeeBelowMinimum(..))));
+        assert!(check(GEMMA_4_26B_A4B_MODEL_ID, reward, fee, 50_000, 1, RequestPrice::PerStep(0)).is_err(), "before the gate");
+        assert!(check(QWEN3_8_27B_MODEL_ID, 1 << 50, 1 << 30, 10, 1, by_size).is_err(), "a retired model stays refused");
     }
 
     /// Rule moved forward on nectopower's review: a below-minimum `priority_fee` needs no UTXO
@@ -2875,7 +2926,7 @@ mod tests {
             vec![TransactionOutput::new(1, ScriptPublicKey::new(0, vec![].into())), TransactionOutput::new(reward, csv_p2pk_script())];
         let tx = Transaction::new(0, vec![], outputs, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, req.serialize());
         assert!(matches!(
-            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestPriorityFeeBelowMinimum(_, _, _))
         ));
     }
@@ -2895,13 +2946,13 @@ mod tests {
         ];
         let tx = Transaction::new(0, vec![], underfunded, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, req.serialize());
         assert!(matches!(
-            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestEscrowBelowInferenceReward(_, _, _))
         ));
 
         let tx = Transaction::new(0, vec![], vec![], 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, req.serialize());
         assert!(matches!(
-            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestMissingEscrowOutput(_))
         ));
     }
@@ -2915,16 +2966,16 @@ mod tests {
         let minimums = [(model_id, 400_000_000u64)];
         let underpaid = ai_request_with_reward(model_id, 400_000_000);
         assert!(matches!(
-            check_ai_request_tx_payload_rules(&underpaid, &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_tx_payload_rules(&underpaid, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))
         ));
 
         let ok = ai_request_with_reward(model_id, 400_000_000 + 2 * INFERENCE_REWARD_TOKEN_STEP);
-        assert!(check_ai_request_tx_payload_rules(&ok, &minimums, INFERENCE_REWARD_TOKEN_STEP, false).is_ok());
+        assert!(check_ai_request_tx_payload_rules(&ok, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false).is_ok());
 
         // A plain transaction carries no AiRequest payload and is none of this rule's business.
         let plain = Transaction::new(0, vec![], vec![], 0, subnets::SUBNETWORK_ID_NATIVE, 0, vec![]);
-        assert!(check_ai_request_tx_payload_rules(&plain, &minimums, INFERENCE_REWARD_TOKEN_STEP, false).is_ok());
+        assert!(check_ai_request_tx_payload_rules(&plain, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false).is_ok());
     }
 
     /// The fast path and the full check must reach the same verdict — that equivalence is the
@@ -2936,8 +2987,8 @@ mod tests {
         let minimums = [(model_id, base)];
         let bad = ai_request_with_reward(model_id, base);
         let txs = vec![make_coinbase_no_caps(), bad];
-        let fast = check_ai_request_payload_rules_all(&txs, &minimums, INFERENCE_REWARD_TOKEN_STEP, false);
-        let full = check_ai_request_inference_rewards(&txs, &[], &minimums, INFERENCE_REWARD_TOKEN_STEP, false);
+        let fast = check_ai_request_payload_rules_all(&txs, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false);
+        let full = check_ai_request_inference_rewards(&txs, &[], &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false);
         assert!(matches!(fast, Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))));
         assert!(matches!(full, Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))));
     }
@@ -2955,14 +3006,14 @@ mod tests {
             TransactionOutput::new(FLOOR, csv_p2pk_script()),
         ];
         let tx = Transaction::new(0, vec![], outputs, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, capped.serialize());
-        assert!(check_ai_request_tx_payload_rules(&tx, &minimums, 0, false).is_ok());
+        assert!(check_ai_request_tx_payload_rules(&tx, &minimums, RequestPrice::PerStep(0), false).is_ok());
         assert!(matches!(
-            check_ai_request_tx_payload_rules(&tx, &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_tx_payload_rules(&tx, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))
         ));
         let under = ai_request_with_reward(model_id, FLOOR - 1);
         assert!(matches!(
-            check_ai_request_tx_payload_rules(&under, &minimums, 0, false),
+            check_ai_request_tx_payload_rules(&under, &minimums, RequestPrice::PerStep(0), false),
             Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))
         ));
     }

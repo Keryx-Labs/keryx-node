@@ -2056,6 +2056,68 @@ async fn inference_transactions_survive_toccata_activation_test() {
     consensus.shutdown(wait_handles);
 }
 
+/// A request may lock a reward too small for an ordinary output from H19 on, not before.
+#[tokio::test]
+async fn a_tiny_inference_reward_fits_a_block_from_h19_test() {
+    use keryx_consensus_core::subnets::SUBNETWORK_ID_AI_REQUEST;
+    use keryx_inference::{AiRequestPayload, INFERENCE_VAULT_SCRIPT};
+    init_allocator_with_default_settings();
+    const ACTIVATION_DAA_SCORE: u64 = 8;
+    const REWARD: u64 = 450;
+    let config = ConfigBuilder::new(DEVNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| {
+            p.coinbase_maturity = 0;
+            p.reward_routing_activation = ForkActivation::always();
+            p.h19_activation = ForkActivation::new(ACTIVATION_DAA_SCORE);
+        })
+        .build();
+    let consensus = TestConsensus::new(&config);
+    let wait_handles = consensus.init();
+    let miner_data = MinerData::new(ScriptPublicKey::from_vec(0, vec![OpTrue]), vec![]);
+    let mut tip = config.genesis.hash;
+    let mut next_id = 1u64;
+    let mut funding = Vec::new();
+    while consensus.get_virtual_daa_score() < ACTIVATION_DAA_SCORE || funding.len() < 2 {
+        let block = consensus.build_utxo_valid_block_with_parents(next_id.into(), vec![tip], miner_data.clone(), vec![]);
+        let coinbase = &block.transactions[0];
+        if let Some(output) = coinbase.outputs.first()
+            && output.script_public_key == miner_data.script_public_key
+        {
+            funding.push((TransactionOutpoint::new(coinbase.id(), 0), output.value));
+        }
+        consensus.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap();
+        tip = next_id.into();
+        next_id += 1;
+
+        let Some(&(outpoint, value)) = funding.first().filter(|_| consensus.get_virtual_daa_score() >= 4) else { continue };
+        let active = consensus.get_virtual_daa_score() >= ACTIVATION_DAA_SCORE;
+        let payload = AiRequestPayload::new(keryx_consensus_core::config::params::KEV_4B_MODEL_ID, 0, REWARD, 50, b"prompt".to_vec()).serialize();
+        let outputs = vec![
+            TransactionOutput::new(value - REWARD - 50, ScriptPublicKey::from_vec(0, vec![OpTrue])),
+            TransactionOutput::new(REWARD, ScriptPublicKey::from_vec(0, INFERENCE_VAULT_SCRIPT.to_vec())),
+        ];
+        let input = TransactionInput::new(outpoint, vec![], 0, 0);
+        let mut request = MutableTransaction::from_tx(Transaction::new(0, vec![input], outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload));
+        let admitted = consensus.validate_mempool_transaction(&mut request, &TransactionValidationArgs::default());
+        assert_eq!(admitted.is_ok(), active, "{admitted:?}");
+        if !active {
+            continue;
+        }
+        let limit = config.params.block_mass_limits().get(consensus.get_virtual_daa_score()).storage;
+        assert!(request.tx.storage_mass() <= limit, "storage mass {}", request.tx.storage_mass());
+        let tx = request.tx.unwrap_or_clone();
+        let status = consensus.add_utxo_valid_block_with_parents(next_id.into(), vec![tip], vec![tx.clone()]).await;
+        assert!(matches!(status, Ok(BlockStatus::StatusUTXOValid)), "status = {:?}", status);
+        let accepting: Hash = (next_id + 1).into();
+        consensus.add_utxo_valid_block_with_parents(accepting, vec![next_id.into()], vec![]).await.unwrap();
+        let accepted = consensus.get_block_acceptance_data(accepting).unwrap();
+        assert!(accepted.iter().flat_map(|b| b.accepted_transactions.iter()).any(|a| a.transaction_id == tx.id()));
+        break;
+    }
+    consensus.shutdown(wait_handles);
+}
+
 #[tokio::test]
 async fn push_limit_activation_test() {
     keryx_core::log::try_init_logger("info");

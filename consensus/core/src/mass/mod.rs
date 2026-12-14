@@ -390,10 +390,19 @@ impl MassCalculator {
     ///
     /// Otherwise this function should never fail.
     pub fn calc_contextual_masses(&self, tx: &impl VerifiableTransaction) -> Option<ContextualMasses> {
+        self.calc_contextual_masses_of_outputs(tx, |_| true)
+    }
+
+    /// [`Self::calc_contextual_masses`] over the outputs `charged` keeps.
+    pub fn calc_contextual_masses_of_outputs(
+        &self,
+        tx: &impl VerifiableTransaction,
+        charged: impl Fn(&TransactionOutput) -> bool,
+    ) -> Option<ContextualMasses> {
         calc_storage_mass(
             tx.is_coinbase(),
             tx.populated_inputs().map(|(_, entry)| entry.into()),
-            tx.outputs().iter().map(|out| out.into()),
+            tx.outputs().iter().filter(|out| charged(out)).map(|out| out.into()),
             self.storage_mass_parameter,
         )
         .map(ContextualMasses::new)

@@ -33,6 +33,16 @@ const MINIMUM_RELAY_TRANSACTION_FEE_PER_GRAM: u64 = MINIMUM_RELAY_TRANSACTION_FE
 /// Must match MINIMUM_FLAT_TX_FEE_SOMPI in the mempool config.
 pub(crate) const MINIMUM_FLAT_FEE_SOMPI: u64 = 30_000_000;
 
+/// [`MINIMUM_FLAT_FEE_SOMPI`] from H19 (0.003 KRX).
+/// Must match MINIMUM_FLAT_TX_FEE_SOMPI_H19 in the mempool config.
+pub(crate) const MINIMUM_FLAT_FEE_SOMPI_H19: u64 = 300_000;
+
+/// Returns the flat fee floor at `daa_score`. An unknown score yields the higher one, which is
+/// valid in both eras.
+pub fn minimum_flat_fee(params: &Params, daa_score: Option<u64>) -> u64 {
+    if params.toccata_activation.is_active(daa_score.unwrap_or(0)) { MINIMUM_FLAT_FEE_SOMPI_H19 } else { MINIMUM_FLAT_FEE_SOMPI }
+}
+
 /// Maximum mass of a standard transaction before the Toccata activation. Must match
 /// MAXIMUM_STANDARD_TRANSACTION_MASS_PRE_TOCCATA in the mempool.
 pub const MAXIMUM_STANDARD_TRANSACTION_MASS: u64 = 100_000;
@@ -52,15 +62,15 @@ pub fn maximum_standard_transaction_mass(params: &Params, daa_score: Option<u64>
 
 /// minimum_required_transaction_relay_fee returns the minimum transaction fee required
 /// for a transaction with the passed mass to be accepted into the mempool and relayed.
-pub fn calc_minimum_required_transaction_relay_fee(mass: u64) -> u64 {
+pub fn calc_minimum_required_transaction_relay_fee(mass: u64, flat_fee: u64) -> u64 {
     let mut minimum_fee = mass * MINIMUM_RELAY_TRANSACTION_FEE_PER_GRAM;
 
     if minimum_fee == 0 {
         minimum_fee = MINIMUM_RELAY_TRANSACTION_FEE_PER_KG;
     }
 
-    // Enforce flat minimum regardless of mass (must match mempool MINIMUM_FLAT_TX_FEE_SOMPI).
-    minimum_fee = minimum_fee.max(MINIMUM_FLAT_FEE_SOMPI);
+    // Enforce flat minimum regardless of mass (see `minimum_flat_fee`).
+    minimum_fee = minimum_fee.max(flat_fee);
 
     // Set the minimum fee to the maximum possible value if the calculated
     // fee is not in the valid range for monetary amounts.
@@ -147,11 +157,18 @@ pub struct MassCalculator {
     mass_per_script_pub_key_byte: u64,
     storage_mass_parameter: u64,
     mempool_mass_cofactors: MassCofactors,
+    flat_fee: u64,
 }
 
 impl MassCalculator {
     pub fn new(consensus_params: &Params) -> Self {
+        Self::new_at(consensus_params, None)
+    }
+
+    /// A calculator for the fee rules at `daa_score`.
+    pub fn new_at(consensus_params: &Params, daa_score: Option<u64>) -> Self {
         Self {
+            flat_fee: minimum_flat_fee(consensus_params, daa_score),
             compute_mass_per_byte: consensus_params.mass_per_tx_byte,
             mass_per_script_pub_key_byte: consensus_params.mass_per_script_pub_key_byte,
             storage_mass_parameter: consensus_params.storage_mass_parameter,
@@ -218,7 +235,7 @@ impl MassCalculator {
     }
 
     pub fn calc_minimum_transaction_fee_from_mass(&self, mass: u64) -> u64 {
-        calc_minimum_required_transaction_relay_fee(mass)
+        calc_minimum_required_transaction_relay_fee(mass, self.flat_fee)
     }
 
     pub fn calc_standard_mass(&self, masses: &Mass) -> u64 {
@@ -317,6 +334,11 @@ mod tests {
         assert_eq!(maximum_standard_transaction_mass(&params, None), 100_000);
         assert_eq!(maximum_standard_transaction_mass(&params, Some(999)), 100_000);
         assert_eq!(maximum_standard_transaction_mass(&params, Some(1_000)), 500_000);
+        assert_eq!(minimum_flat_fee(&params, None), 30_000_000);
+        assert_eq!(minimum_flat_fee(&params, Some(999)), 30_000_000);
+        assert_eq!(minimum_flat_fee(&params, Some(1_000)), 300_000);
+        assert_eq!(MassCalculator::new_at(&params, Some(1_000)).calc_minimum_transaction_fee_from_mass(2_000), 300_000);
+        assert_eq!(MassCalculator::new(&params).calc_minimum_transaction_fee_from_mass(2_000), 30_000_000);
         params.toccata_activation = ForkActivation::never();
         assert_eq!(maximum_standard_transaction_mass(&params, Some(u64::MAX - 1)), 100_000);
         params.toccata_activation = ForkActivation::always();

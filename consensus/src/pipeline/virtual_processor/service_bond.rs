@@ -1816,7 +1816,7 @@ fn is_paid_by(tx: &Transaction, spent: &UtxoCollection, key: &Hash) -> bool {
 }
 
 /// Plaintext length of a request prompt: the sealed length without the envelope, else the bytes.
-fn plaintext_prompt_len(prompt: &[u8]) -> u32 {
+pub(super) fn plaintext_prompt_len(prompt: &[u8]) -> u32 {
     match PrivateRequestEnvelope::parse(prompt) {
         Ok(envelope) => envelope.ciphertext.len().saturating_sub(PRIVATE_TAG_LEN) as u32,
         Err(_) => prompt.len().min(u32::MAX as usize) as u32,

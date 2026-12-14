@@ -1,6 +1,6 @@
 use crate::mempool::{
     Mempool,
-    config::{LEGACY_MINIMUM_RELAY_TRANSACTION_FEE, MINIMUM_FLAT_TX_FEE_SOMPI},
+    config::{LEGACY_MINIMUM_RELAY_TRANSACTION_FEE, MINIMUM_FLAT_TX_FEE_SOMPI, MINIMUM_FLAT_TX_FEE_SOMPI_H19},
     errors::{NonStandardError, NonStandardResult},
     tx::Priority,
 };
@@ -166,6 +166,11 @@ impl Mempool {
             return Ok(());
         }
 
+        // From H19, which shares the Toccata score, the consensus floors price a request by its size.
+        if transaction.tx.is_ai_request() && self.toccata_activation.is_active(virtual_daa_score) {
+            return Ok(());
+        }
+
         // Minimum relay fee applies to normalized non-contextual mass so block-space usage has a
         // minimum cost, whether dominated by compute or by transient byte footprint.
         // Storage mass does not require an additional relay-fee floor here since storage growth is
@@ -187,7 +192,9 @@ impl Mempool {
         } else {
             (masses.compute_mass.max(normalized_transient_mass), self.config.minimum_relay_transaction_fee)
         };
-        let minimum_fee = self.minimum_required_transaction_relay_fee(fee_mass, relay_fee);
+        let flat_fee =
+            if self.toccata_activation.is_active(virtual_daa_score) { MINIMUM_FLAT_TX_FEE_SOMPI_H19 } else { MINIMUM_FLAT_TX_FEE_SOMPI };
+        let minimum_fee = self.minimum_required_transaction_relay_fee(fee_mass, relay_fee, flat_fee);
 
         let fee = transaction.calculated_fee.unwrap();
         if fee < minimum_fee {
@@ -204,7 +211,7 @@ impl Mempool {
 
     /// minimum_required_transaction_relay_fee returns the minimum transaction fee required
     /// for a transaction with the passed mass to be accepted into the mempool and relayed.
-    fn minimum_required_transaction_relay_fee(&self, mass: u64, minimum_relay_transaction_fee: u64) -> u64 {
+    fn minimum_required_transaction_relay_fee(&self, mass: u64, minimum_relay_transaction_fee: u64, flat_fee: u64) -> u64 {
         // Calculate the minimum fee for a transaction to be allowed into the
         // mempool and relayed by scaling the base fee. MinimumRelayTransactionFee is in
         // sompi/kg so multiply by mass (which is in grams) and divide by 1000 to get
@@ -214,8 +221,8 @@ impl Mempool {
             minimum_fee = minimum_relay_transaction_fee;
         }
 
-        // Enforce flat minimum regardless of mass (0.3 KRX — deflationary floor).
-        minimum_fee = minimum_fee.max(MINIMUM_FLAT_TX_FEE_SOMPI);
+        // Enforce flat minimum regardless of mass.
+        minimum_fee = minimum_fee.max(flat_fee);
 
         // Set the minimum fee to the maximum possible value if the calculated
         // fee is not in the valid range for monetary amounts.
@@ -302,7 +309,7 @@ mod tests {
                 let counters = Arc::new(MiningCounters::default());
                 let mempool = Mempool::new(Arc::new(config), params.toccata_activation, counters);
 
-                let got = mempool.minimum_required_transaction_relay_fee(test.size, minimum_relay_transaction_fee);
+                let got = mempool.minimum_required_transaction_relay_fee(test.size, minimum_relay_transaction_fee, MINIMUM_FLAT_TX_FEE_SOMPI);
                 let want = test.want.max(MINIMUM_FLAT_TX_FEE_SOMPI);
                 if got != want {
                     println!("test_calc_min_required_tx_relay_fee test '{}' failed: got {}, want {}", test.name, got, want);
@@ -595,6 +602,14 @@ mod tests {
         let mtx = new_mtx(script_public_key.clone(), masses, legacy_minimum_fee);
 
         assert_eq!(mempool.check_transaction_standard_in_context(&mtx, Priority::Low, toccata_daa_activation - 1), Ok(()));
+
+        // A simple transfer pays the lower flat minimum from H19 on.
+        let small = NonContextualMasses::new(2_000, 4_000);
+        let transfer = |fee| new_mtx(script_public_key.clone(), small, fee);
+        let check = |fee, daa| mempool.check_transaction_standard_in_context(&transfer(fee), Priority::Low, daa).is_ok();
+        assert!(!check(MINIMUM_FLAT_TX_FEE_SOMPI_H19, toccata_daa_activation - 1));
+        assert!(check(MINIMUM_FLAT_TX_FEE_SOMPI_H19, toccata_daa_activation));
+        assert!(!check(MINIMUM_FLAT_TX_FEE_SOMPI_H19 - 1, toccata_daa_activation));
 
         assert_eq!(
             mempool.check_transaction_standard_in_context(
