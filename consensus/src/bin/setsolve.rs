@@ -89,10 +89,10 @@ fn main() {
         }
 
         let entry = match bincode::deserialize::<UtxoEntryL>(&v) {
-            Ok(e) => UtxoEntry::new_aged(e.amount, e.script_public_key, e.block_daa_score, e.is_coinbase, e.effective_daa),
+            Ok(e) => UtxoEntry::new_aged(e.amount, e.script_public_key, e.block_daa_score, e.is_coinbase, e.effective_daa, None),
             Err(_) => {
                 let e: UtxoEntryPreH4L = bincode::deserialize(&v).unwrap();
-                UtxoEntry::new_aged(e.amount, e.script_public_key, e.block_daa_score, e.is_coinbase, e.block_daa_score)
+                UtxoEntry::new_aged(e.amount, e.script_public_key, e.block_daa_score, e.is_coinbase, e.block_daa_score, None)
             }
         };
 
@@ -148,7 +148,7 @@ fn main() {
             }
             let hyp = e.effective_daa.wrapping_add_signed(delta);
             let mut m = base.clone();
-            let e2 = UtxoEntry::new_aged(e.amount, e.script_public_key.clone(), e.block_daa_score, e.is_coinbase, hyp);
+            let e2 = UtxoEntry::new_aged(e.amount, e.script_public_key.clone(), e.block_daa_score, e.is_coinbase, hyp, None);
             m.add_utxo(op, &e2, activation);
             if format!("{}", m.finalize()) == target_hex {
                 println!("HIT: {}:{} anchor {} -> {} (delta {delta}) reaches the target commitment", op.transaction_id, op.index, e.effective_daa, hyp);
@@ -180,11 +180,11 @@ fn main() {
                     continue;
                 }
                 let mut m = mh.clone();
-                let e_add = UtxoEntry::new_aged(g_amount, g_spk.clone(), g_daa, false, a);
+                let e_add = UtxoEntry::new_aged(g_amount, g_spk.clone(), g_daa, false, a, None);
                 m.add_utxo(&g_op, &e_add, activation);
                 {
                     let mut w = m.remove_element_builder();
-                    let e_rem = UtxoEntry::new_aged(g_amount, g_spk.clone(), g_daa, false, b);
+                    let e_rem = UtxoEntry::new_aged(g_amount, g_spk.clone(), g_daa, false, b, None);
                     write_utxo_replica(&mut w, &e_rem, &g_op, activation);
                     w.finalize();
                 }

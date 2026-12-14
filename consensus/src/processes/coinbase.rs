@@ -293,6 +293,7 @@ pub struct CoinbaseManager {
     /// Escrow-delegation verification cache: certs are static per miner, so the schnorr verify
     /// runs once per (payout SPK, escrow key, sig) triple. Shared across manager clones.
     delegation_cache: std::sync::Arc<parking_lot::RwLock<std::collections::HashMap<keryx_hashes::Hash, bool>>>,
+    toccata_activation: ForkActivation,
 }
 
 /// Struct used to streamline payload parsing
@@ -321,6 +322,7 @@ impl CoinbaseManager {
         pre_emission_base_subsidy: u64,
         bps: u64,
         pom_v3_activation: ForkActivation,
+        toccata_activation: ForkActivation,
     ) -> Self {
         let emission_schedule = build_emission_schedule(bps);
         let tail_emission_per_block = KRX_TAIL_EMISSION_PER_SECOND.div_ceil(bps);
@@ -345,6 +347,7 @@ impl CoinbaseManager {
             burn_script_public_key,
             pom_v3_activation,
             delegation_cache: Default::default(),
+            toccata_activation,
         }
     }
 
@@ -535,8 +538,11 @@ impl CoinbaseManager {
         let subsidy = self.calc_block_subsidy(daa_score);
         let payload = self.serialize_coinbase_payload(&CoinbaseData { blue_score: ghostdag_data.blue_score, subsidy, miner_data })?;
 
+        let tx_version =
+            if self.toccata_activation.is_active(daa_score) { constants::TX_VERSION_TOCCATA } else { constants::TX_VERSION };
+
         Ok(CoinbaseTransactionTemplate {
-            tx: Transaction::new(constants::TX_VERSION, vec![], outputs, 0, subnets::SUBNETWORK_ID_COINBASE, 0, payload),
+            tx: Transaction::new(tx_version, vec![], outputs, 0, subnets::SUBNETWORK_ID_COINBASE, 0, payload),
             has_red_reward: red_subsidy > 0 || red_fees > 0,
             red_reward_output_index,
             tier_reserve_after: reserve.map(|fold| fold.after),
@@ -787,6 +793,7 @@ mod tests {
             params.pre_deflationary_phase_base_subsidy,
             params.bps_history().after(),
             params.pom_v3_activation,
+            params.toccata_activation,
         )
     }
 
@@ -1363,6 +1370,38 @@ mod tests {
         assert_eq!(data2, deserialized_data);
     }
 
+    #[test]
+    fn expected_coinbase_transaction_selects_version_by_toccata_activation() {
+        let cbm = CoinbaseManager::new(
+            MAINNET_PARAMS.coinbase_payload_script_public_key_max_len,
+            MAINNET_PARAMS.max_coinbase_payload_len,
+            MAINNET_PARAMS.deflationary_phase_daa_score,
+            MAINNET_PARAMS.pre_deflationary_phase_base_subsidy,
+            MAINNET_PARAMS.bps_history().after(),
+            ForkActivation::never(),
+            ForkActivation::new(100),
+        );
+        let version = |daa_score| {
+            cbm.expected_coinbase_transaction(
+                daa_score,
+                MinerData::new(ScriptPublicKey::from_vec(0, vec![1, 2, 3]), vec![4, 5, 6]),
+                &GhostdagData::default(),
+                &Default::default(),
+                &Default::default(),
+                &BlockHashMap::new(),
+                &BlockHashMap::new(),
+                None,
+                &BlockHashSet::new(),
+                &[],
+            )
+            .unwrap()
+            .tx
+            .version
+        };
+        assert_eq!(version(99), constants::TX_VERSION);
+        assert_eq!(version(100), constants::TX_VERSION_TOCCATA);
+    }
+
     /// A `GhostdagData` with one blue (selected parent) and one DAA-red block in the mergeset.
     fn ghostdag_with_red(blue: Hash, red: Hash) -> GhostdagData {
         GhostdagData::new(
@@ -1394,6 +1433,7 @@ mod tests {
                 MAINNET_PARAMS.pre_deflationary_phase_base_subsidy,
                 MAINNET_PARAMS.bps_history().after(),
                 gate,
+                ForkActivation::never(),
             );
             let mut mergeset_rewards = BlockHashMap::new();
             // Blue with no subsidy (isolate the red), red with subsidy + fees.

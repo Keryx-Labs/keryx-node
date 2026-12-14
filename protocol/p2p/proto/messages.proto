@@ -61,6 +61,10 @@ message KaspadMessage {
     DoneServiceLedgerSnapshotChunksMessage doneServiceLedgerSnapshotChunks = 63;
     ProductionIndexSnapshotChunkMessage productionIndexSnapshotChunk = 64;
     DoneProductionIndexSnapshotChunksMessage doneProductionIndexSnapshotChunks = 65;
+    RequestPruningPointSmtStateMessage requestPruningPointSmtState = 66;
+    SmtMetadataMessage smtMetadata = 67;
+    SmtLaneChunkMessage smtLaneChunk = 68;
+    RequestNextPruningPointSmtChunkMessage requestNextPruningPointSmtChunk = 69;
   }
 }
 

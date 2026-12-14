@@ -47,12 +47,16 @@ impl MuHashExtensions for MuHash {
         }
         for (i, output) in tx.outputs().iter().enumerate() {
             let outpoint = TransactionOutpoint::new(tx_id, i as u32);
-            let entry = match &anchors {
-                Some(anchors) => {
-                    UtxoEntry::new_aged(output.value, output.script_public_key.clone(), block_daa_score, tx.is_coinbase(), anchors[i])
-                }
-                None => UtxoEntry::new(output.value, output.script_public_key.clone(), block_daa_score, tx.is_coinbase()),
-            };
+            let covenant_id = output.covenant.map(|info| info.covenant_id);
+            let effective_daa = anchors.as_ref().map_or(block_daa_score, |anchors| anchors[i]);
+            let entry = UtxoEntry::new_aged(
+                output.value,
+                output.script_public_key.clone(),
+                block_daa_score,
+                tx.is_coinbase(),
+                effective_daa,
+                covenant_id,
+            );
             self.add_utxo(&outpoint, &entry, coin_age_activation);
         }
     }
@@ -128,5 +132,8 @@ fn write_utxo(writer: &mut impl HasherBase, entry: &UtxoEntry, outpoint: &Transa
     // and removal always hashes exactly like the addition did (see the trait doc).
     if coin_age_activation.is_active(entry.block_daa_score) {
         writer.update(entry.effective_daa.to_le_bytes());
+    }
+    if let Some(covenant_id) = entry.covenant_id {
+        writer.update(covenant_id);
     }
 }

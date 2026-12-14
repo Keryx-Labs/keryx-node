@@ -250,7 +250,7 @@ impl Inference {
             TransactionOutput::new(reward, ScriptPublicKey::new(0, INFERENCE_VAULT_SCRIPT.to_vec().into())),
         ];
         let entries: Vec<UtxoEntry> =
-            selected.iter().map(|u| UtxoEntry::new(u.amount, u.script_public_key.clone(), u.block_daa_score, u.is_coinbase)).collect();
+            selected.iter().map(|u| UtxoEntry::new(u.amount, u.script_public_key.clone(), u.block_daa_score, u.is_coinbase, u.covenant_id)).collect();
         let tx = Transaction::new_non_finalized(TX_VERSION, inputs, outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.serialize());
 
         let keys = self.private_keys_for(ctx, &account, &addresses).await?;

@@ -2,11 +2,12 @@ use crate::result::Result;
 use keryx_consensus_core::hashing::sighash::{SigHashReusedValuesUnsync, calc_schnorr_signature_hash};
 use keryx_consensus_core::hashing::sighash_type::SIG_HASH_ALL;
 use keryx_consensus_core::tx;
+use keryx_consensus_core::tx::ComputeCommit;
 
 pub fn script_hashes(mut mutable_tx: tx::SignableTransaction) -> Result<Vec<keryx_hashes::Hash>> {
     let mut list = vec![];
     for i in 0..mutable_tx.tx.inputs.len() {
-        mutable_tx.tx.inputs[i].sig_op_count = 1;
+        mutable_tx.tx.inputs[i].compute_commit = ComputeCommit::SigopCount(1.into());
     }
 
     let reused_values = SigHashReusedValuesUnsync::new();

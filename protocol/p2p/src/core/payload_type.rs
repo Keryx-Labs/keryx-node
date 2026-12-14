@@ -55,6 +55,10 @@ pub enum KaspadMessagePayloadType {
     DoneServiceLedgerSnapshotChunks,
     ProductionIndexSnapshotChunk,
     DoneProductionIndexSnapshotChunks,
+    RequestPruningPointSmtState,
+    SmtMetadata,
+    SmtLaneChunk,
+    RequestNextPruningPointSmtChunk,
 }
 
 impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
@@ -118,6 +122,10 @@ impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
             KaspadMessagePayload::DoneServiceLedgerSnapshotChunks(_) => KaspadMessagePayloadType::DoneServiceLedgerSnapshotChunks,
             KaspadMessagePayload::ProductionIndexSnapshotChunk(_) => KaspadMessagePayloadType::ProductionIndexSnapshotChunk,
             KaspadMessagePayload::DoneProductionIndexSnapshotChunks(_) => KaspadMessagePayloadType::DoneProductionIndexSnapshotChunks,
+            KaspadMessagePayload::RequestPruningPointSmtState(_) => KaspadMessagePayloadType::RequestPruningPointSmtState,
+            KaspadMessagePayload::SmtMetadata(_) => KaspadMessagePayloadType::SmtMetadata,
+            KaspadMessagePayload::SmtLaneChunk(_) => KaspadMessagePayloadType::SmtLaneChunk,
+            KaspadMessagePayload::RequestNextPruningPointSmtChunk(_) => KaspadMessagePayloadType::RequestNextPruningPointSmtChunk,
         }
     }
 }

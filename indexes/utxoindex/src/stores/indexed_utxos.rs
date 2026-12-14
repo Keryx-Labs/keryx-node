@@ -310,10 +310,10 @@ mod tests {
         let mut target_collection = CompactUtxoCollection::new();
         for i in 0..257u32 {
             target_collection
-                .insert(TransactionOutpoint::new(Hash::from_u64_word(i as u64 + 1), i), CompactUtxoEntry::new(i as u64 * 7 + 1, i as u64, i % 2 == 0));
+                .insert(TransactionOutpoint::new(Hash::from_u64_word(i as u64 + 1), i), CompactUtxoEntry::new(i as u64 * 7 + 1, i as u64, i % 2 == 0, None));
         }
         let mut neighbor_collection = CompactUtxoCollection::new();
-        neighbor_collection.insert(TransactionOutpoint::new(Hash::from_u64_word(9999), 0), CompactUtxoEntry::new(42, 0, false));
+        neighbor_collection.insert(TransactionOutpoint::new(Hash::from_u64_word(9999), 0), CompactUtxoEntry::new(42, 0, false, None));
         let mut to_add = UtxoSetByScriptPublicKey::new();
         to_add.insert(target.clone(), target_collection.clone());
         to_add.insert(neighbor.clone(), neighbor_collection);

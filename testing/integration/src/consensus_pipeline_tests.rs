@@ -1,7 +1,7 @@
 use futures_util::future::try_join_all;
 use keryx_alloc::init_allocator_with_default_settings;
 use keryx_consensus::{
-    config::ConfigBuilder, consensus::test_consensus::TestConsensus, params::MAINNET_PARAMS,
+    config::ConfigBuilder, consensus::test_consensus::TestConsensus, params::{ForkActivation, MAINNET_PARAMS},
     processes::reachability::tests::StoreValidationExtensions,
 };
 use keryx_consensus_core::{api::ConsensusApi, blockhash};
@@ -87,7 +87,14 @@ async fn test_concurrent_pipeline_random() {
     let poi = Poisson::new((bps * delay) as f64).unwrap();
     let mut thread_rng = rand::thread_rng();
 
-    let config = ConfigBuilder::new(MAINNET_PARAMS).skip_proof_of_work().edit_consensus_params(|p| p.genesis.hash = genesis).build();
+    let config = ConfigBuilder::new(MAINNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| {
+            p.genesis.hash = genesis;
+            // Every block here is UTXO-invalid, so the sink search must walk back to genesis.
+            p.pom_activation = ForkActivation::always();
+        })
+        .build();
     let consensus = TestConsensus::new(&config);
     let wait_handles = consensus.init();
 

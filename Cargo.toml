@@ -16,6 +16,8 @@ members = [
     "consensus/client",
     "consensus/notify",
     "consensus/pow",
+    "consensus/seq-commit",
+    "consensus/smt-store",
     "consensus/wasm",
     "keryxd",
     "simpa",
@@ -26,6 +28,7 @@ members = [
     "crypto/muhash",
     "crypto/addresses",
     "crypto/merkle",
+    "crypto/smt",
     "notify",
     "indexes/core",
     "indexes/processor",
@@ -53,11 +56,14 @@ members = [
     "components/consensusmanager",
     "bridge",
     "database",
+    "database/rocknroll",
     "crypto/txscript",
     "crypto/txscript/errors",
     "testing/integration",
     "utils",
     "utils/tower",
+    "system-info",
+    "build-info",
     "rothschild",
     "metrics/core",
     "metrics/perf_monitor",
@@ -67,7 +73,7 @@ members = [
 ]
 
 [workspace.package]
-rust-version = "1.88.0"
+rust-version = "1.91.0"
 version = "1.6.9"
 authors = ["Keryx developers"]
 license = "ISC"
@@ -103,7 +109,7 @@ keryx-database = { version = "1.1.0", path = "database" }
 keryx-grpc-client = { version = "1.1.0", path = "rpc/grpc/client" }
 keryx-grpc-core = { version = "1.1.0", path = "rpc/grpc/core" }
 keryx-grpc-server = { version = "1.1.0", path = "rpc/grpc/server" }
-keryx-hashes = { version = "1.1.0", path = "crypto/hashes" }
+keryx-hashes = { version = "1.1.0", path = "crypto/hashes", default-features = false }
 keryx-index-core = { version = "1.1.0", path = "indexes/core" }
 keryx-index-processor = { version = "1.1.0", path = "indexes/processor" }
 keryx-math = { version = "1.1.0", path = "math" }
@@ -123,7 +129,7 @@ keryx-rpc-macros = { version = "1.1.0", path = "rpc/macros" }
 keryx-rpc-service = { version = "1.1.0", path = "rpc/service" }
 keryx-txscript = { version = "1.1.0", path = "crypto/txscript" }
 keryx-txscript-errors = { version = "1.1.0", path = "crypto/txscript/errors" }
-keryx-utils = { version = "1.1.0", path = "utils" }
+keryx-utils = { version = "1.1.0", path = "utils", default-features = false }
 keryx-utils-tower = { version = "1.1.0", path = "utils/tower" }
 keryx-utxoindex = { version = "1.1.0", path = "indexes/utxoindex" }
 keryx-wallet = { version = "1.1.0", path = "wallet/native" }
@@ -143,23 +149,30 @@ keryxd = { version = "1.1.0", path = "keryxd" }
 keryx-alloc = { version = "1.1.0", path = "utils/alloc" }
 keryx-inference = { version = "1.1.0", path = "inference" }
 keryx-verifiable-inference = { version = "1.1.0", path = "verifiable-inference" }
+keryx-smt = { version = "1.1.0", path = "crypto/smt", default-features = false }
+keryx-smt-store = { version = "1.1.0", path = "consensus/smt-store" }
+keryx-seq-commit = { version = "1.1.0", path = "consensus/seq-commit" }
+keryx-system-info = { version = "1.1.0", path = "system-info" }
+keryx-build-info = { version = "1.1.0", path = "build-info" }
 
 # external
 aes = "0.8.3"
 ahash = "0.8.6"
 arc-swap = "1.6.0"
 argon2 = "0.5.2"
-async-channel = "2.0.0"
-async-std = { version = "1.12.0", features = ['attributes'] }
+async-channel = { version = "2.0.0", default-features = false }
+async-lock = { version = "3.4.2" }
 async-stream = "0.3.5"
 async-trait = "0.1.88"
 base64 = "0.22.1"
 bincode = { version = "1.3.3", default-features = false }
 bitflags = "2.9.4"
-blake2b_simd = "1.0.2"
-borsh = { version = "1.5.1", features = ["derive", "rc"] }
+blake2b_simd = { version = "1.0.2", default-features = false }
+blake3 = { version = "1.8.3", default-features = false }
+borsh = { version = "1.5.1", features = ["derive", "rc"], default-features = false }
 bs58 = { version = "0.5.0", features = ["check"], default-features = false }
 bytes = "1.7.1"
+bytemuck = "1.24.0"
 cc = "1.0.83"
 cfb-mode = "0.8.2"
 cfg-if = "1.0.0"
@@ -171,7 +184,6 @@ crossbeam-channel = "0.5.8"
 ctrlc = "3.4.1"
 crypto_box = { version = "0.9.1", features = ["chacha20"] }
 dashmap = "6.0.1"
-derivative = "2.2.0"
 derive_builder = "0.20.0"
 derive_more = "0.99.17"
 # derive_more = { version = "1.0.0", features = ["full"] }
@@ -183,7 +195,7 @@ duration-string = "0.4.0"
 enum-primitive-derive = "0.3.0"
 event-listener = "2.5.3" # TODO "3.0.1"
 evpkdf = "0.2.0"
-faster-hex = "0.9.0"
+faster-hex = { version = "0.9.0", default-features = false }
 fixedstr = { version = "0.5.4", features = ["serde"] }
 flate2 = "1.0.28"
 futures = { version = "0.3.29" }
@@ -200,30 +212,29 @@ hmac = { version = "0.12.1", default-features = false }
 home = "0.5.5"
 http-body = "1.0.1"
 http-body-util = "0.1.2"
-igd-next = { version = "0.14.2", features = ["aio_tokio"] }
+igd-next = { version = "0.17.0", features = ["aio_tokio"] }
 indexmap = "2.1.0"
-intertrait = "0.2.2"
-ipnet = "2.9.0"
-itertools = "0.13.0"
-js-sys = "=0.3.77"
+ipnet = { version = "2.11.0", default-features = false }
+itertools = { version = "0.13.0", default-features = false }
+js-sys = { version = "=0.3.77", default-features = false }
 keccak = "0.1.4"
 local-ip-address = "0.6.1"
-log = "0.4.20"
-log4rs = "1.2.0"
+log = { version = "0.4.20", default-features = false }
+log4rs = "1.4.0"
 mac_address = "1.1.7"
-malachite-base = "0.4.4"
-malachite-nz = "0.4.4"
+malachite-base = "0.9.1"
+malachite-nz = "0.9.1"
 md-5 = "0.10.6"
 num = "0.4.1"
 num_cpus = "1.16.0"
 num-traits = "0.2.17"
-once_cell = "1.18.0"
+once_cell = { version = "1.18.0", default-features = false }
 pad = "0.1.6"
 parking_lot = "0.12.1"
 paste = "1.0.15"
 pbkdf2 = "0.12.2"
 portable-atomic = { version = "1.5.1", features = ["float"] }
-prost = "0.13.2"
+prost = "0.14.3"
 rand = "0.8.5"
 rand_chacha = "0.3.1"
 rand_core = { version = "0.6.4", features = ["std"] }
@@ -233,23 +244,25 @@ regex = "1.10.2"
 ripemd = { version = "0.1.3", default-features = false }
 rlimit = "0.10.1"
 rocksdb = "0.24.0"
-rv = "0.16.4"
+rv = "0.19.2"
 secp256k1 = { version = "0.29.0", features = [
     "global-context",
     "rand-std",
     "serde",
 ] } # TODO "0.28.0"
+self_cell = "1.2.2"
+semver = "1.0.28"
 separator = "0.4.1"
 seqlock = "0.2.0"
-serde = { version = "1.0.190", features = ["derive", "rc"] }
-serde_bytes = "0.11.12"
-serde_nested_with = { git = "https://github.com/murar8/serde_nested_with" } # helper, can be removed when https://github.com/serde-rs/serde/issues/723 is reseolved
-serde_json = "1.0.107"
-serde_repr = "0.1.18"
+serde = { version = "1.0.190", features = ["derive", "rc", "alloc"], default-features = false }
 serde-value = "0.7.0"
 serde-wasm-bindgen = "0.6.1"
+serde_bytes = "0.11.12"
+serde_json = "1.0.107"
+serde_repr = "0.1.18"
 sha1 = "0.10.6"
-sha2 = "0.10.8"
+sha2 = { version = "0.10.8", default-features = false }
+sha2-const-stable = "0.1.0"
 sha3 = "0.10.8"
 slugify-rs = "0.0.3"
 smallvec = { version = "1.11.1", features = ["serde", "const_generics"] }
@@ -258,19 +271,21 @@ subtle = { version = "2.5.0", default-features = false }
 sysinfo = "0.31.2"
 tempfile = "3.8.1"
 textwrap = "0.16.0"
-thiserror = "1.0.50"
-tokio = { version = "1.33.0", features = ["sync", "rt-multi-thread"] }
+thiserror = { version = "2.0.18", default-features = false }
+tokio = { version = "1.42.1", features = ["sync"] }
 tokio-stream = "0.1.14"
 toml = "0.8.8"
-tonic = { version = "0.12.3", features = ["tls-webpki-roots", "gzip", "transport"] }
-tonic-build = { version = "0.12.3", features = ["prost"] }
+tonic = { version = "0.14.5", features = ["tls-webpki-roots", "gzip", "transport"] }
+tonic-prost = "0.14.5"
+tonic-prost-build = { version = "0.14.5" }
 triggered = "0.1.2"
-uuid = { version = "1.16.0", features = ["v4", "fast-rng", "serde", "js"] }
-wasm-bindgen = { version = "=0.2.100", features = ["serde-serialize"] }
+uuid = { version = "1.16.0", default-features = false }
+wasm-bindgen = { version = "=0.2.100", default-features = false }
 wasm-bindgen-futures = "=0.4.50"
 wasm-bindgen-test = "0.3.50"
 web-sys = "=0.3.77"
 xxhash-rust = { version = "0.8.7", features = ["xxh3"] }
+zerocopy = { version = "0.8", features = ["derive"] }
 zeroize = { version = "1.6.0", default-features = false, features = ["alloc"] }
 pin-project-lite = "0.2.13"
 tower-http = { version = "0.5.2", features = [
@@ -280,12 +295,28 @@ tower-http = { version = "0.5.2", features = [
 tower = "0.5.1"
 chrono = "0.4.31"
 indexed_db_futures = "0.5.0"
+
+# ZK consensus verifier dependencies: do not bump casually.
+# Upstream verifier fixes can change proof/receipt acceptance, so any bump
+# requires malformed-input vectors and consensus review.
+ark-bn254 = "=0.6.0"
+ark-ec = "=0.6.0"
+ark-groth16 = "=0.6.0"
+ark-relations = "=0.6.0"
+ark-serialize = "=0.6.0"
+ark-snark = "=0.6.0"
+risc0-binfmt = "=3.0.6"
+# Verifier-only port of the yanked RISC Zero 4.0.4 recursion circuit.
+kaspa-r0-recursion-legacy = { package = "kaspa-r0-recursion-legacy", version = "=0.1.0" }
+risc0-core = "=3.0.2"
+risc0-zkp = "=3.0.6"
+
 # workflow dependencies that are not a part of core libraries
 
 # workflow-perf-monitor = { path = "../../../workflow-perf-monitor-rs" }
-workflow-perf-monitor = "0.0.2"
+workflow-perf-monitor = { git='https://github.com/kaspanet/workflow-perf-monitor-rs.git', tag = "v0.0.3" }
 nw-sys = "0.1.6"
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.18", default-features = false, features = ["ring"] }
 
 # workflow dependencies
 workflow-core = { version = "0.18.0" }

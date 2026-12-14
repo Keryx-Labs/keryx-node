@@ -13,7 +13,11 @@ use keryx_consensus_core::{
     blockhash,
     blockstatus::BlockStatus,
     coinbase::MinerData,
-    config::{ConfigBuilder, params::MAINNET_PARAMS},
+    config::{
+        ConfigBuilder,
+        params::{ForkActivation, MAINNET_PARAMS},
+    },
+    constants::{BLOCK_VERSION, TOCCATA_BLOCK_VERSION},
     subnets::SUBNETWORK_ID_AI_RESPONSE,
     tx::{ScriptPublicKey, ScriptVec, Transaction},
 };
@@ -195,6 +199,41 @@ async fn template_mining_sanity_test() {
             .assert_virtual_parents_subset()
             .assert_valid_utxo_tip();
     }
+}
+
+#[tokio::test]
+async fn block_template_version_changes_to_v2_upon_activation() {
+    let activation = MAINNET_PARAMS.genesis.daa_score + 10;
+    let config = ConfigBuilder::new(MAINNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| p.toccata_activation = ForkActivation::new(activation))
+        .build();
+    let consensus = TestConsensus::new(&config);
+    let join_handles = consensus.init();
+    let miner_data = new_miner_data();
+
+    let mut saw_pre_activation_template = false;
+    loop {
+        let template = consensus
+            .build_block_template(
+                miner_data.clone(),
+                Box::new(OnetimeTxSelector::new(Default::default())),
+                TemplateBuildMode::Standard,
+            )
+            .unwrap();
+        if template.block.header.daa_score >= activation {
+            assert!(saw_pre_activation_template);
+            assert_eq!(template.block.header.version, TOCCATA_BLOCK_VERSION);
+            break;
+        }
+
+        saw_pre_activation_template = true;
+        assert_eq!(template.block.header.version, BLOCK_VERSION);
+        let status = consensus.validate_and_insert_block(template.block.to_immutable()).virtual_state_task.await.unwrap();
+        assert!(status.has_block_body());
+    }
+
+    consensus.shutdown(join_handles);
 }
 
 #[tokio::test]
@@ -715,10 +754,10 @@ async fn burned_escrow_outpoint_spend_is_rejected() {
     // accepted. A node holding the row while replaying below it (fresh sync / restart catch-up)
     // must reach the same verdict.
     let finality = vp.finality_depth;
-    let at_edge = vp.validate_transaction_in_utxo_context(&tx, &UtxoCollection::default(), finality, TxValidationFlags::Full);
+    let at_edge = vp.validate_transaction_in_utxo_context(&tx, &UtxoCollection::default(), finality, finality, TxValidationFlags::Full, Default::default());
     assert!(matches!(at_edge, Err(TxRuleError::MissingTxOutpoints)), "burn must not bind at the flush edge");
 
-    let res = vp.validate_transaction_in_utxo_context(&tx, &UtxoCollection::default(), finality + 1, TxValidationFlags::Full);
+    let res = vp.validate_transaction_in_utxo_context(&tx, &UtxoCollection::default(), finality + 1, finality + 1, TxValidationFlags::Full, Default::default());
     assert!(matches!(res, Err(TxRuleError::SpendOfBurnedEscrow(_))));
 
     // An untouched outpoint still fails only on the missing entry, proving the set is selective.
@@ -732,7 +771,7 @@ async fn burned_escrow_outpoint_spend_is_rejected() {
         0,
         vec![],
     );
-    let res2 = vp.validate_transaction_in_utxo_context(&tx2, &UtxoCollection::default(), 1, TxValidationFlags::Full);
+    let res2 = vp.validate_transaction_in_utxo_context(&tx2, &UtxoCollection::default(), 1, 1, TxValidationFlags::Full, Default::default());
     assert!(matches!(res2, Err(TxRuleError::MissingTxOutpoints)));
 
     tc.shutdown(handles);
@@ -1135,6 +1174,7 @@ async fn coin_age_maturation_choreography_adversarial() {
                     block_daa_score: *eda,
                     is_coinbase: true,
                     effective_daa: *eda,
+                    covenant_id: None,
                 };
                 diff.add.insert(op(*id), e.clone());
                 shadow.insert(op(*id), e);
@@ -2949,4 +2989,84 @@ async fn coin_age_selfcheck_runs_in_background_and_requests_rebuild() {
     assert_eq!(generation(), after_manual, "a stale request does not trigger another rebuild");
 
     tc.shutdown(handles);
+}
+
+fn inactivity_shortcut_config() -> keryx_consensus_core::config::Config {
+    ConfigBuilder::new(MAINNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| {
+            p.finality_depth = 2;
+            p.toccata_activation = ForkActivation::always();
+        })
+        .build()
+}
+
+/// Blocks with `bs <= finality_depth` have no resolvable shortcut yet;
+/// the recorded `inactivity_shortcut_block` clamps to genesis, which folds
+/// to `ZERO_HASH` via `inactivity_shortcut()` and seeds forward walks
+/// correctly once descendants cross `bs = finality_depth + 1`.
+#[tokio::test]
+async fn inactivity_shortcut_block_clamps_to_genesis_within_finality_depth() {
+    let config = inactivity_shortcut_config();
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+    let finality_depth = config.finality_depth();
+    assert_eq!(finality_depth, 2);
+
+    let mut chain = vec![config.genesis.hash];
+    for _ in 0..2 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+        chain.push(ctx.consensus.get_sink());
+    }
+
+    for hash in chain.iter().copied().skip(1) {
+        let header = ctx.consensus.get_header(hash).unwrap();
+        assert!(header.blue_score <= finality_depth);
+        let meta = ctx.consensus.smt_block_metadata(hash);
+        assert_eq!(meta.inactivity_shortcut_block(), config.genesis.hash, "bs={}", header.blue_score);
+    }
+}
+
+/// Tip at `bs = finality_depth + 4` records the chain block at
+/// `bs = target_bs = tip_bs - finality_depth - 1` as its
+/// inactivity_shortcut block hash.
+#[tokio::test]
+async fn inactivity_shortcut_resolves_to_chain_block_at_target_bs() {
+    let config = inactivity_shortcut_config();
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+    let finality_depth = config.finality_depth();
+
+    let mut chain = Vec::new();
+    for _ in 0..6 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+        chain.push(ctx.consensus.get_sink());
+    }
+
+    let tip = *chain.last().unwrap();
+    let tip_header = ctx.consensus.get_header(tip).unwrap();
+    assert_eq!(tip_header.blue_score, 6);
+    let target_bs = tip_header.blue_score - finality_depth - 1; // = 3
+
+    let expected_block = *chain.iter().find(|h| ctx.consensus.get_header(**h).unwrap().blue_score == target_bs).unwrap();
+    let recorded = ctx.consensus.smt_block_metadata(tip).inactivity_shortcut_block();
+    assert_eq!(recorded, expected_block);
+}
+
+/// Consecutive chain blocks: the inactivity_shortcut advances by one chain
+/// block per parent-to-child step, since `target_bs` grows in lockstep with
+/// `blue_score` on a no-merge chain.
+#[tokio::test]
+async fn inactivity_shortcut_advances_one_block_per_chain_step() {
+    let config = inactivity_shortcut_config();
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+
+    let mut chain = vec![config.genesis.hash];
+    for _ in 0..6 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+        chain.push(ctx.consensus.get_sink());
+    }
+
+    for (i, hash) in chain.iter().copied().enumerate().skip(4) {
+        let expected = chain[i - 3];
+        assert_eq!(ctx.consensus.smt_block_metadata(hash).inactivity_shortcut_block(), expected, "block index {i}");
+    }
 }

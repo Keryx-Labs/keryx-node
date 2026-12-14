@@ -9,7 +9,7 @@ use keryx_core::{debug, info};
 use keryx_utils::networking::NetAddress;
 use keryx_utils_tower::{
     counters::TowerConnectionCounters,
-    middleware::{BodyExt, CountBytesBody, MapRequestBodyLayer, MapResponseBodyLayer, ServiceBuilder},
+    middleware::{CountBytesBody, MapRequestBodyLayer, MapResponseBodyLayer, ServiceBuilder},
 };
 use std::net::ToSocketAddrs;
 use std::pin::Pin;
@@ -86,8 +86,8 @@ impl ConnectionHandler {
                 .tcp_keepalive(Some(Duration::from_millis(Self::keep_alive())))
                 .http2_keepalive_interval(Some(Duration::from_millis(Self::http2_keep_alive_interval())))
                 .http2_keepalive_timeout(Some(Duration::from_millis(Self::http2_keep_alive_timeout())))
-                .layer(MapRequestBodyLayer::new(move |body| CountBytesBody::new(body, bytes_rx.clone()).boxed_unsync()))
-                .layer(MapResponseBodyLayer::new(move |body| CountBytesBody::new(body, bytes_tx.clone())))
+                .layer(MapRequestBodyLayer::new(move |body| tonic::body::Body::new(CountBytesBody::new(body, bytes_rx.clone()))))
+                .layer(MapResponseBodyLayer::new(move |body| tonic::body::Body::new(CountBytesBody::new(body, bytes_tx.clone()))))
                 .add_service(proto_server)
                 .serve_with_shutdown(serve_address.into(), termination_receiver.map(drop))
                 .await;
@@ -118,8 +118,12 @@ impl ConnectionHandler {
             .await?;
 
         let channel = ServiceBuilder::new()
-            .layer(MapResponseBodyLayer::new(move |body| CountBytesBody::new(body, self.counters.bytes_rx.clone())))
-            .layer(MapRequestBodyLayer::new(move |body| CountBytesBody::new(body, self.counters.bytes_tx.clone()).boxed_unsync()))
+            .layer(MapResponseBodyLayer::new(move |body| {
+                tonic::body::Body::new(CountBytesBody::new(body, self.counters.bytes_rx.clone()))
+            }))
+            .layer(MapRequestBodyLayer::new(move |body| {
+                tonic::body::Body::new(CountBytesBody::new(body, self.counters.bytes_tx.clone()))
+            }))
             .service(channel);
 
         let mut client = ProtoP2pClient::new(channel)

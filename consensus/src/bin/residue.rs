@@ -82,10 +82,10 @@ fn main() {
             eprintln!("[{:>6.1}s] scanned {} virtual entries", t0.elapsed().as_secs_f64(), total);
         }
         let entry = match bincode::deserialize::<UtxoEntryL>(&v) {
-            Ok(e) => UtxoEntry::new_aged(e.amount, e.script_public_key, e.block_daa_score, e.is_coinbase, e.effective_daa),
+            Ok(e) => UtxoEntry::new_aged(e.amount, e.script_public_key, e.block_daa_score, e.is_coinbase, e.effective_daa, None),
             Err(_) => {
                 let e: UtxoEntryPreH4L = bincode::deserialize(&v).unwrap();
-                UtxoEntry::new_aged(e.amount, e.script_public_key, e.block_daa_score, e.is_coinbase, e.block_daa_score)
+                UtxoEntry::new_aged(e.amount, e.script_public_key, e.block_daa_score, e.is_coinbase, e.block_daa_score, None)
             }
         };
         let txid = TransactionId::from_str(&hex::encode(&k[1..33])).unwrap();

@@ -128,6 +128,13 @@ pub enum DatabaseStorePrefixes {
     UtxoIndexTips = 193,
     CirculatingSupply = 194,
 
+    // ---- SMT Versioned Store ----
+    SmtBranchVersions = 71,
+    SmtLaneVersions = 73,
+    SmtScoreIndex = 74,
+    SmtSyncFlag = 75,
+    SmtSeqCommitMeta = 76,
+
     // ---- PoM possession proof ----
     /// Reserved: PoM possession proofs used to live here (block_hash → bincode(PomProof)); they
     /// now live in the `pom-proofs.ring` file next to the database and this prefix is purged at

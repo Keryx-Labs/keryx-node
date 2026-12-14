@@ -29,8 +29,9 @@ js-sys.workspace = true
 keryx-addresses.workspace = true
 keryx-core.workspace = true
 keryx-verifiable-inference.workspace = true
-keryx-hashes.workspace = true
+keryx-hashes = { workspace = true, features = ["mem_size"] }
 keryx-math.workspace = true
+keryx-smt.workspace = true
 keryx-merkle.workspace = true
 keryx-muhash.workspace = true
 keryx-txscript-errors.workspace = true
@@ -39,9 +40,10 @@ rayon.workspace = true
 rand.workspace = true
 secp256k1.workspace = true
 blake2b_simd.workspace = true
-serde_json.workspace = true
+serde-value.workspace = true
 serde-wasm-bindgen.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 wasm-bindgen.workspace = true
@@ -57,11 +59,17 @@ bincode.workspace = true
 # `pom_v4_size` example: measures what the tonic gzip already applied to every p2p channel
 # actually buys on a PoM v4 proof. Same codec as the wire, so the number is comparable.
 flate2.workspace = true
+serde_yaml = "0.9"
+toml.workspace = true
 wasm-bindgen-test.workspace = true
 web-sys.workspace = true
 
 [[bench]]
 name = "serde_benchmark"
+harness = false
+
+[[bench]]
+name = "tx_id_bench"
 harness = false
 
 [lints]

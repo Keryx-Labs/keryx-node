@@ -15,12 +15,14 @@ use self::{
 use keryx_consensus_core::{
     api::ConsensusApi,
     block::TemplateTransactionSelector,
+    config::params::ForkActivation,
     tx::{MutableTransaction, TransactionId},
 };
 use std::collections::HashMap;
 use keryx_core::time::Stopwatch;
 use std::sync::Arc;
 
+pub(crate) mod check_transaction_limits;
 pub(crate) mod check_transaction_standard;
 pub mod config;
 pub mod errors;
@@ -33,6 +35,9 @@ pub(crate) mod validate_and_insert_transaction;
 
 /// A pending response: its responder escrow key (`None` for an unsigned v1 responder) and tx id.
 type ResponseEntry = (Option<[u8; 32]>, TransactionId);
+
+/// DAA during which an opening a block carried is refused again.
+const CARRIED_OPENING_HOLD_DAA: u64 = 100;
 
 /// Mempool contains transactions intended to be inserted into a block and mined.
 ///
@@ -49,12 +54,11 @@ type ResponseEntry = (Option<[u8; 32]>, TransactionId);
 ///   They are owned by the node, they never expire in the mempool and the node
 ///   rebroadcasts them once in a while.
 /// - Transactions received through P2P have **low-priority**. They expire after
-///   60 seconds and are removed if not inserted in a block for mining.
-/// DAA during which an opening a block carried is refused again.
-const CARRIED_OPENING_HOLD_DAA: u64 = 100;
-
+///   24 hours and are removed if not inserted in a block for mining.
 pub(crate) struct Mempool {
     config: Arc<Config>,
+    // TODO(post-toccata): remove this field, will be unused after post-toccata cleanups
+    toccata_activation: ForkActivation,
     transaction_pool: TransactionsPool,
     orphan_pool: OrphanPool,
     accepted_transactions: AcceptedTransactions,
@@ -78,12 +82,13 @@ pub(crate) struct Mempool {
 }
 
 impl Mempool {
-    pub(crate) fn new(config: Arc<Config>, counters: Arc<MiningCounters>) -> Self {
+    pub(crate) fn new(config: Arc<Config>, toccata_activation: ForkActivation, counters: Arc<MiningCounters>) -> Self {
         let transaction_pool = TransactionsPool::new(config.clone());
         let orphan_pool = OrphanPool::new(config.clone());
         let accepted_transactions = AcceptedTransactions::new(config.clone());
         Self {
             config,
+            toccata_activation,
             transaction_pool,
             orphan_pool,
             accepted_transactions,
@@ -213,7 +218,9 @@ impl Mempool {
 pub mod tx {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Priority {
+        /// Provenance is P2P
         Low,
+        /// Provenance is RPC submit
         High,
     }
 

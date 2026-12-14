@@ -188,8 +188,8 @@ impl ProofContext {
             }
             let level_idx = level as usize;
             let mut selected_tip =
-                proof[level as usize].first().map(|header| header.hash).ok_or(PruningImportError::PruningProofNotEnoughHeaders)?;
-            for (i, header) in proof[level as usize].iter().enumerate() {
+                proof[level_idx].first().map(|header| header.hash).ok_or(PruningImportError::PruningProofNotEnoughHeaders)?;
+            for (i, header) in proof[level_idx].iter().enumerate() {
                 // `header_level` keeps the PoW-derived level so it stays consistent with the
                 // builder's per-level placement (`pom_aware_block_level`), across the three eras:
                 // - H3 (`pom_level_activation`): the header commits to the walk's final state, so
@@ -294,6 +294,11 @@ impl ProofContext {
                 }
             } else if !ppm.parents_manager.parents_at_level(&proof_pp_header, level).contains(&selected_tip) {
                 return Err(PruningImportError::PruningProofSelectedTipNotParentOfPruningPoint(selected_tip, level));
+            }
+
+            let level_tip = proof[level_idx].last().expect("checked earlier").hash;
+            if level_tip != selected_tip {
+                return Err(PruningImportError::PruningProofSelectedTipNotLast(level_tip, selected_tip, level));
             }
 
             let tip_blue_score = ghostdag_stores[level_idx].get_blue_score(selected_tip).expect("tip expected");

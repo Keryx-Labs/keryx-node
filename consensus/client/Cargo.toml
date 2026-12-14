@@ -15,13 +15,14 @@ wasm32-types = []
 [dependencies]
 keryx-addresses.workspace = true
 keryx-consensus-core.workspace = true
-keryx-hashes.workspace = true
+keryx-hashes = { workspace = true, features = ["workflow"] }
 keryx-math.workspace = true
 keryx-txscript.workspace = true
 keryx-utils.workspace = true
 keryx-wasm-core.workspace = true
 
 ahash.workspace = true
+borsh.workspace = true
 cfg-if.workspace = true
 faster-hex.workspace = true
 hex.workspace = true
@@ -37,6 +38,9 @@ itertools.workspace = true
 
 workflow-wasm.workspace = true
 workflow-log.workspace = true
+
+[dev-dependencies]
+wasm-bindgen-test.workspace = true
 
 [lints]
 workspace = true

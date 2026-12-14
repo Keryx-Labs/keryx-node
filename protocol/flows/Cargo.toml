@@ -15,13 +15,15 @@ keryx-consensus-core.workspace = true
 keryx-consensus-notify.workspace = true
 keryx-p2p-lib.workspace = true
 keryx-p2p-mining.workspace = true
-keryx-utils.workspace = true
+keryx-utils = { workspace = true, features = ["fd_budget"]}
 keryx-utils-tower.workspace = true
 keryx-hashes.workspace = true
 keryx-muhash.workspace = true
 keryx-consensus.workspace = true
 keryx-addresses.workspace = true
 keryx-txscript.workspace = true
+keryx-seq-commit.workspace = true
+keryx-smt.workspace = true
 keryx-connectionmanager.workspace = true
 keryx-addressmanager.workspace = true
 keryx-consensusmanager.workspace = true
@@ -36,11 +38,19 @@ itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
+regex.workspace = true
+semver.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 tokio-stream = { workspace = true, features = ["net"] }
 uuid = { workspace = true, features = ["v4", "fast-rng"] }
 chrono.workspace = true
+
+[features]
+# Lowers `SMT_CHUNK_SIZE` and `SMT_FLOW_CONTROL_WINDOW` to tiny values so
+# integration tests can exercise the chunked / flow-controlled SMT IBD path
+# without generating tens of thousands of active lanes.
+test-smt-small-chunks = []
 
 [lints]
 workspace = true

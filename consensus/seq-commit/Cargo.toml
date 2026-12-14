@@ -1,0 +1,26 @@
+[package]
+name = "keryx-seq-commit"
+description = "Sequencing commitment types and hashing"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+include.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+
+[dependencies]
+keryx-hashes.workspace = true
+keryx-merkle.workspace = true
+keryx-smt.workspace = true
+
+thiserror.workspace = true
+
+[dev-dependencies]
+keryx-consensus-core.workspace = true
+keryx-smt = { workspace = true, features = ["test-utils"] }
+
+[lints]
+workspace = true

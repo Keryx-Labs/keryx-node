@@ -1,8 +1,12 @@
 use super::{error::ConversionError, option::TryIntoOptionEx};
 use crate::pb as protowire;
 use keryx_consensus_core::{
+    mass::{ComputeBudget, SigopCount},
     subnets::SubnetworkId,
-    tx::{ScriptPublicKey, Transaction, TransactionId, TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry},
+    tx::{
+        ComputeCommit, CovenantBinding, ScriptPublicKey, Transaction, TransactionId, TransactionInput, TransactionOutpoint,
+        TransactionOutput, UtxoEntry,
+    },
 };
 use keryx_hashes::Hash;
 
@@ -46,14 +50,27 @@ impl From<&TransactionInput> for protowire::TransactionInput {
             previous_outpoint: Some((&input.previous_outpoint).into()),
             signature_script: input.signature_script.clone(),
             sequence: input.sequence,
-            sig_op_count: input.sig_op_count as u32,
+            compute_commit: match input.compute_commit {
+                ComputeCommit::SigopCount(count) => u8::from(count) as u32,
+                ComputeCommit::ComputeBudget(budget) => u16::from(budget) as u32,
+            },
         }
+    }
+}
+
+impl From<&CovenantBinding> for protowire::CovenantBinding {
+    fn from(covenant: &CovenantBinding) -> Self {
+        Self { authorizing_input: covenant.authorizing_input as u32, covenant_id: Some(covenant.covenant_id.into()) }
     }
 }
 
 impl From<&TransactionOutput> for protowire::TransactionOutput {
     fn from(output: &TransactionOutput) -> Self {
-        Self { value: output.value, script_public_key: Some((&output.script_public_key).into()) }
+        Self {
+            value: output.value,
+            script_public_key: Some((&output.script_public_key).into()),
+            covenant: output.covenant.as_ref().map(protowire::CovenantBinding::from),
+        }
     }
 }
 
@@ -67,7 +84,7 @@ impl From<&Transaction> for protowire::TransactionMessage {
             subnetwork_id: Some((&tx.subnetwork_id).into()),
             gas: tx.gas,
             payload: tx.payload.clone(),
-            mass: tx.mass(),
+            storage_mass: tx.storage_mass(),
         }
     }
 }
@@ -108,7 +125,14 @@ impl TryFrom<protowire::UtxoEntry> for UtxoEntry {
         // back to block_daa_score — the pre-H4 invariant (post-H4 peers always send it, and the
         // utxo_commitment check catches any mismatch on the pruning-point sync path).
         let effective_daa = value.effective_daa_score.unwrap_or(value.block_daa_score);
-        Ok(Self::new_aged(value.amount, value.script_public_key.try_into_ex()?, value.block_daa_score, value.is_coinbase, effective_daa))
+        Ok(Self::new_aged(
+            value.amount,
+            value.script_public_key.try_into_ex()?,
+            value.block_daa_score,
+            value.is_coinbase,
+            effective_daa,
+            value.covenant_id.map(|x| x.try_into()).transpose()?,
+        ))
     }
 }
 
@@ -120,11 +144,25 @@ impl TryFrom<protowire::OutpointAndUtxoEntryPair> for (TransactionOutpoint, Utxo
     }
 }
 
-impl TryFrom<protowire::TransactionInput> for TransactionInput {
+struct ProtoInputWithVersion {
+    version: u32,
+    input: protowire::TransactionInput,
+}
+
+impl TryFrom<ProtoInputWithVersion> for TransactionInput {
     type Error = ConversionError;
 
-    fn try_from(value: protowire::TransactionInput) -> Result<Self, Self::Error> {
-        Ok(Self::new(value.previous_outpoint.try_into_ex()?, value.signature_script, value.sequence, value.sig_op_count.try_into()?))
+    fn try_from(value: ProtoInputWithVersion) -> Result<Self, Self::Error> {
+        Ok(Self {
+            previous_outpoint: value.input.previous_outpoint.try_into_ex()?,
+            signature_script: value.input.signature_script,
+            sequence: value.input.sequence,
+            compute_commit: if ComputeCommit::version_expects_compute_budget_field(value.version as u16) {
+                ComputeBudget(u16::try_from(value.input.compute_commit)?).into()
+            } else {
+                SigopCount(u8::try_from(value.input.compute_commit)?).into()
+            },
+        })
     }
 }
 
@@ -132,7 +170,22 @@ impl TryFrom<protowire::TransactionOutput> for TransactionOutput {
     type Error = ConversionError;
 
     fn try_from(output: protowire::TransactionOutput) -> Result<Self, Self::Error> {
-        Ok(Self::new(output.value, output.script_public_key.try_into_ex()?))
+        Ok(Self::with_covenant(
+            output.value,
+            output.script_public_key.try_into_ex()?,
+            output.covenant.map(|c| c.try_into()).transpose()?,
+        ))
+    }
+}
+
+impl TryFrom<protowire::CovenantBinding> for CovenantBinding {
+    type Error = ConversionError;
+
+    fn try_from(covenant: protowire::CovenantBinding) -> Result<Self, Self::Error> {
+        Ok(CovenantBinding {
+            authorizing_input: covenant.authorizing_input.try_into()?,
+            covenant_id: covenant.covenant_id.try_into_ex()?,
+        })
     }
 }
 
@@ -140,16 +193,52 @@ impl TryFrom<protowire::TransactionMessage> for Transaction {
     type Error = ConversionError;
 
     fn try_from(tx: protowire::TransactionMessage) -> Result<Self, Self::Error> {
+        let version = tx.version;
         let transaction = Self::new(
             tx.version.try_into()?,
-            tx.inputs.into_iter().map(|i| i.try_into()).collect::<Result<Vec<TransactionInput>, Self::Error>>()?,
+            tx.inputs
+                .into_iter()
+                .map(|i| ProtoInputWithVersion { version, input: i }.try_into())
+                .collect::<Result<Vec<TransactionInput>, Self::Error>>()?,
             tx.outputs.into_iter().map(|i| i.try_into()).collect::<Result<Vec<TransactionOutput>, Self::Error>>()?,
             tx.lock_time,
             tx.subnetwork_id.try_into_ex()?,
             tx.gas,
             tx.payload,
         );
-        transaction.set_mass(tx.mass);
+        transaction.set_storage_mass(tx.storage_mass);
         Ok(transaction)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transaction_message_compute_budget_roundtrip() {
+        let tx = Transaction::new(
+            1,
+            vec![TransactionInput::new_with_mass(
+                TransactionOutpoint::new(Hash::from_u64_word(1), 0),
+                vec![],
+                0,
+                ComputeBudget(12_345).into(),
+            )],
+            vec![],
+            42,
+            SubnetworkId::from_bytes([3; 20]),
+            7,
+            vec![1, 2, 3],
+        );
+        tx.set_storage_mass(54_321);
+
+        let message: protowire::TransactionMessage = (&tx).into();
+        assert_eq!(message.inputs[0].compute_commit, 12_345);
+
+        let received = Transaction::try_from(message).unwrap();
+        assert_eq!(received.inputs.len(), 1);
+        assert_eq!(received.inputs[0].compute_commit.compute_budget(), Some(12_345));
+        assert_eq!(received.storage_mass(), 54_321);
     }
 }

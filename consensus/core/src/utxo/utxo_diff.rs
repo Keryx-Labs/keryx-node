@@ -259,10 +259,15 @@ impl UtxoDiff {
 
         for (i, output) in transaction.outputs().iter().enumerate() {
             let outpoint = TransactionOutpoint::new(tx_id, i as u32);
-            let entry = match &anchors {
-                Some(anchors) => UtxoEntry::new_aged(output.value, output.script_public_key.clone(), block_daa_score, is_coinbase, anchors[i]),
-                None => UtxoEntry::new(output.value, output.script_public_key.clone(), block_daa_score, is_coinbase),
-            };
+            let effective_daa = anchors.as_ref().map_or(block_daa_score, |anchors| anchors[i]);
+            let entry = UtxoEntry::new_aged(
+                output.value,
+                output.script_public_key.clone(),
+                block_daa_score,
+                is_coinbase,
+                effective_daa,
+                output.covenant.map(|x| x.covenant_id),
+            );
             self.add_entry(outpoint, entry)?;
         }
         Ok(())
@@ -317,12 +322,12 @@ mod tests {
                         previous_outpoint: TransactionOutpoint { transaction_id: prev, index },
                         signature_script: vec![],
                         sequence: index as u64,
-                        sig_op_count: 0,
+                        compute_commit: crate::tx::ComputeCommit::SigopCount(0.into()),
                     })
                     .collect(),
                 vec![
-                    TransactionOutput { value: 100, script_public_key: spk_a.clone() }, // change (same SPK)
-                    TransactionOutput { value: 100, script_public_key: spk_b.clone() }, // transfer
+                    TransactionOutput { value: 100, script_public_key: spk_a.clone(), covenant: None }, // change (same SPK)
+                    TransactionOutput { value: 100, script_public_key: spk_b.clone(), covenant: None }, // transfer
                 ],
                 0,
                 SubnetworkId::from_bytes([0; 20]),
@@ -334,8 +339,8 @@ mod tests {
         // carry the youngest (900) into the change.
         let entries = || {
             vec![
-                UtxoEntry::new_aged(100, spk_a.clone(), 50, false, 100),
-                UtxoEntry::new_aged(100, spk_a.clone(), 60, false, 900),
+                UtxoEntry::new_aged(100, spk_a.clone(), 50, false, 100, None),
+                UtxoEntry::new_aged(100, spk_a.clone(), 60, false, 900, None),
             ]
         };
 
@@ -366,8 +371,8 @@ mod tests {
     fn with_diff_keeps_anchor_replacement() {
         let outpoint = TransactionOutpoint::new(TransactionId::from_str(&"1".repeat(64)).unwrap(), 0);
         let spk = ScriptPublicKey::new(0, ScriptVec::from_slice(&[3u8; 3]));
-        let stale = UtxoEntry::new_aged(100, spk.clone(), 470, false, 462);
-        let canonical = UtxoEntry::new_aged(100, spk.clone(), 470, false, 464);
+        let stale = UtxoEntry::new_aged(100, spk.clone(), 470, false, 462, None);
+        let canonical = UtxoEntry::new_aged(100, spk.clone(), 470, false, 464, None);
 
         let mut diff = UtxoDiff::default();
         diff.remove.insert(outpoint, stale.clone());
@@ -385,8 +390,8 @@ mod tests {
     fn with_diff_annihilates_spend_of_pending_add() {
         let outpoint = TransactionOutpoint::new(TransactionId::from_str(&"2".repeat(64)).unwrap(), 0);
         let spk = ScriptPublicKey::new(0, ScriptVec::from_slice(&[4u8; 3]));
-        let created = UtxoEntry::new_aged(100, spk.clone(), 470, false, 464);
-        let spent = UtxoEntry::new_aged(100, spk.clone(), 470, false, 462);
+        let created = UtxoEntry::new_aged(100, spk.clone(), 470, false, 464, None);
+        let spent = UtxoEntry::new_aged(100, spk.clone(), 470, false, 462, None);
 
         let mut diff = UtxoDiff::default();
         diff.add.insert(outpoint, created);
@@ -401,8 +406,8 @@ mod tests {
     fn test_utxo_diff_rules() {
         let tx_id0 = TransactionId::from_str("0".repeat(64).as_str()).unwrap();
         let outpoint0 = TransactionOutpoint::new(tx_id0, 0);
-        let utxo_entry1 = UtxoEntry::new(10, ScriptPublicKey::default(), 0, true);
-        let utxo_entry2 = UtxoEntry::new(20, ScriptPublicKey::default(), 1, true);
+        let utxo_entry1 = UtxoEntry::new(10, ScriptPublicKey::default(), 0, true, None);
+        let utxo_entry2 = UtxoEntry::new(20, ScriptPublicKey::default(), 1, true, None);
 
         struct Test {
             name: &'static str,
@@ -697,5 +702,77 @@ mod tests {
         // Avoid compiler warnings on the last clone
         drop(utxo_entry1);
         drop(utxo_entry2);
+    }
+
+    /// Decodes pre-Toccata `UtxoDiff` bytes through the [`PreToccataUtxoDiff`]
+    /// shadow type and checks the resulting post-Toccata `UtxoDiff` has every
+    /// entry's `covenant_id == None`.
+    ///
+    /// Direct `bincode::deserialize::<UtxoDiff>(&bytes)` cannot read this
+    /// fixture: inside a `HashMap` the post-Toccata `UtxoEntry` decoder cannot
+    /// rely on EOF to detect the missing trailing `covenant_id` Option tag.
+    /// The fix is at the DB access layer: `CachedDbAccess` dispatches to the
+    /// shadow type for legacy (unversioned) rows. This test exercises the
+    /// shadow decoder + conversion in isolation; the end-to-end DB-layer
+    /// wiring is covered separately in
+    /// `consensus/tests/utxo_diffs_compat.rs`.
+    ///
+    /// Two entries per side exercise the entry-to-entry boundary in the
+    /// `HashMap` deserialization that the EOF trick fails to handle.
+    #[test]
+    fn decode_pre_toccata_utxo_diff_fixture() {
+        use crate::utxo::pre_toccata::PreToccataUtxoDiff;
+
+        // 2-add / 2-remove `UtxoDiff` in the pre-Toccata `UtxoEntry` layout,
+        // each entry ending with its `effective_daa`.
+        const PRE_TOCCATA_HEX: &str = "0200000000000000111111111111111111111111111111111111111111111111111111111111111100000000efcdab89674523010000060000000000000076a9140102032a00000000000000011500000000000000333333333333333333333333333333333333333333333333333333333333333304000000f40100000000000000000200000000000000aabb6400000000000000005a00000000000000020000000000000044444444444444444444444444444444444444444444444444444444444444440b000000090300000000000000000400000000000000deadbeef0c00000000000000010c0000000000000022222222222222222222222222222222222222222222222222222222222222220700000080841e00000000000000020000000000000051526300000000000000003c00000000000000";
+
+        let mut bytes = vec![0u8; PRE_TOCCATA_HEX.len() / 2];
+        faster_hex::hex_decode(PRE_TOCCATA_HEX.as_bytes(), &mut bytes).unwrap();
+
+        // The shadow type's derived `Deserialize` has no trailing Option to
+        // probe past, so it composes cleanly inside `HashMap`.
+        let shadow: PreToccataUtxoDiff = bincode::deserialize(&bytes).expect("decode pre-Toccata UtxoDiff shadow");
+        let decoded: UtxoDiff = shadow.into();
+
+        assert_eq!(decoded.add.len(), 2);
+        assert_eq!(decoded.remove.len(), 2);
+
+        let op_add_a = TransactionOutpoint::new(TransactionId::from_bytes([0x11; 32]), 0);
+        let op_add_b = TransactionOutpoint::new(TransactionId::from_bytes([0x33; 32]), 4);
+        let op_remove_a = TransactionOutpoint::new(TransactionId::from_bytes([0x22; 32]), 7);
+        let op_remove_b = TransactionOutpoint::new(TransactionId::from_bytes([0x44; 32]), 11);
+
+        let add_a = decoded.add.get(&op_add_a).expect("add entry a present");
+        assert_eq!(add_a.amount, 0x0123_4567_89ab_cdef);
+        assert_eq!(add_a.block_daa_score, 42);
+        assert!(add_a.is_coinbase);
+        assert_eq!(add_a.script_public_key.script(), [0x76, 0xa9, 0x14, 0x01, 0x02, 0x03].as_slice());
+        assert_eq!(add_a.effective_daa, 21);
+        assert_eq!(add_a.covenant_id, None);
+
+        let add_b = decoded.add.get(&op_add_b).expect("add entry b present");
+        assert_eq!(add_b.amount, 500);
+        assert_eq!(add_b.block_daa_score, 100);
+        assert!(!add_b.is_coinbase);
+        assert_eq!(add_b.script_public_key.script(), [0xaa, 0xbb].as_slice());
+        assert_eq!(add_b.effective_daa, 90);
+        assert_eq!(add_b.covenant_id, None);
+
+        let remove_a = decoded.remove.get(&op_remove_a).expect("remove entry a present");
+        assert_eq!(remove_a.amount, 2_000_000);
+        assert_eq!(remove_a.block_daa_score, 99);
+        assert!(!remove_a.is_coinbase);
+        assert_eq!(remove_a.script_public_key.script(), [0x51, 0x52].as_slice());
+        assert_eq!(remove_a.effective_daa, 60);
+        assert_eq!(remove_a.covenant_id, None);
+
+        let remove_b = decoded.remove.get(&op_remove_b).expect("remove entry b present");
+        assert_eq!(remove_b.amount, 777);
+        assert_eq!(remove_b.block_daa_score, 12);
+        assert!(remove_b.is_coinbase);
+        assert_eq!(remove_b.script_public_key.script(), [0xde, 0xad, 0xbe, 0xef].as_slice());
+        assert_eq!(remove_b.effective_daa, 12);
+        assert_eq!(remove_b.covenant_id, None);
     }
 }
