@@ -196,6 +196,9 @@ pub enum RuleError {
     #[error("coinbase escrow delegation signature does not verify against the payout key")]
     BadEscrowDelegation,
 
+    #[error("coinbase escrow key is not a valid public key, mandatory at/after the H19 gate")]
+    InvalidEscrowKey,
+
     #[error("coinbase transaction is not built as expected")]
     BadCoinbaseTransaction,
 

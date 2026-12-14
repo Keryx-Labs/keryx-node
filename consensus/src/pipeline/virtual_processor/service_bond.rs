@@ -302,7 +302,10 @@ impl VirtualStateProcessor {
         for i in (bottom + 1)..=seed_idx {
             recent.extend(self.service_producers_of_chain_block(sc.get_by_index(i).unwrap()));
         }
-        let set = eligible_pairs(&recent, target_tier);
+        let mut set = eligible_pairs(&recent, target_tier);
+        if self.h19_activation.is_active(seed_header.daa_score) {
+            set.retain(|(_, escrow)| is_valid_escrow_pubkey(&escrow.as_bytes()));
+        }
         if set.is_empty() {
             if recent.is_empty() {
                 log_empty_cohort(seed, target_tier, "no bonded producer in the window");
@@ -777,6 +780,7 @@ impl VirtualStateProcessor {
             let tier = |t: u8, at: u64| {
                 if h14 {
                     trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at), Lineup::at(self.h18_activation, at))
+                        .map(|rules| rules.with_h19(self.h19_activation.is_active(at)))
                 } else {
                     None
                 }

@@ -1070,7 +1070,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 347,
             n_products: 249,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 32,
             layer_base: 315,
             embd_entry: 249,
@@ -1116,7 +1116,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 563,
             n_products: 241,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 40,
             layer_base: 523,
             embd_entry: 361,
@@ -1162,7 +1162,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 571,
             n_products: 329,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 48,
             layer_base: 523,
             embd_entry: 329,
@@ -1208,7 +1208,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 691,
             n_products: 497,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 64,
             layer_base: 627,
             embd_entry: 497,
@@ -1254,7 +1254,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 530,
             n_products: 375,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 27,
             layer_base: 503,
             embd_entry: 395,
@@ -1487,7 +1487,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 348,
                 n_products: 249,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 32,
                 layer_base: 316,
                 embd_entry: 250,
@@ -1537,7 +1537,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 347,
                 n_products: 249,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 32,
                 layer_base: 315,
                 embd_entry: 249,
@@ -1592,7 +1592,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 598,
                 n_products: 266,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30,
                 n_layers: 30,
                 layer_base: 568,
                 embd_entry: 266,
@@ -1642,7 +1642,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 1120,
                 n_products: 737,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48,
                 n_layers: 48,
                 layer_base: 1072,
                 embd_entry: 737,
@@ -1692,7 +1692,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 690,
                 n_products: 496,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 64,
                 layer_base: 626,
                 embd_entry: 496,
@@ -1742,7 +1742,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 777,
                 n_products: 534,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 42,
                 layer_base: 735,
                 embd_entry: 569,
@@ -1793,7 +1793,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_products: 768,
             },
             ctx: keryx_verifiable_inference::chain::ChainCtx {
-                recur_out_f16: true,
+                output_role_feed: false, recur_out_f16: true,
                 n_layers: 45,
                 layer_base: 1079,
                 embd_entry: 802,
@@ -1849,7 +1849,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_products: 546,
             },
             ctx: keryx_verifiable_inference::chain::ChainCtx {
-                recur_out_f16: true,
+                output_role_feed: false, recur_out_f16: true,
                 n_layers: 40,
                 layer_base: 832,
                 embd_entry: 546,
@@ -1901,6 +1901,16 @@ pub struct TraceRules {
     pub decision: Option<keryx_verifiable_inference::decision::DecisionCtx>,
     /// The stage-2 trace piece may come in parts.
     pub chain_parts: bool,
+}
+
+impl TraceRules {
+    /// The rules with their H19 changes, for a request accepted at/after `h19_activation`.
+    pub fn with_h19(mut self, active: bool) -> Self {
+        if let Some(chain) = &mut self.chain {
+            chain.output_role_feed = active;
+        }
+        self
+    }
 }
 
 /// Audit rules of `tier` in `lineup`; `prefix` selects the prefix rule and its manifests,
@@ -2915,6 +2925,8 @@ pub struct Params {
     pub ratio_probation_activation: ForkActivation,
     /// H18: the 8-tier lineup (`POM_TIERS_H18`) and its per-tier rules.
     pub h18_activation: ForkActivation,
+    /// H19 rules. On mainnet and testnet `toccata_activation` carries the same score.
+    pub h19_activation: ForkActivation,
     /// DAA window during which an escrow claim stays burnable (`collateral::SERVICE_BURNABLE_WINDOW_DAA`
     /// on mainnet; shrunk on test networks together with the depths).
     pub service_burnable_window_daa: u64,
@@ -3279,6 +3291,7 @@ impl Params {
             pad_margin_activation: self.pad_margin_activation,
             ratio_probation_activation: self.ratio_probation_activation,
             h18_activation: self.h18_activation,
+            h19_activation: self.h19_activation,
             service_burnable_window_daa: overrides.service_burnable_window_daa.unwrap_or(self.service_burnable_window_daa),
 
             chain_anchor: self.chain_anchor,
@@ -3520,6 +3533,7 @@ pub const MAINNET_PARAMS: Params = Params {
     pad_margin_activation: ForkActivation::new(H16_ACTIVATION_DAA),
     ratio_probation_activation: ForkActivation::new(H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
+    h19_activation: ForkActivation::never(),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: Some((CHAIN_ANCHOR_HASH, CHAIN_ANCHOR_DAA)),
     service_state_checkpoint: Some((SERVICE_STATE_CHECKPOINT_DAA, SERVICE_STATE_CHECKPOINT)),
@@ -3681,6 +3695,7 @@ pub const TESTNET_PARAMS: Params = Params {
     pad_margin_activation: ForkActivation::new(TESTNET_H16_ACTIVATION_DAA),
     ratio_probation_activation: ForkActivation::new(TESTNET_H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(TESTNET_H18_ACTIVATION_DAA),
+    h19_activation: ForkActivation::never(),
     service_burnable_window_daa: 6_000,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -3806,6 +3821,7 @@ pub const SIMNET_PARAMS: Params = Params {
     pad_margin_activation: ForkActivation::never(),
     ratio_probation_activation: ForkActivation::never(),
     h18_activation: ForkActivation::never(),
+    h19_activation: ForkActivation::never(),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -3925,6 +3941,7 @@ pub const DEVNET_PARAMS: Params = Params {
     pad_margin_activation: ForkActivation::never(),
     ratio_probation_activation: ForkActivation::never(),
     h18_activation: ForkActivation::never(),
+    h19_activation: ForkActivation::never(),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -4289,6 +4306,24 @@ mod pad_table_tests {
         }
         assert_eq!(pom_v5_pad_tiles(POM_TIERS_H18.len() as u8, true, Lineup::H18), 0);
         assert!(!lineup_tier_replaced(0, Lineup::H14, Lineup::H14));
+    }
+
+    #[test]
+    fn h19_trace_rules_only_open_the_output_role_feed() {
+        for tier in 0..H18_TIER_COUNT as u8 {
+            let Some(rules) = trace_rules(tier, true, true, true, true, Lineup::H18) else { continue };
+            assert!(!rules.chain.as_ref().unwrap().output_role_feed);
+            assert!(!rules.clone().with_h19(false).chain.unwrap().output_role_feed);
+            assert!(rules.with_h19(true).chain.unwrap().output_role_feed);
+        }
+    }
+
+    #[test]
+    fn h19_and_toccata_share_one_score() {
+        for p in [&MAINNET_PARAMS, &TESTNET_PARAMS] {
+            assert_eq!(p.h19_activation, p.toccata_activation);
+            assert!(p.h19_activation == ForkActivation::never() || p.h19_activation.daa_score() > p.h18_activation.daa_score());
+        }
     }
 
     #[test]

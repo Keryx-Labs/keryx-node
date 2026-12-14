@@ -48,6 +48,8 @@ pub struct ChainCtx {
     pub n_moe_out: u32,
     /// The recurrent output check allows for the f16 rounding of the recorded output.
     pub recur_out_f16: bool,
+    /// An output-role product may feed the split feed-forward of the trimmed last layer.
+    pub output_role_feed: bool,
 }
 /// Relative tolerance of a residual addition, per element.
 pub const EPS_RESID: f64 = 1e-6;
@@ -1219,6 +1221,11 @@ fn layer_role(role: u8, trimmed: bool) -> bool {
     role == manifest::ROLE_PRODUCT || (trimmed && role == manifest::ROLE_OUTPUT)
 }
 
+/// [`layer_role`] for the split feed-forward of `layer`.
+fn split_feed_role(role: u8, ctx: &ChainCtx, layer: u64) -> bool {
+    layer_role(role, ctx.output_role_feed && ctx.trim_last && layer + 1 == ctx.n_layers as u64)
+}
+
 /// Position of a residual point of `layer`.
 pub fn resid_position(ctx: &ChainCtx, resp: &ResponseCtx, layer: u64, d0: u64) -> Result<u64, Fail> {
     let n_pos = resp.n_pos as u64;
@@ -1904,7 +1911,7 @@ fn verify_loop_feed(tier: &TierCtx, ctx: &ChainCtx, seed: &Hash, op: &ResidOpeni
         (1, ResidAdd::SplitMoe(m), Some(er)) if ll.split.is_some() && op.feed == Default::default() => {
             let moe = ll.moe.ok_or(Fail::Shape)?;
             let de = open_entry(tier, &er.entry, moe.down_exps as u64)?;
-            if de.role != manifest::ROLE_PRODUCT || de.glu_form != manifest::FORM_NONE || de.n_exp < 2 || de.m != dim {
+            if !split_feed_role(de.role, ctx, layer) || de.glu_form != manifest::FORM_NONE || de.n_exp < 2 || de.m != dim {
                 return Err(Fail::Manifest);
             }
             let n_used = ctx.n_used as u64;
@@ -1917,7 +1924,7 @@ fn verify_loop_feed(tier: &TierCtx, ctx: &ChainCtx, seed: &Hash, op: &ResidOpeni
         // the dense half: one row of its down product, carried as a single-expert row
         (2, ResidAdd::SplitOut(o), Some(er)) if op.feed == Default::default() => {
             let de = open_entry(tier, &er.entry, ll.down as u64)?;
-            if de.role != manifest::ROLE_PRODUCT || de.glu_form != manifest::FORM_NONE || de.n_exp != 1 || de.m != dim {
+            if !split_feed_role(de.role, ctx, layer) || de.glu_form != manifest::FORM_NONE || de.n_exp != 1 || de.m != dim {
                 return Err(Fail::Manifest);
             }
             feed_row(tier, &shape, &pos_root, p.n_ubatch, (&de, ll.down as u64), (0, 0, 1), row, y_at(&o.mlp.bytes, row)?, (&er.x, &er.x_path), &er.row, None)
@@ -1994,6 +2001,34 @@ mod tests {
 
     fn honest_input(src: &[f32]) -> Vec<u8> {
         q8_1_row(&rms_norm(src, &norm_w(), EPS))
+    }
+
+    #[test]
+    fn output_products_feed_the_trimmed_last_layer_under_the_rule() {
+        let ctx = |trim_last, output_role_feed| ChainCtx {
+            n_layers: 4,
+            layer_base: 0,
+            embd_entry: 0,
+            eps: 1e-6,
+            embd_scale: 1.0,
+            trim_last,
+            n_used: 1,
+            n_attn: 0,
+            n_recur: 0,
+            seq_heads: 0,
+            n_sel: 0,
+            n_comp: 0,
+            n_engram: 0,
+            n_moe_out: 0,
+            recur_out_f16: false,
+            output_role_feed,
+        };
+        for (trim, rule) in [(false, false), (false, true), (true, false), (true, true)] {
+            for layer in 0..4 {
+                assert!(split_feed_role(manifest::ROLE_PRODUCT, &ctx(trim, rule), layer));
+                assert_eq!(split_feed_role(manifest::ROLE_OUTPUT, &ctx(trim, rule), layer), trim && rule && layer == 3);
+            }
+        }
     }
 
     #[test]

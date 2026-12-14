@@ -30,6 +30,7 @@ use keryx_consensus_core::{
     subnets::SubnetworkId,
     tx::TransactionOutpoint,
 };
+use keryx_consensus_core::config::params::ForkActivation;
 use keryx_database::prelude::StoreError;
 use keryx_hashes::Hash;
 use keryx_math::Uint256;
@@ -299,7 +300,8 @@ impl BlockBodyProcessor {
 
     /// H6: every block must announce an escrow key AND a valid delegation cert — a schnorr
     /// signature by the payout key over the escrow key. There is no opt-out: a coinbase without
-    /// both is invalid past the gate. Skipped alongside PoW (simnet / tests).
+    /// both is invalid past the gate. From H19 the escrow key is also a valid public key. Skipped
+    /// alongside PoW (simnet / tests).
     fn check_escrow_delegation(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
         if self.skip_opoi || !self.pom_v3_activation.is_active(block.header.daa_score) {
             return Ok(());
@@ -312,6 +314,7 @@ impl BlockBodyProcessor {
         ) else {
             return Err(RuleError::MissingEscrowDelegation);
         };
+        check_escrow_key(&escrow_pubkey, block.header.daa_score, self.h19_activation)?;
         let spk = &coinbase.miner_data.script_public_key;
         if !self.coinbase_manager.verify_escrow_delegation_cached(spk.version(), spk.script(), &escrow_pubkey, &esig) {
             return Err(RuleError::BadEscrowDelegation);
@@ -498,6 +501,14 @@ impl BlockBodyProcessor {
     }
 }
 
+/// From H19 an announced escrow key must be a valid public key.
+fn check_escrow_key(escrow_pubkey: &[u8; 32], daa_score: u64, h19_activation: ForkActivation) -> BlockProcessResult<()> {
+    if h19_activation.is_active(daa_score) && !keryx_consensus_core::collateral::is_valid_escrow_pubkey(escrow_pubkey) {
+        return Err(RuleError::InvalidEscrowKey);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -535,6 +546,16 @@ mod tests {
         };
         let output = TransactionOutput { value: 1, script_public_key: ScriptPublicKey::new(0, scriptvec!(0u8)), covenant: None };
         Transaction::new(TX_VERSION_TOCCATA, vec![input], vec![output], 0, lane, gas, vec![])
+    }
+
+    #[test]
+    fn escrow_keys_are_checked_from_h19() {
+        let (invalid, valid) = ([0x11u8; 32], [0x22u8; 32]);
+        let gate = super::ForkActivation::new(100);
+        assert!(super::check_escrow_key(&invalid, 99, gate).is_ok());
+        assert!(matches!(super::check_escrow_key(&invalid, 100, gate), Err(super::RuleError::InvalidEscrowKey)));
+        assert!(super::check_escrow_key(&valid, 100, gate).is_ok());
+        assert!(super::check_escrow_key(&invalid, u64::MAX - 1, super::ForkActivation::never()).is_ok());
     }
 
     #[test]
