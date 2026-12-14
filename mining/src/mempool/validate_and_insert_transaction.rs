@@ -303,6 +303,9 @@ impl Mempool {
         if consensus.ai_response_admission(&resp.request_hash, escrow.as_ref()) != Some(false) {
             return Ok(());
         }
+        if consensus.ai_request_is_drawn(&resp.request_hash) {
+            return Err(RuleError::RejectAiResponseNotAwaited(hex::encode(resp.request_hash)));
+        }
         let named_here = escrow.is_some_and(|e| self.ai_private_request_index.get(&resp.request_hash).is_some_and(|keys| keys.contains(&e)));
         let just_mined = self.accepted_transactions.has(&TransactionId::from_bytes(resp.request_hash));
         if !named_here && !just_mined {

@@ -811,11 +811,15 @@ impl ConsensusApi for Consensus {
         self.virtual_processor.awaited_opening_seed(response_txid)
     }
 
+    fn ai_request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {
+        self.virtual_processor.ai_request_is_drawn(request_hash)
+    }
+
     fn awaited_response_deadline(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> Option<u64> {
         self.virtual_processor.awaited_response_deadline(request_hash, escrow_pubkey)
     }
 
-    fn awaited_requests(&self, escrow_pubkey: &[u8; 32], request_hashes: &[[u8; 32]]) -> Option<Vec<([u8; 32], Option<u64>)>> {
+    fn awaited_requests(&self, escrow_pubkey: &[u8; 32], request_hashes: &[[u8; 32]]) -> Option<Vec<([u8; 32], keryx_consensus_core::collateral::RequestAwait)>> {
         self.virtual_processor.awaited_requests(escrow_pubkey, request_hashes, self.get_virtual_daa_score())
     }
 

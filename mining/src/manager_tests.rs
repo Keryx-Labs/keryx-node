@@ -302,6 +302,13 @@ mod tests {
         consensus.await_response(armed, late_key, 10);
         insert(signed_response(&late, armed, None)).unwrap();
         assert_eq!(insert(signed_response(&stranger, armed, None)), Err(RuleError::RejectAiResponseNotAwaited(hex::encode(armed))));
+
+        // Held under the draw rule, even a request a block just carried only takes drawn answers.
+        consensus.set_drawn_request(request_hash);
+        let drawn = escrow(5);
+        assert_eq!(insert(signed_response(&drawn, request_hash, None)), Err(RuleError::RejectAiResponseNotAwaited(hex::encode(request_hash))));
+        consensus.await_response(request_hash, drawn.x_only_public_key().0.serialize(), 10);
+        insert(signed_response(&drawn, request_hash, None)).unwrap();
     }
 
     /// Openings are admitted only for a response awaiting one, signed by its escrow key, one per

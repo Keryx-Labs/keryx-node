@@ -229,7 +229,7 @@ impl ConsensusSessionOwned {
 
     /// Await status of each known request of `request_hashes` for the identity of
     /// `escrow_pubkey`; `None` while the rule is not active.
-    pub fn get_awaited_requests(&self, escrow_pubkey: &[u8; 32], request_hashes: &[[u8; 32]]) -> Option<Vec<([u8; 32], Option<u64>)>> {
+    pub fn get_awaited_requests(&self, escrow_pubkey: &[u8; 32], request_hashes: &[[u8; 32]]) -> Option<Vec<([u8; 32], keryx_consensus_core::collateral::RequestAwait)>> {
         self.consensus.awaited_requests(escrow_pubkey, request_hashes)
     }
 

@@ -5,6 +5,7 @@ use crate::converter::feerate_estimate::{FeeEstimateConverter, FeeEstimateVerbos
 use crate::converter::{consensus::ConsensusConverter, index::IndexConverter, protocol::ProtocolConverter};
 use crate::limits::AddressLimiter;
 use async_trait::async_trait;
+use keryx_consensus_core::collateral::RequestAwait;
 use keryx_consensus_core::api::counters::ProcessingCounters;
 use keryx_consensus_core::daa_score_timestamp::DaaScoreTimestamp;
 use keryx_consensus_core::errors::block::RuleError;
@@ -1176,16 +1177,17 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         let hashes: Vec<[u8; 32]> = request.request_hashes.iter().map(|h| h.as_bytes()).collect();
         let statuses = request.escrow_pubkey.and_then(|escrow| session.get_awaited_requests(&escrow.as_bytes(), &hashes));
         let requests_checked = statuses.is_some();
-        let (mut awaited_requests, mut closed_requests) = (Vec::new(), Vec::new());
+        let (mut awaited_requests, mut closed_requests, mut undrawn_requests) = (Vec::new(), Vec::new(), Vec::new());
         for (rh, status) in statuses.unwrap_or_default() {
             match status {
-                Some(window_end_daa) => {
+                RequestAwait::Awaited { window_end_daa } => {
                     awaited_requests.push(RpcAwaitedRequest { request_hash: RpcHash::from_bytes(rh), window_end_daa })
                 }
-                None => closed_requests.push(RpcHash::from_bytes(rh)),
+                RequestAwait::Undrawn => undrawn_requests.push(RpcHash::from_bytes(rh)),
+                RequestAwait::Closed => closed_requests.push(RpcHash::from_bytes(rh)),
             }
         }
-        Ok(GetAwaitedOpeningsResponse { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked })
+        Ok(GetAwaitedOpeningsResponse { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked, undrawn_requests })
     }
 
     async fn get_tier_reserve_call(

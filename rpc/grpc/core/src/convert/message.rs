@@ -494,6 +494,7 @@ from!(item: RpcResult<&keryx_rpc_core::GetAwaitedOpeningsResponse>, protowire::G
             .collect(),
         closed_requests: item.closed_requests.iter().map(|h| h.to_string()).collect(),
         requests_checked: item.requests_checked,
+        undrawn_requests: item.undrawn_requests.iter().map(|h| h.to_string()).collect(),
         error: None,
     }
 });
@@ -1180,6 +1181,7 @@ try_from!(item: &protowire::GetAwaitedOpeningsResponseMessage, RpcResult<keryx_r
             .collect::<RpcResult<Vec<_>>>()?,
         closed_requests: item.closed_requests.iter().map(|h| RpcHash::from_str(h)).collect::<Result<Vec<_>, _>>()?,
         requests_checked: item.requests_checked,
+        undrawn_requests: item.undrawn_requests.iter().map(|h| RpcHash::from_str(h)).collect::<Result<Vec<_>, _>>()?,
     }
 });
 

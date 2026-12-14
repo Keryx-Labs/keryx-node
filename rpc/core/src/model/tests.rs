@@ -1232,6 +1232,7 @@ mod mockery {
                 awaited_requests: vec![RpcAwaitedRequest { request_hash: mock(), window_end_daa: mock() }],
                 closed_requests: vec![mock()],
                 requests_checked: true,
+                undrawn_requests: vec![mock()],
             }
         }
     }

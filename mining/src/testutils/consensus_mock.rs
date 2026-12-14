@@ -35,6 +35,7 @@ pub(crate) struct ConsensusMock {
     awaited_paths: RwLock<HashMap<[u8; 32], Vec<u64>>>,
     awaited_pieces: RwLock<HashMap<[u8; 32], u8>>,
     awaited_responses: RwLock<HashMap<([u8; 32], [u8; 32]), u64>>,
+    drawn_requests: RwLock<std::collections::HashSet<[u8; 32]>>,
     opening_deadlines: RwLock<HashMap<[u8; 32], u64>>,
     private_recipients: RwLock<HashMap<[u8; 32], Vec<[u8; 32]>>>,
     response_rule: RwLock<bool>,
@@ -55,6 +56,7 @@ impl ConsensusMock {
             awaited_paths: RwLock::new(HashMap::default()),
             awaited_pieces: RwLock::new(HashMap::default()),
             awaited_responses: RwLock::new(HashMap::default()),
+            drawn_requests: RwLock::new(std::collections::HashSet::default()),
             opening_deadlines: RwLock::new(HashMap::default()),
             private_recipients: RwLock::new(HashMap::default()),
             response_rule: RwLock::new(false),
@@ -99,6 +101,11 @@ impl ConsensusMock {
 
     pub(crate) fn await_response(&self, request_hash: [u8; 32], escrow_pubkey: [u8; 32], deadline: u64) {
         self.awaited_responses.write().insert((request_hash, escrow_pubkey), deadline);
+    }
+
+    /// Puts `request_hash` in the ledger under the service draw rule.
+    pub(crate) fn set_drawn_request(&self, request_hash: [u8; 32]) {
+        self.drawn_requests.write().insert(request_hash);
     }
 
     pub(crate) fn clear_awaited_response(&self, request_hash: [u8; 32], escrow_pubkey: [u8; 32]) {
@@ -183,6 +190,10 @@ impl ConsensusApi for ConsensusMock {
 
     fn private_request_recipients(&self, request_hash: &[u8; 32]) -> Option<Vec<[u8; 32]>> {
         self.private_recipients.read().get(request_hash).cloned()
+    }
+
+    fn ai_request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {
+        self.drawn_requests.read().contains(request_hash)
     }
 
     fn awaited_response_deadline(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> Option<u64> {

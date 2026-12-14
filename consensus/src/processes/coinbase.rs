@@ -773,6 +773,13 @@ mod tests {
     };
 
     #[test]
+    fn control_requests_are_paid_by_the_control_address() {
+        let address = Address::try_from("keryx:qqwz0mul0k7ut9952fal88k7wn6tanyyqwv23vmgzt56wldk96wjg3f0rftz7").unwrap();
+        assert_eq!(address.version, Version::PubKey);
+        assert_eq!(address.payload.as_slice(), keryx_consensus_core::config::params::SERVICE_CONTROL_KEY);
+    }
+
+    #[test]
     fn coinbase_outputs_limit_by_era() {
         let k = MAINNET_PARAMS.ghostdag_k() as u64;
         assert_eq!(k, 124, "10 BPS ghostdag K");

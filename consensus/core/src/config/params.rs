@@ -2542,6 +2542,7 @@ pub struct OverrideParams {
 
     pub toccata_activation: Option<ForkActivation>,
     pub zk_precompiles_activation: Option<ForkActivation>,
+    pub service_control_key: Option<keryx_hashes::Hash>,
 }
 
 impl From<Params> for OverrideParams {
@@ -2580,9 +2581,16 @@ impl From<Params> for OverrideParams {
             ratio_reward_window_daa: Some(p.ratio_reward_window_daa),
             toccata_activation: Some(p.toccata_activation),
             zk_precompiles_activation: Some(p.zk_precompiles_activation),
+            service_control_key: Some(p.service_control_key),
         }
     }
 }
+
+/// Key of the address whose AiRequests are control requests.
+pub const SERVICE_CONTROL_KEY: [u8; 32] = [
+    0x1c, 0x27, 0xef, 0x9f, 0x7d, 0xbd, 0xc5, 0x94, 0xb4, 0x52, 0x7b, 0xf3, 0x9e, 0xde, 0x74, 0xf4,
+    0xbe, 0xcc, 0x84, 0x03, 0x98, 0xa8, 0xb3, 0x68, 0x12, 0xe9, 0xa7, 0x7d, 0xb6, 0x2e, 0x9d, 0x24,
+];
 
 /// Consensus parameters. Contains settings and configurations which are consensus-sensitive.
 /// Changing one of these on a network node would exclude and prevent it from reaching consensus
@@ -2927,6 +2935,8 @@ pub struct Params {
     pub h18_activation: ForkActivation,
     /// H19 rules. On mainnet and testnet `toccata_activation` carries the same score.
     pub h19_activation: ForkActivation,
+    /// Key of the address that pays for control requests.
+    pub service_control_key: keryx_hashes::Hash,
     /// DAA window during which an escrow claim stays burnable (`collateral::SERVICE_BURNABLE_WINDOW_DAA`
     /// on mainnet; shrunk on test networks together with the depths).
     pub service_burnable_window_daa: u64,
@@ -3292,6 +3302,7 @@ impl Params {
             ratio_probation_activation: self.ratio_probation_activation,
             h18_activation: self.h18_activation,
             h19_activation: self.h19_activation,
+            service_control_key: overrides.service_control_key.unwrap_or(self.service_control_key),
             service_burnable_window_daa: overrides.service_burnable_window_daa.unwrap_or(self.service_burnable_window_daa),
 
             chain_anchor: self.chain_anchor,
@@ -3534,6 +3545,7 @@ pub const MAINNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::new(H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::never(),
+    service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: Some((CHAIN_ANCHOR_HASH, CHAIN_ANCHOR_DAA)),
     service_state_checkpoint: Some((SERVICE_STATE_CHECKPOINT_DAA, SERVICE_STATE_CHECKPOINT)),
@@ -3696,6 +3708,7 @@ pub const TESTNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::new(TESTNET_H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(TESTNET_H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::never(),
+    service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     service_burnable_window_daa: 6_000,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -3822,6 +3835,7 @@ pub const SIMNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::never(),
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
+    service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -3942,6 +3956,7 @@ pub const DEVNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::never(),
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
+    service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,

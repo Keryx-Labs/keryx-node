@@ -317,6 +317,7 @@ declare! {
         awaitedRequests: { requestHash: HexString; windowEndDaa: bigint }[];
         closedRequests: HexString[];
         requestsChecked: boolean;
+        undrawnRequests: HexString[];
     }
 
     /**

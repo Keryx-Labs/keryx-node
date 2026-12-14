@@ -261,6 +261,11 @@ pub struct TraceInputs<'a> {
     /// Whether an opening naming its seed block is judged only against an audit drawn from that
     /// block, and passed over otherwise.
     pub seed_bind: bool,
+    /// Service draw rule: the `(identity, escrow key, blocks produced)` of the miners eligible at
+    /// this block for a tier. A request accepted by this block is answered by drawn miners.
+    pub service_draw: Option<&'a dyn Fn(u8) -> Vec<(Hash, Hash, u64)>>,
+    /// Control requests accepted by this block: the whole cohort answers them, without a draw.
+    pub control: &'a [[u8; 32]],
 }
 
 const TRACE_TIER_UNKNOWN: u8 = u8::MAX;
@@ -936,6 +941,61 @@ fn lineup_from(h18: Option<u64>, accepted_daa: u64) -> Lineup {
 /// Domain separator of the reward draw seed.
 pub const REWARD_DRAW_DOMAIN: &[u8] = b"KeryxRewardDrawV1";
 
+/// Miners drawn per round to answer a request under the service draw.
+pub const SERVICE_DRAW_MINERS: usize = 3;
+/// Rounds of a service draw, at most.
+pub const SERVICE_DRAW_ROUNDS: u8 = 3;
+/// Delay between a request's acceptance and the chain block that seeds its first round.
+pub const SERVICE_DRAW_DELAY_DAA: u64 = 10;
+/// Unanswered requests from which a miner is only drawn when nobody else is left.
+pub const SERVICE_DRAW_BUSY_REQUESTS: usize = 2;
+/// Domain separator of the service draw seed.
+pub const SERVICE_DRAW_DOMAIN: &[u8] = b"KeryxServiceDrawV1";
+
+/// Seed of pick `pick` of round `round` of the service draw of `request_hash`.
+pub fn service_draw_seed(chain_hash: &Hash, request_hash: &[u8; 32], round: u8, pick: u8) -> [u8; 32] {
+    let mut hasher = blake2b_simd::Params::new().hash_length(32).to_state();
+    hasher.update(SERVICE_DRAW_DOMAIN);
+    hasher.update(&chain_hash.as_bytes());
+    hasher.update(request_hash);
+    hasher.update(&[round, pick]);
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(hasher.finalize().as_bytes());
+    seed
+}
+
+/// Draws up to [`SERVICE_DRAW_MINERS`] identities of `weights` without replacement, each pick in
+/// proportion to the weights; those in `busy` are only drawn once the others are exhausted.
+/// Sorted.
+pub fn draw_service_miners(
+    chain_hash: &Hash,
+    request_hash: &[u8; 32],
+    round: u8,
+    weights: &std::collections::BTreeMap<Hash, u64>,
+    busy: &std::collections::BTreeSet<Hash>,
+) -> Vec<Hash> {
+    let (last, first): (Vec<_>, Vec<_>) = weights.iter().map(|(id, w)| (*id, (*w).max(1))).partition(|(id, _)| busy.contains(id));
+    let mut drawn = Vec::with_capacity(SERVICE_DRAW_MINERS);
+    for mut pool in [first, last] {
+        while drawn.len() < SERVICE_DRAW_MINERS && !pool.is_empty() {
+            let total: u64 = pool.iter().map(|(_, w)| w).sum();
+            let seed = service_draw_seed(chain_hash, request_hash, round, drawn.len() as u8);
+            let mut x = u64::from_le_bytes(seed[..8].try_into().unwrap()) % total;
+            let i = pool
+                .iter()
+                .position(|(_, w)| {
+                    let hit = x < *w;
+                    x = x.saturating_sub(*w);
+                    hit
+                })
+                .unwrap();
+            drawn.push(pool.remove(i).0);
+        }
+    }
+    drawn.sort_unstable();
+    drawn
+}
+
 /// Seed of the reward draw of `request_hash` closed by the chain block `chain_hash`.
 pub fn reward_draw_seed(chain_hash: &Hash, request_hash: &[u8; 32]) -> [u8; 32] {
     let mut hasher = blake2b_simd::Params::new().hash_length(32).to_state();
@@ -1043,6 +1103,15 @@ pub fn eligible_pairs(recent: &[(Hash, u8, Hash)], target_tier: u8) -> Vec<(Hash
     set
 }
 
+/// [`eligible_pairs`] with the number of `target_tier` blocks each pair produced.
+pub fn weighted_pairs(recent: &[(Hash, u8, Hash)], target_tier: u8) -> Vec<(Hash, Hash, u64)> {
+    let mut set: std::collections::BTreeMap<(Hash, Hash), u64> = Default::default();
+    for (id, _, escrow) in recent.iter().filter(|(_, t, _)| *t == target_tier) {
+        *set.entry((*id, *escrow)).or_default() += 1;
+    }
+    set.into_iter().map(|((id, escrow), n)| (id, escrow, n)).collect()
+}
+
 /// Draws the responsible miner from `eligible`, skipping `excluded` (miners that already missed
 /// this request). Falls back to the full set when exclusion empties it, so a lone producer stays
 /// drawable — his repeat misses are what escalates.
@@ -1140,6 +1209,30 @@ struct PendingRequest {
     fit_proven: bool,
     /// Open reward draw under the draw rule.
     draw: Option<RewardDraw>,
+    /// Present for a request under the service draw rule.
+    service_draw: Option<ServiceDraw>,
+}
+
+/// Progress of the service draw of a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ServiceDraw {
+    /// Whether the recipients were checked against the cohort.
+    checked: bool,
+    /// Rounds drawn so far.
+    round: u8,
+    /// Identities drawn so far, sorted.
+    drawn: Vec<Hash>,
+}
+
+/// What a pending request expects from a miner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestAwait {
+    /// An answer before `window_end_daa` (zero before the request is armed).
+    Awaited { window_end_daa: u64 },
+    /// Nothing yet: the miner may be drawn later.
+    Undrawn,
+    /// Nothing anymore.
+    Closed,
 }
 
 impl PendingRequest {
@@ -1623,6 +1716,9 @@ impl ServiceLedger {
                 prompt_len,
                 fit_proven: false,
                 draw: None,
+                service_draw: traces
+                    .filter(|tr| tr.service_draw.is_some() && !tr.control.contains(rh))
+                    .map(|_| ServiceDraw::default()),
             });
             if let Some(tr) = traces.filter(|tr| tr.shape) {
                 let rules = (tr.tier)(entry.tier, daa);
@@ -1920,8 +2016,10 @@ impl ServiceLedger {
                             lineup_from(self.h18_activation_daa, req.accepted_daa),
                         )
                         .is_some_and(|safe| req.prompt_len > safe);
+                    let relay = req.service_draw.as_ref().is_some_and(|d| d.round < SERVICE_DRAW_ROUNDS)
+                        && !audit.cohort.iter().any(|m| audit.responded.contains(m));
                     self.drop_draw_candidates(&rh, &late);
-                    if let Some(tr) = traces {
+                    if let Some(tr) = traces.filter(|_| !relay) {
                         self.close_or_hold_draw(&rh, &tr.chain_hash, &awaiting, warmup, &mut outcome);
                     }
                     let one_miss = traces.is_some_and(|tr| tr.one_miss);
@@ -1970,16 +2068,38 @@ impl ServiceLedger {
                             opening_missing: false,
                         });
                     }
-                    self.pending.remove(&rh);
+                    if relay {
+                        let req = self.pending.get_mut(&rh).unwrap();
+                        req.audit = None;
+                        req.draw = None;
+                    } else {
+                        self.pending.remove(&rh);
+                    }
                 }
                 Some(_) => {}
                 None if daa > req.accepted_daa => {
-                    let mut set = cohort(req.tier);
+                    let drawn = match traces.and_then(|tr| tr.service_draw.filter(|_| req.service_draw.is_some()).map(|pool| (tr, pool))) {
+                        Some((tr, pool)) => {
+                            let waits = req.service_draw.as_ref().is_some_and(|d| d.checked && d.round == 0);
+                            if waits && daa < req.accepted_daa + SERVICE_DRAW_DELAY_DAA {
+                                continue;
+                            }
+                            let pool = pool(req.tier);
+                            match self.draw_service_round(&rh, &tr.chain_hash, daa, pool) {
+                                Some(set) => Some(set),
+                                None => continue,
+                            }
+                        }
+                        None => None,
+                    };
+                    let req = self.pending.get(&rh).unwrap();
+                    let is_drawn = drawn.is_some();
+                    let mut set = drawn.unwrap_or_else(|| cohort(req.tier));
                     // A private request is sealed to its target cohort. One that leaves out more
                     // than the tolerance is unservable. Otherwise it obligates (and pays) only
                     // the members it was sealed to: the others cannot read it, so they are
                     // neither audited for it nor able to claim its vault.
-                    if !req.recipients.is_empty() {
+                    if !is_drawn && !req.recipients.is_empty() {
                         let escrows: Vec<Hash> = set.iter().map(|(_, escrow)| *escrow).collect();
                         let target = private_target_cohort(&req.cohort_seed, &escrows);
                         let uncovered = target.iter().filter(|e| req.recipients.binary_search(e).is_err()).count();
@@ -2060,7 +2180,14 @@ impl ServiceLedger {
         }
 
         for rh in armed_v3 {
-            self.set_queued_window(&rh, daa);
+            let whole = self.set_queued_window(&rh, daa);
+            if !whole
+                && self.pending.get(&rh).is_some_and(|r| {
+                    r.service_draw.as_ref().is_some_and(|d| d.round > 1) && r.audit.as_ref().is_some_and(|a| a.responded.is_empty())
+                })
+            {
+                self.pending.remove(&rh);
+            }
         }
 
         for identity in served_at_arm {
@@ -2461,21 +2588,38 @@ impl ServiceLedger {
             .then_some(audit.window_end_daa)
     }
 
-    /// Await status of `request_hash` for the identity of `escrow_pubkey`: `None` when the
-    /// request is not pending, `Some(None)` once it no longer awaits that identity, otherwise
-    /// the answer window end (zero before the audit arms).
-    pub fn request_await_status(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> Option<Option<u64>> {
+    /// What `request_hash` expects from the identity of `escrow_pubkey`; `None` when the request
+    /// is not pending.
+    pub fn request_await_status(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> Option<RequestAwait> {
         let req = self.pending.get(request_hash)?;
-        if req.audit.is_none() {
-            return Some(Some(0));
+        if let Some(window_end_daa) = self.awaited_response_deadline(request_hash, escrow_pubkey) {
+            return Some(RequestAwait::Awaited { window_end_daa });
         }
-        Some(self.awaited_response_deadline(request_hash, escrow_pubkey))
+        let Some(draw) = &req.service_draw else {
+            return Some(if req.audit.is_none() { RequestAwait::Awaited { window_end_daa: 0 } } else { RequestAwait::Closed });
+        };
+        let escrow = escrow_miner_key(escrow_pubkey);
+        let sealed = req.recipients.is_empty() || req.recipients.binary_search(&escrow).is_ok();
+        let relayed = match &req.audit {
+            None => true,
+            Some(a) => {
+                draw.round < SERVICE_DRAW_ROUNDS
+                    && !a.delegations.iter().any(|(e, _)| *e == escrow)
+                    && !a.cohort.iter().any(|m| a.responded.contains(m))
+            }
+        };
+        Some(if sealed && relayed { RequestAwait::Undrawn } else { RequestAwait::Closed })
+    }
+
+    /// Whether `request_hash` is pending under the service draw rule.
+    pub fn request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {
+        self.pending.get(request_hash).is_some_and(|r| r.service_draw.is_some())
     }
 
     /// Whether a response to `request_hash` signed by `escrow_pubkey` can still count: the
-    /// request is pending and not armed yet, or armed and awaiting that responder.
+    /// request awaits that responder, or is pending and not armed yet outside the draw rule.
     pub fn response_admissible(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> bool {
-        self.pending.get(request_hash).is_some_and(|r| r.audit.is_none())
+        self.pending.get(request_hash).is_some_and(|r| r.audit.is_none() && r.service_draw.is_none())
             || self.awaited_response_deadline(request_hash, escrow_pubkey).is_some()
     }
 
@@ -2722,9 +2866,10 @@ impl ServiceLedger {
 
     /// Sets the per-member queue and the deadline of an audit just armed under the v3 window:
     /// each member's queue is the work of the other armed requests it has not answered yet.
-    fn set_queued_window(&mut self, rh: &[u8; 32], daa: u64) {
-        let Some(req) = self.pending.get(rh) else { return };
-        let Some(audit) = req.audit.as_ref() else { return };
+    /// Returns whether the deadline fits the ledger horizon whole.
+    fn set_queued_window(&mut self, rh: &[u8; 32], daa: u64) -> bool {
+        let Some(req) = self.pending.get(rh) else { return true };
+        let Some(audit) = req.audit.as_ref() else { return true };
         let queue: Vec<(u64, bool)> = audit
             .cohort
             .iter()
@@ -2751,12 +2896,62 @@ impl ServiceLedger {
             .collect();
         let own = service_window_daa_v3(req.tier, req.prompt_len, req.max_tokens, self.lineup_at(req.accepted_daa));
         let horizon_end = req.accepted_daa + SERVICE_LEDGER_HORIZON_DAA - 2;
-        let end = (daa + own + queue.iter().map(|(q, _)| *q).max().unwrap_or(0)).min(horizon_end);
+        let whole_end = daa + own + queue.iter().map(|(q, _)| *q).max().unwrap_or(0);
+        let end = whole_end.min(horizon_end);
         let audit = self.pending.get_mut(rh).unwrap().audit.as_mut().unwrap();
         audit.window_end_daa = end;
         if let Some(w) = audit.v3.as_mut() {
             w.queue = queue;
         }
+        whole_end <= horizon_end
+    }
+
+    /// Draws the next round of `rh` among `pool`, the `(identity, escrow key, blocks produced)`
+    /// eligible now. `None` while the first round waits for its seed; the drawn `(identity,
+    /// escrow key)` pairs otherwise, empty when the request can no longer be served.
+    fn draw_service_round(&mut self, rh: &[u8; 32], chain_hash: &Hash, daa: u64, mut pool: Vec<(Hash, Hash, u64)>) -> Option<Vec<(Hash, Hash)>> {
+        let req = self.pending.get(rh)?;
+        let state = req.service_draw.as_ref()?;
+        if !req.recipients.is_empty() {
+            if !state.checked {
+                let escrows: Vec<Hash> = pool.iter().map(|(_, escrow, _)| *escrow).collect();
+                let target = private_target_cohort(&req.cohort_seed, &escrows);
+                let uncovered = target.iter().filter(|e| req.recipients.binary_search(e).is_err()).count();
+                if uncovered > private_cohort_tolerance(target.len()) {
+                    return Some(Vec::new());
+                }
+            }
+            pool.retain(|(_, escrow, _)| req.recipients.binary_search(escrow).is_ok());
+        }
+        pool.retain(|(id, _, _)| state.drawn.binary_search(id).is_err());
+        let mut weights: std::collections::BTreeMap<Hash, u64> = Default::default();
+        for (id, _, n) in pool.iter() {
+            *weights.entry(*id).or_default() += n;
+        }
+        let waits = state.round == 0 && weights.len() > SERVICE_DRAW_MINERS && daa < req.accepted_daa + SERVICE_DRAW_DELAY_DAA;
+        let round = state.round + 1;
+        let busy = if waits { Default::default() } else { self.busy_miners() };
+        let state = self.pending.get_mut(rh)?.service_draw.as_mut()?;
+        state.checked = true;
+        if waits {
+            return None;
+        }
+        let drawn = draw_service_miners(chain_hash, rh, round, &weights, &busy);
+        state.round = round;
+        state.drawn.extend(drawn.iter().copied());
+        state.drawn.sort_unstable();
+        Some(pool.into_iter().filter(|(id, _, _)| drawn.binary_search(id).is_ok()).map(|(id, escrow, _)| (id, escrow)).collect())
+    }
+
+    /// Identities that owe [`SERVICE_DRAW_BUSY_REQUESTS`] answers or more.
+    fn busy_miners(&self) -> std::collections::BTreeSet<Hash> {
+        let mut owed: std::collections::BTreeMap<Hash, usize> = Default::default();
+        for audit in self.pending.values().filter_map(|r| r.audit.as_ref()) {
+            for id in audit.cohort.iter().filter(|id| !audit.responded.contains(id)) {
+                *owed.entry(*id).or_default() += 1;
+            }
+        }
+        owed.into_iter().filter(|(_, n)| *n >= SERVICE_DRAW_BUSY_REQUESTS).map(|(id, _)| id).collect()
     }
 
     /// The small reorg-restore state: everything but the vault (whose restore goes through the
@@ -2820,9 +3015,13 @@ impl ServiceLedger {
     }
 
     /// The miner's strike state: the folded delta, falling back to the persisted baseline.
-    /// Whether a traced response answers a request the ledger holds, from one of its recipients.
+    /// Whether a traced response answers a request the ledger holds, from one of its recipients,
+    /// drawn if its request is under the draw rule.
     fn trace_response_known(&self, ev: &TraceResponseEvent) -> bool {
-        self.pending.get(&ev.request_hash).is_some_and(|r| r.recipients.is_empty() || r.recipients.contains(&ev.responder))
+        self.pending.get(&ev.request_hash).is_some_and(|r| {
+            (r.recipients.is_empty() || r.recipients.contains(&ev.responder))
+                && (r.service_draw.is_none() || r.audit.as_ref().is_none_or(|a| a.delegations.iter().any(|(e, _)| *e == ev.responder)))
+        })
     }
 
     /// Whether the miner already took a strike in the block at `daa`: under the sanction rule a
@@ -2939,6 +3138,10 @@ const SNAPSHOT_ENCODING_VERSION_PARTS: u8 = 16;
 /// Version 16 with the selection halves already proven after each entry's trace parts
 /// (`[n: u32] n × [response_txid: 32] [parts: u8] [selection halves: u8]`).
 const SNAPSHOT_ENCODING_VERSION_SEL_PARTS: u8 = 17;
+/// Sections of version 17 (the trace parts possibly empty) followed by the pending requests under
+/// the service draw rule (`[n: u32] n × [request_hash: 32] [checked: u8] [round: u8] [k: u32]
+/// k × [identity: 32]`, pending order, ascending identities), not empty.
+const SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW: u8 = 18;
 /// Children an attention phase may commit.
 const MAX_ATTN_CHILDREN: u64 = 1 << 16;
 
@@ -3031,7 +3234,11 @@ impl ServiceLedgerSnapshot {
             self.early_traces.iter().filter_map(|(k, t)| t.answer_root.as_ref().map(|r| (k, r))).collect();
         let parted: Vec<(&[u8; 32], u8, u8)> =
             self.trace_audits.iter().filter(|(_, a)| a.trace_parts != 0 || a.sel_parts != 0).map(|(k, a)| (k, a.trace_parts, a.sel_parts)).collect();
-        let version = if parted.iter().any(|&(_, _, sel)| sel != 0) {
+        let service_drawn: Vec<(&[u8; 32], &ServiceDraw)> =
+            self.pending.iter().filter_map(|(rh, r)| r.service_draw.as_ref().map(|d| (rh, d))).collect();
+        let version = if !service_drawn.is_empty() {
+            SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW
+        } else if parted.iter().any(|&(_, _, sel)| sel != 0) {
             SNAPSHOT_ENCODING_VERSION_SEL_PARTS
         } else if !parted.is_empty() {
             SNAPSHOT_ENCODING_VERSION_PARTS
@@ -3324,6 +3531,15 @@ impl ServiceLedgerSnapshot {
                 }
             }
         }
+        if version >= SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW {
+            out.extend_from_slice(&(service_drawn.len() as u32).to_le_bytes());
+            for (rh, d) in service_drawn {
+                out.extend_from_slice(rh);
+                out.push(d.checked as u8);
+                out.push(d.round);
+                put_hashes(&mut out, &d.drawn);
+            }
+        }
         out
     }
 
@@ -3349,6 +3565,7 @@ impl ServiceLedgerSnapshot {
                 | SNAPSHOT_ENCODING_VERSION_ANSWER
                 | SNAPSHOT_ENCODING_VERSION_PARTS
                 | SNAPSHOT_ENCODING_VERSION_SEL_PARTS
+                | SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW
         ) {
             return Err("unsupported snapshot encoding".into());
         }
@@ -3412,6 +3629,7 @@ impl ServiceLedgerSnapshot {
                 prompt_len: 0,
                 fit_proven: false,
                 draw: None,
+                service_draw: None,
             };
             if snap.pending.insert(rh, req).is_some() {
                 return Err("malformed pending".into());
@@ -3765,7 +3983,7 @@ impl ServiceLedgerSnapshot {
         }
         if version >= SNAPSHOT_ENCODING_VERSION_PARTS {
             let n = r.u32()?;
-            if n == 0 {
+            if n == 0 && version < SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW {
                 return Err("empty trace parts section".into());
             }
             for _ in 0..n {
@@ -3787,6 +4005,27 @@ impl ServiceLedgerSnapshot {
                         a.sel_parts = sel;
                     }
                     _ => return Err("malformed trace parts section".into()),
+                }
+            }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW {
+            let n = r.u32()?;
+            if n == 0 {
+                return Err("empty service draw section".into());
+            }
+            for _ in 0..n {
+                let rh = r.key()?;
+                let checked = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("malformed service draw section".into()),
+                };
+                let round = r.u8()?;
+                let drawn = r.hashes()?;
+                let ok = round <= SERVICE_DRAW_ROUNDS && (checked || round == 0) && (round > 0 || drawn.is_empty()) && drawn.is_sorted_by(|a, b| a < b);
+                match snap.pending.get_mut(&rh) {
+                    Some(p) if ok && p.service_draw.is_none() => p.service_draw = Some(ServiceDraw { checked, round, drawn }),
+                    _ => return Err("malformed service draw section".into()),
                 }
             }
         }
@@ -5535,6 +5774,8 @@ mod tests {
                     window_v3: false,
                     dedup: false,
                     seed_bind: self.seed_bind,
+                    service_draw: None,
+                    control: &[],
                     untraced_silence: false,
                     own_shape: self.own_shape,
                     one_miss: false,
@@ -6173,6 +6414,8 @@ mod tests {
                     window_v3: false,
                     dedup: false,
                     seed_bind: false,
+                    service_draw: None,
+                    control: &[],
                     untraced_silence: false,
                     own_shape: false,
                     one_miss: false,
@@ -7081,6 +7324,10 @@ mod tests {
             one_miss: bool,
             /// Uniform-strike rule.
             uniform_strikes: bool,
+            /// Service draw rule, with the blocks each cohort member produced.
+            service_draw: Option<u64>,
+            /// Control requests of the run.
+            control: Vec<[u8; 32]>,
         }
 
         impl Net {
@@ -7102,6 +7349,8 @@ mod tests {
                     own_shape: false,
                     one_miss: false,
                     uniform_strikes: false,
+                    service_draw: None,
+                    control: Vec::new(),
                 }
             }
 
@@ -7147,6 +7396,8 @@ mod tests {
                         })
                     })
                     .collect();
+                let pool: Vec<(Hash, Hash, u64)> = self.cohort.iter().map(|m| (*m, *m, self.service_draw.unwrap_or(0))).collect();
+                let drawable = |_: u8| pool.clone();
                 let tr = TraceInputs {
                     chain_hash: chain,
                     responses: &events,
@@ -7160,6 +7411,8 @@ mod tests {
                     window_v3: self.window_v3,
                     dedup: self.dedup,
                     seed_bind: false,
+                    service_draw: self.service_draw.map(|_| &drawable as &dyn Fn(u8) -> Vec<(Hash, Hash, u64)>),
+                    control: &self.control,
                     untraced_silence: self.untraced_silence,
                     own_shape: self.own_shape,
                     one_miss: self.one_miss,
@@ -7213,6 +7466,286 @@ mod tests {
                 v.sort_unstable();
                 v
             }
+        }
+
+        /// Ten producers under every H18 rule of the harness and the service draw.
+        fn draw_net(n: u8) -> Net {
+            let mut net = Net::new(true, true, (1..=n).map(id).collect());
+            net.sanction = true;
+            net.one_miss = true;
+            net.uniform_strikes = true;
+            net.service_draw = Some(1);
+            net
+        }
+
+        fn cohort(net: &Net, rh: &[u8; 32]) -> Vec<Hash> {
+            net.ledger.audit_cohort(rh).unwrap_or_default()
+        }
+
+        #[test]
+        fn service_draw_follows_the_blocks_produced_without_replacement() {
+            let weights: std::collections::BTreeMap<Hash, u64> = [(id(1), 900), (id(2), 50), (id(3), 25), (id(4), 25)].into();
+            let mut first = 0;
+            let mut seen = [0u32; 5];
+            for i in 0..4_000u32 {
+                let mut rh = [0u8; 32];
+                rh[..4].copy_from_slice(&i.to_le_bytes());
+                let drawn = draw_service_miners(&chain(1), &rh, 1, &weights, &Default::default());
+                assert_eq!(drawn, draw_service_miners(&chain(1), &rh, 1, &weights, &Default::default()));
+                assert_eq!(drawn.len(), SERVICE_DRAW_MINERS);
+                assert!(drawn.is_sorted_by(|a, b| a < b));
+                drawn.iter().for_each(|d| seen[d.as_bytes()[0] as usize] += 1);
+                let one: std::collections::BTreeSet<Hash> = [id(2), id(3), id(4)].into();
+                assert!(draw_service_miners(&chain(1), &rh, 1, &weights, &one).contains(&id(1)), "the others are busy");
+                let x = u64::from_le_bytes(service_draw_seed(&chain(1), &rh, 1, 0)[..8].try_into().unwrap()) % 1_000;
+                first += (x < 900) as u32;
+            }
+            assert!((3_500..3_700).contains(&first), "{first}");
+            assert!(seen[1] > 3_950 && seen[2] > seen[3], "{seen:?}");
+            let busy: std::collections::BTreeSet<Hash> = [id(1)].into();
+            assert_eq!(draw_service_miners(&chain(1), &RH, 1, &weights, &busy), vec![id(2), id(3), id(4)]);
+            assert!(draw_service_miners(&chain(1), &RH, 1, &Default::default(), &busy).is_empty());
+            let round = |r| (0..40u8).map(|c| draw_service_miners(&chain(c), &RH, r, &weights, &Default::default())).collect::<Vec<_>>();
+            assert_ne!(round(1), round(2));
+        }
+
+        #[test]
+        fn weighted_pairs_count_the_blocks_of_the_tier() {
+            let recent = [(id(1), 0u8, id(9)), (id(2), 1, id(9)), (id(1), 0, id(9)), (id(1), 0, id(8)), (id(3), 0, id(3))];
+            let pairs = weighted_pairs(&recent, 0);
+            assert_eq!(pairs, vec![(id(1), id(8), 1), (id(1), id(9), 2), (id(3), id(3), 1)]);
+            assert_eq!(pairs.iter().map(|(a, b, _)| (*a, *b)).collect::<Vec<_>>(), eligible_pairs(&recent, 0));
+        }
+
+        #[test]
+        fn only_the_drawn_miners_owe_and_are_credited() {
+            let mut net = draw_net(10);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            for daa in 101..100 + SERVICE_DRAW_DELAY_DAA {
+                net.fold(daa, chain(daa as u8), &[], &[]);
+                assert_eq!(net.ledger.audit_cohort(&RH), None, "the seed block is not there yet");
+            }
+            net.fold(100 + SERVICE_DRAW_DELAY_DAA, chain(9), &[], &[]);
+            let drawn = cohort(&net, &RH);
+            let weights = net.cohort.iter().map(|m| (*m, 1)).collect();
+            assert_eq!(drawn, draw_service_miners(&chain(9), &RH, 1, &weights, &Default::default()));
+            let other = *net.cohort.iter().find(|m| !drawn.contains(m)).unwrap();
+            net.fold(112, chain(2), &[], &[(RH, other, Some((100, 300))), (RH, drawn[0], Some((100, 300)))]);
+            assert_eq!(net.ledger.pending.get(&RH).unwrap().audit.as_ref().unwrap().responded, vec![drawn[0]]);
+            assert!(net.ledger.trace_audits.values().all(|a| a.responder == drawn[0]), "only a drawn answer is audited");
+            let end = net.window_end(&RH);
+            let out = net.fold(end + 1, chain(3), &[], &[]);
+            assert_eq!(Net::struck(&out), drawn[1..].to_vec());
+            assert_eq!(net.ledger.pending_len(), 0, "an answered request is not relayed");
+        }
+
+        #[test]
+        fn a_control_request_obligates_the_whole_cohort() {
+            let mut net = draw_net(10);
+            net.control = vec![RH];
+            net.fold(100, chain(1), &[(RH, 256), (RH2, 256)], &[]);
+            assert!(!net.ledger.request_is_drawn(&RH));
+            assert!(net.ledger.request_is_drawn(&RH2));
+            net.fold(101, chain(2), &[], &[]);
+            assert_eq!(cohort(&net, &RH), net.cohort);
+            assert!(cohort(&net, &RH2).is_empty(), "the other request waits for its draw");
+            net.fold(102, chain(3), &[], &[(RH, id(4), Some((100, 300)))]);
+            let end = net.window_end(&RH);
+            let out = net.fold(end + 1, chain(4), &[], &[]);
+            let of_control: Vec<Hash> = out.misses.iter().filter(|m| m.request_hash == RH).map(|m| m.miner).collect();
+            assert_eq!(of_control, net.cohort.iter().copied().filter(|m| *m != id(4)).collect::<Vec<_>>());
+            assert!(!net.ledger.pending.contains_key(&RH), "never relayed");
+        }
+
+        #[test]
+        fn a_small_cohort_is_drawn_whole_at_once() {
+            let mut net = draw_net(SERVICE_DRAW_MINERS as u8);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            assert_eq!(cohort(&net, &RH), net.cohort);
+            let end = net.window_end(&RH);
+            assert_eq!(Net::struck(&net.fold(end + 1, chain(3), &[], &[])), net.cohort);
+            net.fold(end + 2, chain(4), &[], &[]);
+            assert_eq!(net.ledger.pending_len(), 0, "nobody is left to draw");
+        }
+
+        #[test]
+        fn a_silent_round_is_relayed_to_other_miners_three_times_at_most() {
+            let mut net = draw_net(20);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            let mut daa = 110;
+            let mut seen: Vec<Hash> = Vec::new();
+            for round in 1..=SERVICE_DRAW_ROUNDS {
+                net.fold(daa, chain(daa as u8), &[], &[]);
+                let drawn = cohort(&net, &RH);
+                assert_eq!(drawn.len(), SERVICE_DRAW_MINERS);
+                assert!(drawn.iter().all(|m| !seen.contains(m)));
+                seen.extend(drawn.iter().copied());
+                assert_eq!(net.ledger.pending.get(&RH).unwrap().service_draw.as_ref().unwrap().round, round);
+                let end = net.window_end(&RH);
+                let out = net.fold(end + 1, chain(3), &[], &[]);
+                assert_eq!(Net::struck(&out), drawn);
+                assert!(out.rewards.is_empty());
+                daa = end + 2;
+            }
+            assert_eq!(net.ledger.pending_len(), 0);
+            assert!(daa < 100 + SERVICE_LEDGER_HORIZON_DAA);
+        }
+
+        #[test]
+        fn a_relayed_request_pays_the_miner_that_answers_it() {
+            let mut net = draw_net(20);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            net.fold(110, chain(3), &[], &[]);
+            let end = net.window_end(&RH);
+            net.fold(end + 1, chain(4), &[], &[]);
+            net.fold(end + 2, chain(5), &[], &[]);
+            let drawn = cohort(&net, &RH);
+            net.fold(end + 3, chain(6), &[], &[(RH, drawn[1], None)]);
+            let end = net.window_end(&RH);
+            let out = net.fold(end + 1, chain(7), &[], &[]);
+            assert_eq!(out.rewards.iter().map(|r| (r.winner, r.amount)).collect::<Vec<_>>(), vec![(drawn[1], REWARD)]);
+            assert_eq!(Net::struck(&out), vec![drawn[0], drawn[2]]);
+            assert_eq!(net.ledger.pending_len(), 0);
+        }
+
+        #[test]
+        fn a_relay_the_horizon_would_cut_is_not_asked() {
+            let mut net = draw_net(20);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            net.fold(110, chain(3), &[], &[]);
+            let late = 100 + SERVICE_LEDGER_HORIZON_DAA - 5;
+            assert_eq!(net.fold(late, chain(4), &[], &[]).misses.len(), SERVICE_DRAW_MINERS);
+            assert!(net.fold(late + 1, chain(5), &[], &[]).misses.is_empty());
+            assert_eq!(net.ledger.pending_len(), 0);
+        }
+
+        #[test]
+        fn a_miner_owing_two_answers_is_drawn_last() {
+            let mut net = draw_net(5);
+            let request = |i: u8| [i; 32];
+            for i in 1..=4u8 {
+                net.fold(100 + i as u64, chain(i), &[(request(i), 256)], &[]);
+            }
+            for daa in 105..=114 {
+                net.fold(daa, chain(daa as u8), &[], &[]);
+            }
+            let mut owed: std::collections::BTreeMap<Hash, usize> = Default::default();
+            for i in 1..=4u8 {
+                let drawn = cohort(&net, &request(i));
+                let free: Vec<Hash> =
+                    net.cohort.iter().filter(|m| owed.get(m).copied().unwrap_or(0) < SERVICE_DRAW_BUSY_REQUESTS).copied().collect();
+                let expected = free.len().min(SERVICE_DRAW_MINERS);
+                assert_eq!(drawn.iter().filter(|m| free.contains(m)).count(), expected, "request {i}");
+                drawn.iter().for_each(|m| *owed.entry(*m).or_default() += 1);
+            }
+        }
+
+        #[test]
+        fn a_private_request_is_drawn_among_its_recipients() {
+            let mut net = draw_net(12);
+            net.recipients = (1..=10).map(id).collect();
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            net.cohort = (3..=14).map(id).collect();
+            net.fold(110, chain(3), &[], &[]);
+            let drawn = cohort(&net, &RH);
+            assert_eq!(drawn.len(), SERVICE_DRAW_MINERS);
+            assert!(drawn.iter().all(|m| (3..=10).map(id).any(|r| r == *m)), "sealed to it and still eligible");
+
+            let mut net = draw_net(12);
+            net.recipients = (1..=8).map(id).collect();
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            assert!(net.fold(101, chain(2), &[], &[]).misses.is_empty());
+            assert_eq!(net.ledger.pending_len(), 0, "more members left out than the tolerance");
+        }
+
+        #[test]
+        fn a_miner_learns_whether_it_is_drawn() {
+            let keys: Vec<[u8; 32]> = (1..=8u8).map(|i| [0x40 + i; 32]).collect();
+            let mut net = draw_net(0);
+            net.cohort = keys.iter().map(escrow_miner_key).collect();
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            assert!(net.ledger.request_is_drawn(&RH));
+            for k in &keys {
+                assert_eq!(net.ledger.request_await_status(&RH, k), Some(RequestAwait::Undrawn));
+                assert!(!net.ledger.response_admissible(&RH, k), "not before the draw");
+            }
+            net.fold(101, chain(2), &[], &[]);
+            net.fold(110, chain(3), &[], &[]);
+            let drawn = cohort(&net, &RH);
+            let window_end_daa = net.window_end(&RH);
+            let is_drawn = |k: &[u8; 32]| drawn.contains(&escrow_miner_key(k));
+            for k in &keys {
+                let expected = if is_drawn(k) { RequestAwait::Awaited { window_end_daa } } else { RequestAwait::Undrawn };
+                assert_eq!(net.ledger.request_await_status(&RH, k), Some(expected));
+                assert_eq!(net.ledger.response_admissible(&RH, k), is_drawn(k));
+            }
+            net.fold(111, chain(4), &[], &[(RH, drawn[0], None)]);
+            for k in &keys {
+                let waits = is_drawn(k) && escrow_miner_key(k) != drawn[0];
+                let expected = if waits { RequestAwait::Awaited { window_end_daa } } else { RequestAwait::Closed };
+                assert_eq!(net.ledger.request_await_status(&RH, k), Some(expected));
+            }
+        }
+
+        #[test]
+        fn a_request_from_before_the_draw_rule_keeps_its_whole_cohort() {
+            let mut net = draw_net(10);
+            net.service_draw = None;
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.service_draw = Some(1);
+            net.fold(101, chain(2), &[], &[]);
+            assert_eq!(cohort(&net, &RH), net.cohort);
+            assert!(net.ledger.snapshot().to_bytes()[0] < SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW);
+            let end = net.window_end(&RH);
+            assert_eq!(Net::struck(&net.fold(end + 1, chain(3), &[], &[])), net.cohort);
+            assert_eq!(net.ledger.pending_len(), 0, "never relayed");
+        }
+
+        #[test]
+        fn a_service_draw_resumes_from_a_snapshot_at_every_step() {
+            let reserve = Some(crate::coinbase::TierReserve { reserve: 1, ask_average: 1 });
+            let mut net = draw_net(20);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            let mut other = draw_net(20);
+            let mut daa = 100;
+            for step in 0..24u8 {
+                let snap = ServiceLedgerSnapshot { tier_reserve: reserve, ..net.ledger.snapshot() };
+                let bytes = snap.to_bytes();
+                let parsed = ServiceLedgerSnapshot::from_bytes(&bytes).unwrap();
+                assert_eq!(parsed, snap);
+                if net.ledger.pending_len() > 0 {
+                    assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW);
+                    assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+                    let mut older = bytes.clone();
+                    older[0] = SNAPSHOT_ENCODING_VERSION_SEL_PARTS;
+                    assert!(ServiceLedgerSnapshot::from_bytes(&older).is_err());
+                }
+                other.ledger.restore_snapshot(&parsed);
+                daa = net.ledger.pending.get(&RH).and_then(|r| r.audit.as_ref()).map_or(daa + 4, |a| a.window_end_daa + 1);
+                let (a, b) = (net.fold(daa, chain(step), &[], &[]), other.fold(daa, chain(step), &[], &[]));
+                assert_eq!(Net::struck(&a), Net::struck(&b));
+                assert_eq!(net.ledger.pending, other.ledger.pending);
+            }
+            assert_eq!(net.ledger.pending_len(), 0);
+        }
+
+        #[test]
+        fn a_warmup_fold_draws_the_same_miners() {
+            let (mut live, mut warm) = (draw_net(20), draw_net(20));
+            let mut daa = 100;
+            for step in 0..24u8 {
+                let requests: &[([u8; 32], u32)] = if step == 0 { &[(RH, 256)] } else { &[] };
+                live.fold(daa, chain(step), requests, &[]);
+                warm.fold_with(daa, chain(step), requests, &[], true);
+                assert_eq!(live.ledger.pending, warm.ledger.pending);
+                daa = live.ledger.pending.get(&RH).and_then(|r| r.audit.as_ref()).map_or(daa + 4, |a| a.window_end_daa + 1);
+            }
+            assert_eq!(live.ledger.pending_len(), 0);
         }
 
         /// The same traced response accepted twice by one chain block, as an input-less
@@ -7269,13 +7802,13 @@ mod tests {
             let mut net = Net::new(false, false, vec![a]);
             assert_eq!(net.ledger.request_await_status(&RH, &pk), None);
             net.fold(100, chain(0), &[(RH, 256)], &[]);
-            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(Some(0)));
+            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(RequestAwait::Awaited { window_end_daa: 0 }));
             net.fold(101, chain(0), &[], &[]);
             let end = net.window_end(&RH);
-            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(Some(end)));
-            assert_eq!(net.ledger.request_await_status(&RH, &[0x5Cu8; 32]), Some(None));
+            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(RequestAwait::Awaited { window_end_daa: end }));
+            assert_eq!(net.ledger.request_await_status(&RH, &[0x5Cu8; 32]), Some(RequestAwait::Closed));
             net.fold(102, chain(0), &[], &[(RH, a, None)]);
-            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(None));
+            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(RequestAwait::Closed));
         }
 
         #[test]

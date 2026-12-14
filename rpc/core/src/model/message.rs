@@ -2163,16 +2163,20 @@ pub struct GetAwaitedOpeningsResponse {
     /// Whether `request_hashes` were checked.
     #[serde(default)]
     pub requests_checked: bool,
+    /// The queried requests the escrow key's identity may still be drawn for.
+    #[serde(default)]
+    pub undrawn_requests: Vec<RpcHash>,
 }
 
 impl Serializer for GetAwaitedOpeningsResponse {
     fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        store!(u16, &2, writer)?;
+        store!(u16, &3, writer)?;
         store!(u64, &self.virtual_daa_score, writer)?;
         store!(Vec<RpcAwaitedOpening>, &self.openings, writer)?;
         store!(Vec<RpcAwaitedRequest>, &self.awaited_requests, writer)?;
         store!(Vec<RpcHash>, &self.closed_requests, writer)?;
         store!(bool, &self.requests_checked, writer)?;
+        store!(Vec<RpcHash>, &self.undrawn_requests, writer)?;
         Ok(())
     }
 }
@@ -2187,7 +2191,8 @@ impl Deserializer for GetAwaitedOpeningsResponse {
         } else {
             (Vec::new(), Vec::new(), false)
         };
-        Ok(Self { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked })
+        let undrawn_requests = if version >= 3 { load!(Vec<RpcHash>, reader)? } else { Vec::new() };
+        Ok(Self { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked, undrawn_requests })
     }
 }
 

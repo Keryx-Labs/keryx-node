@@ -1248,6 +1248,7 @@ message GetAwaitedOpeningsResponseMessage {
   repeated AwaitedRequestMessage awaitedRequests = 3;
   bool requestsChecked = 4;
   repeated string closedRequests = 5;
+  repeated string undrawnRequests = 6;
 
   RPCError error = 1000;
 }

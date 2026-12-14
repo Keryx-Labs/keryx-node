@@ -1,5 +1,7 @@
 use crate::imports::*;
-use keryx_consensus_core::collateral::{PrivateCohortSeed, private_cohort_rank, private_cohort_seed, private_target_cohort};
+use keryx_consensus_core::collateral::{
+    PrivateCohortSeed, private_cohort_rank, private_cohort_seed, private_target_cohort,
+};
 use keryx_consensus_core::config::params::{
     DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
     GLM_5_3_FLASH_MODEL_ID, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
@@ -266,6 +268,8 @@ impl Inference {
         let mut addresses: Vec<Address> = selected.iter().filter_map(|u| u.address.clone()).collect();
         addresses.sort();
         addresses.dedup();
+        let keys = self.private_keys_for(ctx, &account, &addresses).await?;
+        let payload = payload.serialize();
 
         let inputs: Vec<TransactionInput> =
             selected.iter().map(|u| TransactionInput::new(TransactionOutpoint::from(&u.outpoint), vec![], 0, 1)).collect();
@@ -275,9 +279,8 @@ impl Inference {
         ];
         let entries: Vec<UtxoEntry> =
             selected.iter().map(|u| UtxoEntry::new(u.amount, u.script_public_key.clone(), u.block_daa_score, u.is_coinbase, u.covenant_id)).collect();
-        let tx = Transaction::new_non_finalized(TX_VERSION, inputs, outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.serialize());
+        let tx = Transaction::new_non_finalized(TX_VERSION, inputs, outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload);
 
-        let keys = self.private_keys_for(ctx, &account, &addresses).await?;
         let mut tx = match sign_with_multiple_v2(MutableTransaction::with_entries(tx, entries), &keys) {
             Signed::Fully(mtx) => mtx.tx,
             Signed::Partially(_) => return Err(Error::custom("could not sign every input with the account keys")),

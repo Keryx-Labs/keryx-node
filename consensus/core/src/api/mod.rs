@@ -263,16 +263,20 @@ pub trait ConsensusApi: Send + Sync {
         None
     }
 
+    /// Whether the ledger holds `request_hash` under the service draw rule.
+    fn ai_request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {
+        let _ = request_hash;
+        false
+    }
+
     /// The window end of an armed audit still awaiting a response signed by `escrow_pubkey`.
     fn awaited_response_deadline(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> Option<u64> {
         let _ = (request_hash, escrow_pubkey);
         None
     }
 
-    /// Await status of each known request for the identity of `escrow_pubkey`: `None` inside
-    /// means it no longer awaits that identity, otherwise the window end (zero before arming).
-    /// `None` while the rule is not active.
-    fn awaited_requests(&self, escrow_pubkey: &[u8; 32], request_hashes: &[[u8; 32]]) -> Option<Vec<([u8; 32], Option<u64>)>> {
+    /// What each known request expects from the identity of `escrow_pubkey`. `None` while the rule is not active.
+    fn awaited_requests(&self, escrow_pubkey: &[u8; 32], request_hashes: &[[u8; 32]]) -> Option<Vec<([u8; 32], crate::collateral::RequestAwait)>> {
         let _ = (escrow_pubkey, request_hashes);
         None
     }

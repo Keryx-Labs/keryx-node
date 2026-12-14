@@ -849,6 +849,11 @@ async fn service_cohort_from_recent_tier_producers() {
     assert!(vp.service_eligible_miners(seed, 4).is_empty());
 
 
+    {
+        let (own_pp, sc) = vp.retained_pruning_point_and_chain();
+        assert_eq!(vp.service_weighted_miners_in(&*sc, seed, 0, 100, own_pp), vec![(id1, e1, 2)], "b1 and b4");
+    }
+
     // A 1-DAA window covers b5 alone, whose only merged blue is b4 (m1, tier 0).
     assert_eq!(vp.service_eligible_miners_windowed(seed, 0, 1), vec![(id1, e1)]);
     assert!(vp.service_eligible_miners_windowed(seed, 1, 1).is_empty());
