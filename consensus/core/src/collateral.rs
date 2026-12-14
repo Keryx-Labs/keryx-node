@@ -1431,7 +1431,7 @@ impl PendingRequest {
     /// Whether the reward is below the one that obligates a miner to answer.
     fn is_optional(&self, lineup: Lineup) -> bool {
         lineup == Lineup::H19
-            && crate::config::params::inference_reward_guaranteed_h19(self.tier, self.prompt_len as usize)
+            && crate::config::params::inference_reward_guaranteed_h19(self.tier, self.prompt_len as usize, self.max_tokens)
                 .is_some_and(|guaranteed| self.reward < guaranteed)
     }
 }
@@ -7930,7 +7930,7 @@ mod tests {
                 let mut net = draw_net(2);
                 net.own_shape = true;
                 net.prompt_len = Some(1_000);
-                net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000).unwrap();
+                net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, 256).unwrap();
                 net.ledger.set_h18_activation(0);
                 net.ledger.set_h19_activation(if h19 { 0 } else { u64::MAX });
                 net.fold(100, chain(1), &[(RH, 256)], &[]);
@@ -7947,7 +7947,7 @@ mod tests {
 
         #[test]
         fn from_h19_a_request_below_the_guaranteed_price_obligates_nobody() {
-            let guaranteed = crate::config::params::inference_reward_guaranteed_h19(0, 1_000).unwrap();
+            let guaranteed = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, 256).unwrap();
             for (h19, reward, optional) in [(true, guaranteed - 1, true), (true, guaranteed, false), (false, guaranteed - 1, false)] {
                 let mut net = draw_net(2);
                 net.prompt_len = Some(1_000);
@@ -8044,7 +8044,7 @@ mod tests {
             net.own_shape = true;
             net.prompt_len = Some(1_000);
             net.prompt_tokens = if tokens > 0 { vec![(RH, tokens)] } else { Vec::new() };
-            net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000).unwrap();
+            net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, 256).unwrap();
             net.ledger.set_h18_activation(0);
             net.ledger.set_h19_activation(0);
             net.fold(100, chain(1), &[(RH, 256)], &[]);

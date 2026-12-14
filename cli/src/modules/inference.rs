@@ -206,8 +206,8 @@ impl Inference {
     ) -> Result<()> {
         let params = Params::from(ctx.wallet().network_id()?);
         let h19 = params.h19_activation.is_active(daa);
-        let (floor_reward, floor_fee) = inference_price_floor_h19(&model_id, plain.len()).filter(|_| h19).unwrap_or((0, MIN_AI_REQUEST_PRIORITY_FEE));
-        let (unit_reward, unit_fee) = inference_price_h19(&model_id, plain.len()).filter(|_| h19).unwrap_or((0, 0));
+        let (floor_reward, floor_fee) = inference_price_floor_h19(&model_id, plain.len(), max_tokens).filter(|_| h19).unwrap_or((0, MIN_AI_REQUEST_PRIORITY_FEE));
+        let (unit_reward, unit_fee) = inference_price_h19(&model_id, plain.len(), max_tokens).filter(|_| h19).unwrap_or((0, 0));
         let at_rate = |unit: u64, floor: u64| options.rate.map(|rate| ((unit as f64 / rate).ceil() as u64).max(floor));
         let fee = match options.fee {
             Some(fee) => fee,
