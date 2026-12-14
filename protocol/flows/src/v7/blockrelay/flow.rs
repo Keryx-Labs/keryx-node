@@ -2,6 +2,7 @@ use crate::{
     flow_context::{BlockLogEvent, FlowContext, RequestScope},
     flow_trait::Flow,
     flowcontext::orphans::OrphanOutput,
+    pom_rebuild::peer_rebuilds_proof,
 };
 use keryx_addresses::Address;
 use keryx_consensus::processes::coinbase::RD_ALLOCATION_ADDRESS;
@@ -177,7 +178,7 @@ impl HandleRelayInvsFlow {
             }
 
             // We keep the request scope alive until consensus processes the block
-            let Some((block, request_scope)) = self.request_block(inv.hash, self.msg_route.id(), self.header_format).await? else {
+            let Some((block, request_scope)) = self.request_block(&session, inv.hash, self.msg_route.id()).await? else {
                 debug!("Relay block {} was already requested from another peer, continuing...", inv.hash);
                 continue;
             };
@@ -376,28 +377,46 @@ impl HandleRelayInvsFlow {
 
     async fn request_block(
         &mut self,
+        consensus: &ConsensusProxy,
         requested_hash: Hash,
         request_id: u32,
-        header_format: HeaderFormat,
     ) -> Result<Option<(Block, RequestScope<Hash>)>, ProtocolError> {
         // Note: the request scope is returned and should be captured until block processing is completed
         let Some(request_scope) = self.ctx.try_adding_block_request(requested_hash) else {
             return Ok(None);
         };
+        let rebuilder = self.ctx.pom_rebuilder().cloned();
+        let rebuildable_tiers = rebuilder.as_ref().map_or(0, |r| r.rebuildable_tiers(consensus.get_virtual_daa_score()));
+        let mut block = self.fetch_block(requested_hash, request_id, rebuildable_tiers).await?;
+        if let Some(rebuilder) = rebuilder
+            && rebuilder.lacks_proof(&block)
+            && peer_rebuilds_proof(&self.ctx.config, &block, rebuildable_tiers)
+        {
+            match rebuilder.rebuild(&block.header).await {
+                Ok(proof) => block = block.with_pom_proof(proof),
+                Err(e) => {
+                    debug!("PoM proof of relay block {} not rebuilt ({}), requesting it from {}", requested_hash, e, self.router);
+                    block = self.fetch_block(requested_hash, request_id, 0).await?;
+                }
+            }
+        }
+        Ok(Some((block, request_scope)))
+    }
+
+    async fn fetch_block(&mut self, requested_hash: Hash, request_id: u32, rebuildable_tiers: u32) -> Result<Block, ProtocolError> {
         self.router
             .enqueue(make_request!(
                 Payload::RequestRelayBlocks,
-                RequestRelayBlocksMessage { hashes: vec![requested_hash.into()] },
+                RequestRelayBlocksMessage { hashes: vec![requested_hash.into()], rebuildable_tiers },
                 request_id
             ))
             .await?;
         let msg = dequeue_with_timeout!(self.msg_route, Payload::Block)?;
-        let block: Block = Versioned(header_format, msg).try_into()?;
+        let block: Block = Versioned(self.header_format, msg).try_into()?;
         if block.hash() != requested_hash {
-            Err(ProtocolError::OtherOwned(format!("requested block hash {} but got block {}", requested_hash, block.hash())))
-        } else {
-            Ok(Some((block, request_scope)))
+            return Err(ProtocolError::OtherOwned(format!("requested block hash {} but got block {}", requested_hash, block.hash())));
         }
+        Ok(block)
     }
 
     /// Process the orphan block. Returns `Some(BlockProcessingBatch)` if the block has no missing roots, where

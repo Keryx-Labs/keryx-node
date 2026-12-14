@@ -531,7 +531,8 @@ pub enum PomVerifyError {
 }
 
 #[inline]
-pub(crate) fn blake(bytes: &[u8]) -> [u8; 32] {
+/// Canonical leaf hash of the weight tree.
+pub fn blake(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
 
@@ -762,7 +763,8 @@ fn trace_leaf(state: u64) -> [u8; 32] {
     blake(&state.to_le_bytes())
 }
 
-pub(crate) fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+/// Parent of two nodes of the weight tree.
+pub fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut buf = [0u8; 64];
     buf[..32].copy_from_slice(left);
     buf[32..].copy_from_slice(right);
@@ -782,7 +784,8 @@ pub(crate) fn le_leq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     true
 }
 
-pub(crate) fn verify_merkle(leaf: [u8; 32], index: u64, path: &[[u8; 32]], root: &[u8; 32]) -> bool {
+/// Whether `path` links `leaf` at `index` to `root`.
+pub fn verify_merkle(leaf: [u8; 32], index: u64, path: &[[u8; 32]], root: &[u8; 32]) -> bool {
     // Paths longer than 64 levels are rejected.
     if path.len() > 64 {
         return false;

@@ -157,6 +157,9 @@ message DoneHeadersMessage{
 
 message RequestRelayBlocksMessage{
   repeated Hash hashes = 1;
+  // Bit t set: the requester rebuilds PoM proofs of tier t, blocks of that tier may come without
+  // pom_proof and pom_proof_deduped. Peers that do not know the field send the full proof.
+  uint32 rebuildable_tiers = 2;
 }
 
 message BlockNotFoundMessage{

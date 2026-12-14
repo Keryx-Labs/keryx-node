@@ -38,6 +38,12 @@ pub struct Config {
     /// Keep PoM proofs in a ring file next to the database instead of memory
     pub pom_proof_ring_file: bool,
 
+    /// Directory of model GGUF files whose proofs are rebuilt locally and compared with the received ones
+    pub pom_models_dir: Option<std::path::PathBuf>,
+
+    /// Ask peers for relay blocks without the proofs the local models can rebuild
+    pub pom_proofless_relay: bool,
+
     /// Enable various sanity checks which might be compute-intensive (mostly performed during pruning)
     pub enable_sanity_checks: bool,
 
@@ -91,6 +97,8 @@ impl Config {
             process_genesis: true,
             is_archival: false,
             pom_proof_ring_file: false,
+            pom_models_dir: None,
+            pom_proofless_relay: false,
             enable_sanity_checks: false,
             utxoindex: false,
             unsafe_rpc: false,

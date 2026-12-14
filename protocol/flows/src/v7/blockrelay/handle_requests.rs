@@ -1,9 +1,12 @@
-use crate::{flow_context::FlowContext, flow_trait::Flow};
+use crate::{flow_context::FlowContext, flow_trait::Flow, pom_rebuild::peer_rebuilds_proof};
 use keryx_core::debug;
 use keryx_p2p_lib::{
     IncomingRoute, Router,
     common::ProtocolError,
-    convert::{block::PomWireFormat, header::HeaderFormat},
+    convert::{
+        block::{EncodedPomProof, PomWireFormat},
+        header::HeaderFormat,
+    },
     dequeue_with_request_id, make_message, make_response,
     pb::{BlockNotFoundMessage, InvRelayBlockMessage, KaspadMessage, RejectMessage, kaspad_message::Payload},
 };
@@ -62,6 +65,7 @@ impl HandleRelayBlockRequests {
 
         loop {
             let (msg, request_id) = dequeue_with_request_id!(self.incoming_route, Payload::RequestRelayBlocks)?;
+            let rebuildable_tiers = msg.rebuildable_tiers;
             let hashes: Vec<_> = msg.try_into()?;
 
             let session = self.ctx.consensus().unguarded_session();
@@ -76,10 +80,15 @@ impl HandleRelayBlockRequests {
                     }
                 };
                 self.ctx.warn_if_serving_naked_pom_block(&block);
+                let proof = if peer_rebuilds_proof(&self.ctx.config, &block, rebuildable_tiers) {
+                    EncodedPomProof::default()
+                } else {
+                    self.ctx.encode_pom_proof_cached(self.pom_format, &block)
+                };
                 self.router
                     .enqueue(make_response!(
                         Payload::Block,
-                        (self.header_format, self.ctx.encode_pom_proof_cached(self.pom_format, &block), &block).into(),
+                        (self.header_format, proof, &block).into(),
                         request_id
                     ))
                     .await?;

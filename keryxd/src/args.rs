@@ -72,6 +72,8 @@ pub struct Args {
     pub simnet: bool,
     pub archival: bool,
     pub pom_proof_ring_file: bool,
+    pub pom_models_dir: Option<String>,
+    pub pom_proofless_relay: bool,
     pub sanity: bool,
     pub yes: bool,
     #[serde_as(as = "Option<DisplayFromStr>")]
@@ -127,6 +129,8 @@ impl Default for Args {
             simnet: false,
             archival: false,
             pom_proof_ring_file: false,
+            pom_models_dir: None,
+            pom_proofless_relay: false,
             sanity: false,
             logdir: None,
             rpclisten: None,
@@ -174,6 +178,8 @@ impl Args {
         config.enable_mainnet_mining = self.enable_mainnet_mining;
         config.is_archival = self.archival;
         config.pom_proof_ring_file = self.pom_proof_ring_file;
+        config.pom_models_dir = self.pom_models_dir.as_ref().map(Into::into);
+        config.pom_proofless_relay = self.pom_proofless_relay;
         // TODO: change to `config.enable_sanity_checks = self.sanity` when we reach stable versions
         config.enable_sanity_checks = true;
         config.user_agent_comments.clone_from(&self.user_agent_comments);
@@ -382,6 +388,16 @@ Setting to 0 prevents the preallocation and sets the maximum to {}, leading to 0
         .arg(arg!(--simnet "Use the simulation test network").env("KERYXD_SIMNET"))
         .arg(arg!(--archival "Run as an archival node: avoids deleting old block data when moving the pruning point (Warning: heavy disk usage)").env("KERYXD_ARCHIVAL"))
         .arg(arg!(--"pom-proof-ring-file" "Keep PoM proofs in a ring file next to the database instead of memory (lower RAM, constant disk writes)").env("KERYXD_POM_PROOF_RING_FILE"))
+        .arg(
+            Arg::new("pom-models-dir")
+                .long("pom-models-dir")
+                .env("KERYXD_POM_MODELS_DIR")
+                .require_equals(true)
+                .value_name("path")
+                .value_parser(clap::value_parser!(String))
+                .help("Directory of model GGUF files (SSD advised). PoM proofs of the matching tiers are rebuilt locally and compared with the received ones; observation only"),
+        )
+        .arg(arg!(--"pom-proofless-relay" "Receive relay blocks without the PoM proofs that the models of --pom-models-dir can rebuild (less download)").env("KERYXD_POM_PROOFLESS_RELAY"))
         .arg(arg!(--sanity "Enable various sanity checks which might be compute-intensive (mostly performed during pruning)").env("KERYXD_SANITY"))
         .arg(arg!(--yes "Answer yes to all interactive console questions").env("KERYXD_NONINTERACTIVE"))
         .arg(
@@ -559,6 +575,8 @@ impl Args {
             simnet: arg_match_unwrap_or::<bool>(&m, "simnet", defaults.simnet),
             archival: arg_match_unwrap_or::<bool>(&m, "archival", defaults.archival),
             pom_proof_ring_file: arg_match_unwrap_or::<bool>(&m, "pom-proof-ring-file", defaults.pom_proof_ring_file),
+            pom_models_dir: m.get_one::<String>("pom-models-dir").cloned().or(defaults.pom_models_dir),
+            pom_proofless_relay: arg_match_unwrap_or::<bool>(&m, "pom-proofless-relay", defaults.pom_proofless_relay),
             sanity: arg_match_unwrap_or::<bool>(&m, "sanity", defaults.sanity),
             yes: arg_match_unwrap_or::<bool>(&m, "yes", defaults.yes),
             user_agent_comments: arg_match_many_unwrap_or::<String>(&m, "user_agent_comments", defaults.user_agent_comments),

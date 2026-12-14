@@ -5,7 +5,7 @@ use crate::pom::{blake, mix64, verify_merkle};
 use crate::pom_v3::{fold64, snippet_fold};
 use crate::pom_v4::{
     check_pow_pin, finish_container, v4_container_witness, v4_first_offset, v4_initial_state_into, v4_n_tiles, v4_state_root,
-    v4_tile_subtree_root, v4_transition_into, PomProofV4, PomV4VerifyError, POM_V4_D, POM_V4_K, POM_V4_OFFSET_STEP_SALT,
+    v4_tile_subtree_root, v4_transition_into, PomProofV4, PomV4RangeProof, PomV4VerifyError, POM_V4_D, POM_V4_K, POM_V4_OFFSET_STEP_SALT,
     POM_V4_SNIPPET_BYTES, POM_V4_TILE_BYTES,
 };
 
@@ -115,9 +115,9 @@ fn v5_next_offset(
 }
 
 /// Runs the v5 walk and returns its `final_state`.
-fn v5_walk<F>(seed: u64, n_weight_tiles: u64, n_pad_tiles: u64, pad_seed: &[u8; 32], mut fetch: F) -> Result<u64, PomV4VerifyError>
+fn v5_walk<E, F>(seed: u64, n_weight_tiles: u64, n_pad_tiles: u64, pad_seed: &[u8; 32], mut fetch: F) -> Result<u64, E>
 where
-    F: FnMut(usize, u64) -> Result<Option<Vec<u8>>, PomV4VerifyError>,
+    F: FnMut(usize, u64) -> Result<Option<Vec<u8>>, E>,
 {
     let pad_steps = v5_pad_steps(n_weight_tiles, n_pad_tiles);
     let mut states = [[0u8; POM_V4_TILE_BYTES]; 2];
@@ -215,6 +215,39 @@ pub fn verify_pom_proof_v5_container<Hf: Fn(u64) -> [u8; 32]>(
     finish_container(proof, derived, target, final_hash)
 }
 
+/// Prover reading each weight tile and its Merkle path through `read_tile`.
+pub fn v5_prove_with<E, F>(
+    seed: u64,
+    tier: u8,
+    n_chunks: u64,
+    pad_seed: &[u8; 32],
+    n_pad_tiles: u64,
+    mut read_tile: F,
+) -> Result<(PomProofV4, u64), E>
+where
+    E: From<PomV4VerifyError>,
+    F: FnMut(u64) -> Result<(Vec<u8>, Vec<[u8; 32]>), E>,
+{
+    let n_weight_tiles = v4_n_tiles(n_chunks);
+    check_tile_space(n_weight_tiles, n_pad_tiles)?;
+    let mut proof = PomProofV4 { tier, tiles: Vec::with_capacity(POM_V4_K), merkle: Vec::with_capacity(POM_V4_K) };
+    let final_state = v5_walk::<E, _>(seed, n_weight_tiles, n_pad_tiles, pad_seed, |_, off| {
+        if off >= n_weight_tiles {
+            proof.tiles.push(Vec::new());
+            proof.merkle.push(PomV4RangeProof { path: Vec::new() });
+            return Ok(None);
+        }
+        let (tile, path) = read_tile(off)?;
+        if tile.len() != POM_V4_TILE_BYTES {
+            return Err(PomV4VerifyError::WrongTileShape.into());
+        }
+        proof.tiles.push(tile.clone());
+        proof.merkle.push(PomV4RangeProof { path });
+        Ok(Some(tile))
+    })?;
+    Ok((proof, final_state))
+}
+
 /// Reference prover over an in-memory weight blob and its chunk leaves.
 pub fn v5_prove(
     seed: u64,
@@ -224,22 +257,11 @@ pub fn v5_prove(
     pad_seed: &[u8; 32],
     n_pad_tiles: u64,
 ) -> Result<(PomProofV4, u64), PomV4VerifyError> {
-    let n_weight_tiles = v4_n_tiles((blob.len() / crate::pom_v4::POM_V4_CHUNK_BYTES) as u64);
-    check_tile_space(n_weight_tiles, n_pad_tiles)?;
-    let mut proof = PomProofV4 { tier, tiles: Vec::with_capacity(POM_V4_K), merkle: Vec::with_capacity(POM_V4_K) };
-    let final_state = v5_walk(seed, n_weight_tiles, n_pad_tiles, pad_seed, |_, off| {
-        if off < n_weight_tiles {
-            let t = blob[(off as usize) * POM_V4_TILE_BYTES..(off as usize + 1) * POM_V4_TILE_BYTES].to_vec();
-            proof.tiles.push(t.clone());
-            proof.merkle.push(crate::pom_v4::PomV4RangeProof { path: crate::pom_v4::v4_tile_path(leaf_hashes, off) });
-            Ok(Some(t))
-        } else {
-            proof.tiles.push(Vec::new());
-            proof.merkle.push(crate::pom_v4::PomV4RangeProof { path: Vec::new() });
-            Ok(None)
-        }
-    })?;
-    Ok((proof, final_state))
+    let n_chunks = (blob.len() / crate::pom_v4::POM_V4_CHUNK_BYTES) as u64;
+    v5_prove_with(seed, tier, n_chunks, pad_seed, n_pad_tiles, |off| {
+        let at = off as usize * POM_V4_TILE_BYTES;
+        Ok((blob[at..at + POM_V4_TILE_BYTES].to_vec(), crate::pom_v4::v4_tile_path(leaf_hashes, off)))
+    })
 }
 
 #[cfg(test)]

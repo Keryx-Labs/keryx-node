@@ -134,7 +134,7 @@ impl PomReproofFlow {
         self.router
             .enqueue(make_request!(
                 Payload::RequestRelayBlocks,
-                RequestRelayBlocksMessage { hashes: vec![requested_hash.into()] },
+                RequestRelayBlocksMessage { hashes: vec![requested_hash.into()], rebuildable_tiers: 0 },
                 self.msg_route.id()
             ))
             .await?;

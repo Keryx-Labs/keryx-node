@@ -3,6 +3,7 @@ use crate::flowcontext::{
     process_queue::ProcessQueue,
     transactions::TransactionsSpread,
 };
+use crate::pom_rebuild::PomRebuilder;
 use crate::user_agent_rule::{UserAgentRuleRejectReason, UserAgentRuleSet};
 use crate::v10::request_pruning_point_smt_state::SMT_STATE_PROTOCOL_VERSION;
 use crate::{v7, v8};
@@ -319,6 +320,8 @@ pub struct FlowContextInner {
     // Building one costs ~1.3 ms of hashing — affordable once a block, but not once per peer per
     // block, which at 10 BPS with 8 peers would be ~10% of a core. FIFO-bounded.
     pom_wire_cache: Mutex<(HashMap<Hash, Arc<Vec<u8>>>, VecDeque<Hash>)>,
+    // Present only with `--pom-models-dir`.
+    pom_rebuilder: Option<Arc<PomRebuilder>>,
 }
 
 #[derive(Clone)]
@@ -465,6 +468,10 @@ impl FlowContext {
         EncodedPomProof { legacy: None, deduped: Some(shared.as_ref().clone()), task: block_task(block) }
     }
 
+    pub(crate) fn pom_rebuilder(&self) -> Option<&Arc<PomRebuilder>> {
+        self.pom_rebuilder.as_ref()
+    }
+
     /// Queues a block whose possession proof is missing while still within the proof service
     /// window, for re-fetching by the relay flow. FIFO with dedup; bounded — under a mass naked
     /// band the oldest entries are dropped first, and the guard-rail re-queues any block that is
@@ -503,6 +510,7 @@ impl FlowContext {
         // of how many orphans there can possibly be on average bounded by an upper bound.
         let max_orphans =
             (2u64.pow(orphan_resolution_range) as usize).saturating_mul(config.ghostdag_k() as usize).min(MAX_ORPHANS_UPPER_BOUND);
+        let pom_rebuilder = PomRebuilder::start(&config);
         Self {
             inner: Arc::new(FlowContextInner {
                 node_id: Uuid::new_v4().into(),
@@ -528,6 +536,7 @@ impl FlowContext {
                 mining_rule_engine,
                 pom_reproof_queue: Mutex::new(ReproofQueue::default()),
                 pom_wire_cache: Mutex::new((HashMap::new(), VecDeque::new())),
+                pom_rebuilder,
             }),
         }
     }
@@ -757,6 +766,9 @@ impl FlowContext {
             // We only care about waiting for virtual to process the block at this point, before proceeding with post-processing
             // actions such as updating the mempool. We know this will not err since `block_task` already completed w/o error
             let _ = virtual_state_task.await;
+            if let Some(rebuilder) = self.pom_rebuilder.as_ref() {
+                rebuilder.observe(&block);
+            }
             if let Ok(txs) = self
                 .mining_manager()
                 .clone()
