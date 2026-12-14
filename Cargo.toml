@@ -201,7 +201,7 @@ flate2 = "1.0.28"
 futures = { version = "0.3.29" }
 futures-util = { version = "0.3.29", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.2.10", features = ["js"] }
-h2 = "0.4.6"
+h2 = "0.4.21"
 # h2 = "0.3.21"
 heapless = "0.8.0"
 # heapless = "0.7.16"
@@ -317,7 +317,7 @@ risc0-zkvm-platform = "=2.2.3"
 # workflow-perf-monitor = { path = "../../../workflow-perf-monitor-rs" }
 workflow-perf-monitor = { git='https://github.com/kaspanet/workflow-perf-monitor-rs.git', tag = "v0.0.3" }
 nw-sys = "0.1.6"
-rustls = { version = "0.23.18", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
 
 # workflow dependencies
 workflow-core = { version = "0.18.0" }

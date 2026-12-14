@@ -25,6 +25,7 @@ keryx-grpc-core.workspace = true
 keryx-grpc-server.workspace = true
 keryx-hashes = { workspace = true, default-features = true }
 keryx-index-processor.workspace = true
+keryx-inference.workspace = true
 keryx-math.workspace = true
 keryx-merkle.workspace = true
 keryx-muhash.workspace = true
@@ -37,6 +38,7 @@ keryx-smt.workspace = true
 keryx-txscript.workspace = true
 keryx-utils = { workspace = true, default-features = true }
 keryx-utxoindex.workspace = true
+keryx-verifiable-inference.workspace = true
 keryx-wrpc-client.workspace = true
 keryx-wrpc-server.workspace = true
 keryxd.workspace = true

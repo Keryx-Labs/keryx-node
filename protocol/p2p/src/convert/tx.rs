@@ -280,7 +280,7 @@ pub(super) mod tests {
             constants::TRANSIENT_BYTE_TO_MASS_FACTOR,
         };
         for params in [&MAINNET_PARAMS, &TESTNET_PARAMS, &DEVNET_PARAMS, &SIMNET_PARAMS] {
-            let max_transaction = (params.block_mass_limits().after().transient / TRANSIENT_BYTE_TO_MASS_FACTOR) as usize;
+            let max_transaction = (params.block_mass_limits().raw_post().transient / TRANSIENT_BYTE_TO_MASS_FACTOR) as usize;
             assert!(MAX_TRANSACTION_SIZE >= 2 * (max_transaction + max_coinbase_message(params).encoded_len()));
         }
     }

@@ -513,7 +513,7 @@ async fn bench_bbt_latency_stark() {
 
     let (control_id, seal, claim, hashfn, control_index, control_digests, journal, image_id) = load_stark_fields();
     let stark_tag = ZkTag::R0Succinct as u8;
-    let stark_signature_prefix = ScriptBuilder::with_flags(EngineFlags { covenants_enabled: true, ..Default::default() })
+    let stark_signature_prefix = ScriptBuilder::with_flags(EngineFlags { covenants_enabled: true, zk_precompiles_enabled: true, ..Default::default() })
         .add_data(&claim)
         .unwrap()
         .add_data(&control_index)
@@ -567,7 +567,7 @@ async fn bench_bbt_latency_stark() {
             0,
             &utxo_entry,
             EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            EngineFlags { covenants_enabled: true, ..Default::default() },
+            EngineFlags { covenants_enabled: true, zk_precompiles_enabled: true, ..Default::default() },
             // ScriptUnits(u64::MAX),
         );
         unrestricted_vm.execute().unwrap();

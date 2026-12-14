@@ -580,6 +580,20 @@ mod tests {
     }
 
     #[test]
+    fn only_known_system_subnetworks_are_accepted() {
+        // Native, coinbase, AiRequest, AiResponse, AiChallenge and AiOpening.
+        const ACCEPTED: [u8; 6] = [0, 1, 3, 4, 5, 6];
+        for version in [TX_VERSION, TX_VERSION_TOCCATA] {
+            for byte in 0..=u8::MAX {
+                let mut tx = Transaction::new(version, vec![], vec![], 0, SubnetworkId::from_byte(byte), 0, vec![]);
+                assert_eq!(super::check_transaction_subnetwork(&tx).is_ok(), ACCEPTED.contains(&byte), "byte {byte} version {version}");
+                tx.gas = 1;
+                assert_match!(super::check_gas(&tx), Err(TxRuleError::TxHasGas(_)));
+            }
+        }
+    }
+
+    #[test]
     fn check_transaction_subnetwork_shape() {
         use keryx_consensus_core::subnets::{SUBNETWORK_ID_SIZE, SUBNETWORK_NAMESPACE_LEN, SUBNETWORK_ZERO_TAIL_LEN, SubnetworkId};
         use keryx_consensus_core::tx::TransactionOutpoint;

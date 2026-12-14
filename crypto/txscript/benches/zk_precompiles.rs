@@ -58,7 +58,7 @@ fn benchmark_r0_batch_parallelism(c: &mut Criterion) {
                             script,
                             &reused_values,
                             &cache,
-                            EngineFlags { covenants_enabled: true, ..Default::default() },
+                            EngineFlags { covenants_enabled: true, zk_precompiles_enabled: true, ..Default::default() },
                         );
                         vm.execute().is_ok()
                     })

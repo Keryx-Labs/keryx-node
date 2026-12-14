@@ -16,7 +16,7 @@ use keryx_consensus::model::stores::headers::HeaderStoreReader;
 use keryx_consensus::model::stores::reachability::DbReachabilityStore;
 use keryx_consensus::model::stores::relations::DbRelationsStore;
 use keryx_consensus::model::stores::selected_chain::SelectedChainStoreReader;
-use keryx_consensus::params::{DEVNET_PARAMS, ForkActivation, MAINNET_PARAMS, OverrideParams, TESTNET_PARAMS};
+use keryx_consensus::params::{DEVNET_PARAMS, ForkActivation, MAINNET_PARAMS, OverrideParams, SIMNET_PARAMS, TESTNET_PARAMS};
 use keryx_consensus::pipeline::ProcessingCounters;
 use keryx_consensus::pipeline::monitor::ConsensusMonitor;
 use keryx_consensus::processes::reachability::tests::{DagBlock, DagBuilder, StoreValidationExtensions};
@@ -78,7 +78,9 @@ use keryx_math::Uint256;
 use keryx_muhash::MuHash;
 use keryx_notify::subscription::context::SubscriptionContext;
 use keryx_txscript::caches::TxScriptCacheCounters;
-use keryx_txscript::opcodes::codes::{Op0, OpCat, OpChainblockSeqCommit, OpDrop, OpEqual, OpTrue, OpTxOutputSpk};
+use keryx_txscript::opcodes::codes::{
+    Op0, OpCat, OpChainblockSeqCommit, OpCheckSequenceVerify, OpCheckSig, OpData32, OpDrop, OpEqual, OpTrue, OpTxOutputSpk,
+};
 use keryx_txscript::script_builder::{ScriptBuilder, ScriptBuilderResult};
 use keryx_txscript::{
     EngineCtx, EngineFlags, TxScriptEngine,
@@ -1937,6 +1939,123 @@ async fn toccata_activation_test() {
     consensus.shutdown(wait_handles);
 }
 
+/// Request, response, challenge and opening of one inference, `version` being the request's version.
+fn inference_transactions(tag: u8, version: u16, funding: (TransactionOutpoint, u64)) -> Vec<Transaction> {
+    use keryx_consensus_core::subnets::{
+        SUBNETWORK_ID_AI_CHALLENGE, SUBNETWORK_ID_AI_OPENING, SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_RESPONSE,
+    };
+    use keryx_inference::{AiChallengePayload, AiRequestPayload, AiResponsePayload, MIN_AI_REQUEST_PRIORITY_FEE};
+
+    const REWARD: u64 = SOMPI_PER_KASPA;
+    let input = if version == TX_VERSION_TOCCATA {
+        TransactionInput::new_with_mass(funding.0, vec![], 0, ComputeBudget(0).into())
+    } else {
+        TransactionInput::new(funding.0, vec![], 0, 0)
+    };
+    // <1> OP_CSV <32-byte key> OP_CHECKSIG
+    let escrow = [&[1u8, 1, OpCheckSequenceVerify, OpData32][..], &[7u8; 32][..], &[OpCheckSig][..]].concat();
+    let outputs = vec![
+        TransactionOutput::new(funding.1 - REWARD - MIN_AI_REQUEST_PRIORITY_FEE, ScriptPublicKey::from_vec(0, vec![OpTrue])),
+        TransactionOutput::new(REWARD, ScriptPublicKey::from_vec(0, escrow)),
+    ];
+    let request = AiRequestPayload::new([tag; 32], 64, REWARD, MIN_AI_REQUEST_PRIORITY_FEE, b"prompt".to_vec()).serialize();
+    let response = AiResponsePayload::new([tag; 32], 0, [tag; 34], 1).serialize();
+    let challenge = AiChallengePayload::new([tag; 32], 0, 0, [tag; 32], vec![]).serialize();
+    let mut opening = keryx_verifiable_inference::opening::Opening {
+        response_txid: [tag; 32],
+        points: vec![],
+        prefix: None,
+        links: vec![],
+        experts: vec![],
+        resid: None,
+        roots: None,
+    }
+    .encode();
+    opening.extend_from_slice(&[tag; 96]);
+
+    let data = |subnetwork, payload| Transaction::new(0, vec![], vec![], 0, subnetwork, 0, payload);
+    vec![
+        Transaction::new(version, vec![input], outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, request),
+        data(SUBNETWORK_ID_AI_RESPONSE, response),
+        data(SUBNETWORK_ID_AI_CHALLENGE, challenge),
+        data(SUBNETWORK_ID_AI_OPENING, opening),
+    ]
+}
+
+#[tokio::test]
+async fn inference_transactions_survive_toccata_activation_test() {
+    init_allocator_with_default_settings();
+    const ACTIVATION_DAA_SCORE: u64 = 8;
+    let config = ConfigBuilder::new(DEVNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| {
+            p.coinbase_maturity = 0;
+            p.verifiable_inference_activation = ForkActivation::always();
+            p.toccata_activation = ForkActivation::new(ACTIVATION_DAA_SCORE);
+        })
+        .build();
+    let consensus = TestConsensus::new(&config);
+    let wait_handles = consensus.init();
+
+    // Anyone-can-spend coinbase outputs fund the requests.
+    let miner_data = MinerData::new(ScriptPublicKey::from_vec(0, vec![OpTrue]), vec![]);
+    let mut tip = config.genesis.hash;
+    let mut next_id = 1u64;
+    let mut funding = Vec::new();
+    for _ in 0..4 {
+        let hash = next_id.into();
+        let block = consensus.build_utxo_valid_block_with_parents(hash, vec![tip], miner_data.clone(), vec![]);
+        let coinbase = &block.transactions[0];
+        if let Some(output) = coinbase.outputs.first()
+            && output.script_public_key == miner_data.script_public_key
+        {
+            funding.push((TransactionOutpoint::new(coinbase.id(), 0), output.value));
+        }
+        let status = consensus.validate_and_insert_block(block.to_immutable()).virtual_state_task.await;
+        assert!(matches!(status, Ok(BlockStatus::StatusUTXOValid)), "status = {:?}", status);
+        tip = hash;
+        next_id += 1;
+    }
+    assert!(funding.len() >= 3);
+
+    for (tag, version, toccata) in [(1u8, 0u16, false), (2, 0, true), (3, TX_VERSION_TOCCATA, true)] {
+        while toccata && consensus.get_virtual_daa_score() < ACTIVATION_DAA_SCORE {
+            consensus.add_utxo_valid_block_with_parents(next_id.into(), vec![tip], vec![]).await.unwrap();
+            tip = next_id.into();
+            next_id += 1;
+        }
+        assert_eq!(consensus.get_virtual_daa_score() >= ACTIVATION_DAA_SCORE, toccata);
+
+        let mut txs = inference_transactions(tag, version, funding[tag as usize - 1]);
+        let mut request = MutableTransaction::from_tx(txs.remove(0));
+        consensus.validate_mempool_transaction(&mut request, &TransactionValidationArgs::default()).unwrap();
+        txs.insert(0, request.tx.unwrap_or_clone());
+
+        let status = consensus.add_utxo_valid_block_with_parents(next_id.into(), vec![tip], txs.clone()).await;
+        assert!(matches!(status, Ok(BlockStatus::StatusUTXOValid)), "round {tag}: status = {:?}", status);
+        let accepting_block: Hash = (next_id + 1).into();
+        let status = consensus.add_utxo_valid_block_with_parents(accepting_block, vec![next_id.into()], vec![]).await;
+        assert!(matches!(status, Ok(BlockStatus::StatusUTXOValid)), "round {tag}: status = {:?}", status);
+        tip = accepting_block;
+        next_id += 2;
+
+        let accepted: HashSet<TransactionId> = consensus
+            .get_block_acceptance_data(accepting_block)
+            .unwrap()
+            .iter()
+            .flat_map(|block| block.accepted_transactions.iter().map(|tx| tx.transaction_id))
+            .collect();
+        for tx in &txs {
+            assert!(accepted.contains(&tx.id()), "round {tag}: subnetwork {} was not accepted", tx.subnetwork_id);
+            if toccata {
+                assert_tx_in_chain_seq_commit(&consensus, accepting_block, tx);
+            }
+        }
+    }
+
+    consensus.shutdown(wait_handles);
+}
+
 #[tokio::test]
 async fn push_limit_activation_test() {
     keryx_core::log::try_init_logger("info");
@@ -2313,14 +2432,14 @@ fn build_p2pk_block(
     (consensus, wait_handles, transactions, block.to_immutable())
 }
 
-fn init_toccata_stark_fixture() -> (TestConsensus, Vec<std::thread::JoinHandle<()>>, Hash, Vec<Transaction>) {
+fn init_toccata_stark_fixture(zk_precompiles_activation: ForkActivation) -> (TestConsensus, Vec<std::thread::JoinHandle<()>>, Hash, Vec<Transaction>) {
     let redeem_script = ScriptBuilder::new().add_op(OpZkPrecompile).unwrap().drain();
     let stark_spk = pay_to_script_hash_script(&redeem_script);
     let output_spk = ScriptPublicKey::from_vec(0, vec![OpTrue]);
 
     let (control_id, seal, claim, hashfn, control_index, control_digests, journal, image_id) = load_stark_fields();
     let stark_tag = ZkTag::R0Succinct as u8;
-    let stark_signature_prefix = ScriptBuilder::with_flags(EngineFlags { covenants_enabled: true, ..Default::default() })
+    let stark_signature_prefix = ScriptBuilder::with_flags(EngineFlags { covenants_enabled: true, zk_precompiles_enabled: true, ..Default::default() })
         .add_data(&claim)
         .unwrap()
         .add_data(&control_index)
@@ -2361,7 +2480,7 @@ fn init_toccata_stark_fixture() -> (TestConsensus, Vec<std::thread::JoinHandle<(
             0,
             &utxo_entry,
             EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            EngineFlags { covenants_enabled: true, ..Default::default() },
+            EngineFlags { covenants_enabled: true, zk_precompiles_enabled: true, ..Default::default() },
         );
         vm.execute().expect("expected Stark proof to verify");
         vm.used_script_units()
@@ -2388,6 +2507,7 @@ fn init_toccata_stark_fixture() -> (TestConsensus, Vec<std::thread::JoinHandle<(
     let mut params = TESTNET_PARAMS;
     params.crescendo_activation = ForkActivation::always();
     params.toccata_activation = ForkActivation::always();
+    params.zk_precompiles_activation = zk_precompiles_activation;
 
     let config = ConfigBuilder::new(params)
         .skip_proof_of_work()
@@ -2422,9 +2542,12 @@ fn init_toccata_stark_fixture() -> (TestConsensus, Vec<std::thread::JoinHandle<(
             );
             let mut tx = MutableTransaction::from_tx(tx);
             // This runs the script engine and populates the storage mass commitment.
-            consensus
-                .validate_mempool_transaction(&mut tx, &TransactionValidationArgs::default())
-                .expect("expected Stark tx to be valid");
+            let result = consensus.validate_mempool_transaction(&mut tx, &TransactionValidationArgs::default());
+            if zk_precompiles_activation == ForkActivation::always() {
+                result.expect("expected Stark tx to be valid");
+            } else {
+                assert_match!(result, Err(TxRuleError::SignatureInvalid(TxScriptError::InvalidOpcode(_))));
+            }
             tx.tx.unwrap_or_clone()
         })
         .collect::<Vec<_>>();
@@ -2468,10 +2591,29 @@ async fn mass_per_sig_op_does_not_change_block_capacity() {
 }
 
 #[tokio::test]
+async fn toccata_rejects_zk_precompiles_until_their_own_activation() {
+    init_allocator_with_default_settings();
+    for params in [MAINNET_PARAMS, TESTNET_PARAMS, DEVNET_PARAMS, SIMNET_PARAMS] {
+        assert_eq!(params.zk_precompiles_activation, ForkActivation::never());
+    }
+
+    let (consensus, wait_handles, genesis_hash, transactions) = init_toccata_stark_fixture(ForkActivation::never());
+    let miner_data = MinerData::new(ScriptPublicKey::from_vec(0, vec![]), vec![]);
+    let mut block = consensus.build_utxo_valid_block_with_parents(new_unique(), vec![genesis_hash], miner_data, vec![]);
+    block.transactions.push(transactions[0].clone());
+    block.header.hash_merkle_root = calc_hash_merkle_root(block.transactions.iter());
+    assert_match!(
+        consensus.validate_and_insert_block(block.to_immutable()).virtual_state_task.await,
+        Ok(BlockStatus::StatusDisqualifiedFromChain)
+    );
+    consensus.shutdown(wait_handles);
+}
+
+#[tokio::test]
 async fn toccata_accepts_one_valid_stark_proof_but_rejects_two() {
     init_allocator_with_default_settings();
 
-    let (consensus, wait_handles, genesis_hash, transactions) = init_toccata_stark_fixture();
+    let (consensus, wait_handles, genesis_hash, transactions) = init_toccata_stark_fixture(ForkActivation::always());
     let miner_data = MinerData::new(ScriptPublicKey::from_vec(0, vec![]), vec![]);
     let one_stark_block = consensus
         .build_utxo_valid_block_with_parents(new_unique(), vec![genesis_hash], miner_data.clone(), vec![transactions[0].clone()])

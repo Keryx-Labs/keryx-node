@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn body_limit_covers_the_consensus_maximum() {
         use keryx_consensus_core::{config::params::MAINNET_PARAMS, constants::TRANSIENT_BYTE_TO_MASS_FACTOR};
-        let max_transactions = (MAINNET_PARAMS.block_mass_limits().after().transient / TRANSIENT_BYTE_TO_MASS_FACTOR) as usize;
+        let max_transactions = (MAINNET_PARAMS.block_mass_limits().raw_post().transient / TRANSIENT_BYTE_TO_MASS_FACTOR) as usize;
         let max_coinbase = crate::convert::tx::tests::max_coinbase_message(&MAINNET_PARAMS).encoded_len();
         assert!(MAX_BLOCK_BODY_SIZE >= 2 * (max_transactions + max_coinbase));
     }

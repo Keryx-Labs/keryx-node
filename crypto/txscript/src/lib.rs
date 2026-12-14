@@ -124,13 +124,15 @@ enum ScriptSource<'a, T: VerifiableTransaction> {
 #[derive(Copy, Clone)]
 pub struct EngineFlags {
     pub covenants_enabled: bool,
+    /// Enables `OpZkPrecompile`, on top of `covenants_enabled`.
+    pub zk_precompiles_enabled: bool,
     pub sigop_script_units: ScriptUnits,
 }
 
 impl Default for EngineFlags {
     fn default() -> Self {
         // TODO(post-toccata): change default values (wasm client is based on this one, no other changes needed)
-        Self { covenants_enabled: false, sigop_script_units: Gram(1000).into() }
+        Self { covenants_enabled: false, zk_precompiles_enabled: false, sigop_script_units: Gram(1000).into() }
     }
 }
 
@@ -1189,7 +1191,7 @@ mod tests {
     fn test_used_script_units_can_drive_compute_budget_selection() {
         let sig_cache = Cache::new(10_000);
         let reused_values = SigHashReusedValuesUnsync::new();
-        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into() };
+        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into(), ..Default::default() };
         let script = ScriptBuilder::with_flags(flags)
             .add_data(&vec![42u8; SCRIPT_UNITS_PER_COMPUTE_BUDGET_UNIT as usize])
             .unwrap()
@@ -1346,7 +1348,7 @@ mod tests {
                 0,
                 &utxo_entry,
                 EngineCtx::new(&sig_cache).with_reused(&reused_values),
-                EngineFlags { covenants_enabled: true, sigop_script_units: 0.into() },
+                EngineFlags { covenants_enabled: true, sigop_script_units: 0.into(), ..Default::default() },
             );
 
             assert_eq!(vm.execute(), Ok(()), "execution failed for SPK_LEN={expected_script_len}");
@@ -1466,7 +1468,7 @@ mod tests {
             0,
             verifiable_tx.utxo(0).unwrap(),
             EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            EngineFlags { covenants_enabled: true, sigop_script_units },
+            EngineFlags { covenants_enabled: true, sigop_script_units, ..Default::default() },
             budget_allows_one_sigop_only,
         );
         assert_match!(
@@ -1481,7 +1483,7 @@ mod tests {
             0,
             verifiable_tx.utxo(0).unwrap(),
             EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            EngineFlags { covenants_enabled: true, sigop_script_units },
+            EngineFlags { covenants_enabled: true, sigop_script_units, ..Default::default() },
             (budget_allows_one_sigop_only.0 * 2).into(),
         );
         assert_eq!(vm_with_doubled_budget.execute(), Ok(()), "expected tx to pass when budget is doubled");
@@ -1868,7 +1870,7 @@ mod tests {
             expected_sig_ops: u64,
         }
 
-        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into() };
+        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into(), ..Default::default() };
         // OpPushData1 declares a two-byte payload, but only one payload byte follows the length byte.
         let malformed_push = [OpPushData1, 2, 1];
 
@@ -2272,7 +2274,7 @@ mod tests {
             0,
             &utxo_entry,
             EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            EngineFlags { covenants_enabled: true, sigop_script_units: 0.into() },
+            EngineFlags { covenants_enabled: true, sigop_script_units: 0.into(), ..Default::default() },
         )
         .execute();
         assert_eq!(result, Ok(()));
@@ -2290,7 +2292,7 @@ mod tests {
         let signature = keypair.sign_schnorr(valid_msg);
         let sig_cache = Cache::new(10_000);
         let reused_values = SigHashReusedValuesUnsync::new();
-        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into() };
+        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into(), ..Default::default() };
         let mut vm = TxScriptEngine::<VerifiableTransactionMock, SigHashReusedValuesUnsync>::from_script(
             &[],
             &reused_values,
@@ -2313,7 +2315,7 @@ mod tests {
         let signature = keypair.sign_schnorr(valid_msg);
         let sig_cache = Cache::new(10_000);
         let reused_values = SigHashReusedValuesUnsync::new();
-        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into() };
+        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into(), ..Default::default() };
         let mut vm = TxScriptEngine::<VerifiableTransactionMock, SigHashReusedValuesUnsync>::from_script(
             &[],
             &reused_values,
@@ -2384,7 +2386,7 @@ mod tests {
             0,
             &utxo_entry,
             EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            EngineFlags { covenants_enabled: true, sigop_script_units: 0.into() },
+            EngineFlags { covenants_enabled: true, sigop_script_units: 0.into(), ..Default::default() },
         )
         .execute();
         assert_eq!(result, Ok(()));
@@ -2402,7 +2404,7 @@ mod tests {
         let signature = keypair.secret_key().sign_ecdsa(valid_msg).serialize_compact();
         let sig_cache = Cache::new(10_000);
         let reused_values = SigHashReusedValuesUnsync::new();
-        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into() };
+        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into(), ..Default::default() };
         let mut vm = TxScriptEngine::<VerifiableTransactionMock, SigHashReusedValuesUnsync>::from_script(
             &[],
             &reused_values,
@@ -2425,7 +2427,7 @@ mod tests {
         let signature = keypair.secret_key().sign_ecdsa(valid_msg).serialize_compact();
         let sig_cache = Cache::new(10_000);
         let reused_values = SigHashReusedValuesUnsync::new();
-        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into() };
+        let flags = EngineFlags { covenants_enabled: true, sigop_script_units: 0.into(), ..Default::default() };
         let mut vm = TxScriptEngine::<VerifiableTransactionMock, SigHashReusedValuesUnsync>::from_script(
             &[],
             &reused_values,

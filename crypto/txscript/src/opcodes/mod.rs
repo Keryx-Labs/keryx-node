@@ -889,7 +889,7 @@ opcode_list! {
 
     // ZK precompile opcodes.
     opcode OpZkPrecompile<0xa6, 1>(self, vm) {
-        if vm.flags.covenants_enabled {
+        if vm.flags.covenants_enabled && vm.flags.zk_precompiles_enabled {
             // Parse the ZK Precompile tag
             let tag = parse_tag(&mut vm.dstack)?;
 

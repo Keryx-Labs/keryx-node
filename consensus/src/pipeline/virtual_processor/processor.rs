@@ -2366,7 +2366,7 @@ impl VirtualStateProcessor {
         let min_block_time = virtual_state.past_median_time + 1;
         let accepted_id_merkle_root = if self.toccata_activation.is_active(virtual_state.daa_score) {
             // Post-KIP21: accepted_id_digests[0] = seq_commit
-            virtual_state.accepted_id_digests[0]
+            virtual_state.accepted_id_digests.first().copied().unwrap_or_default()
         } else {
             self.calc_accepted_id_merkle_root(
                 virtual_state.accepted_id_digests.iter().copied(),

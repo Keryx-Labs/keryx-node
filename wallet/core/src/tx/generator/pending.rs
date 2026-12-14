@@ -7,7 +7,7 @@
 use crate::imports::*;
 use crate::result::Result;
 use crate::rpc::DynRpcApi;
-use crate::tx::{DataKind, Generator, MAXIMUM_STANDARD_TRANSACTION_MASS};
+use crate::tx::{DataKind, Generator};
 use crate::utxo::{UtxoContext, UtxoEntryId, UtxoEntryReference, UtxoIterator};
 use keryx_consensus_core::hashing::sighash_type::SigHashType;
 use keryx_consensus_core::sign::{Signed, sign_input, sign_with_multiple_v2};

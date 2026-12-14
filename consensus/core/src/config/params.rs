@@ -2531,6 +2531,7 @@ pub struct OverrideParams {
     pub ratio_reward_window_daa: Option<u64>,
 
     pub toccata_activation: Option<ForkActivation>,
+    pub zk_precompiles_activation: Option<ForkActivation>,
 }
 
 impl From<Params> for OverrideParams {
@@ -2568,6 +2569,7 @@ impl From<Params> for OverrideParams {
             ratio_reward_window: Some(p.ratio_reward_window),
             ratio_reward_window_daa: Some(p.ratio_reward_window_daa),
             toccata_activation: Some(p.toccata_activation),
+            zk_precompiles_activation: Some(p.zk_precompiles_activation),
         }
     }
 }
@@ -2953,6 +2955,9 @@ pub struct Params {
     pub coin_age_maturity_w: u64,
 
     pub toccata_activation: ForkActivation,
+
+    /// Activation of `OpZkPrecompile`. Has no effect before `toccata_activation`.
+    pub zk_precompiles_activation: ForkActivation,
 }
 
 impl Params {
@@ -3286,6 +3291,7 @@ impl Params {
             coin_age_verification_activation: self.coin_age_verification_activation,
             coin_age_maturity_w: self.coin_age_maturity_w,
             toccata_activation: overrides.toccata_activation.unwrap_or(self.toccata_activation),
+            zk_precompiles_activation: overrides.zk_precompiles_activation.unwrap_or(self.zk_precompiles_activation),
         }
     }
 }
@@ -3529,6 +3535,7 @@ pub const MAINNET_PARAMS: Params = Params {
     coin_age_maturity_w: COIN_AGE_MATURITY_W,
 
     toccata_activation: ForkActivation::never(),
+    zk_precompiles_activation: ForkActivation::never(),
 };
 
 pub const TESTNET_PARAMS: Params = Params {
@@ -3691,6 +3698,7 @@ pub const TESTNET_PARAMS: Params = Params {
     coin_age_maturity_w: 2_000,
 
     toccata_activation: ForkActivation::never(),
+    zk_precompiles_activation: ForkActivation::never(),
 };
 
 pub const SIMNET_PARAMS: Params = Params {
@@ -3810,6 +3818,7 @@ pub const SIMNET_PARAMS: Params = Params {
     coin_age_verification_activation: ForkActivation::never(),
     coin_age_maturity_w: COIN_AGE_MATURITY_W,
     toccata_activation: ForkActivation::always(),
+    zk_precompiles_activation: ForkActivation::never(),
 };
 
 pub const DEVNET_PARAMS: Params = Params {
@@ -3928,6 +3937,7 @@ pub const DEVNET_PARAMS: Params = Params {
     coin_age_verification_activation: ForkActivation::never(),
     coin_age_maturity_w: COIN_AGE_MATURITY_W,
     toccata_activation: ForkActivation::never(),
+    zk_precompiles_activation: ForkActivation::never(),
 };
 
 #[cfg(test)]

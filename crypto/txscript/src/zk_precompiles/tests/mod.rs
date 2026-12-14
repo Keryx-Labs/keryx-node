@@ -4,9 +4,10 @@ pub mod helpers;
 mod fast_zk_tests {
     use super::helpers::{
         Groth16Fields, R0Fields, build_groth_script, build_groth_script_from_fields, build_stark_script, execute_p2sh_script,
-        execute_zk_script, load_groth_fields, load_stark_fields,
+        execute_zk_script, execute_zk_script_with_flags, load_groth_fields, load_stark_fields, zk_test_flags,
     };
     use crate::{
+        EngineFlags,
         caches::Cache,
         get_zk_script_units_upper_bound,
         zk_precompiles::{groth16::Groth16Error, tags::ZkTag},
@@ -21,6 +22,16 @@ mod fast_zk_tests {
     use kaspa_r0_recursion_legacy::CircuitImpl;
     use keryx_txscript_errors::TxScriptError;
     use risc0_zkp::adapter::CircuitInfo;
+
+    #[test]
+    fn zk_precompiles_need_their_own_flag() {
+        let script = R0Fields::from_fixture().script();
+        let reused_values = SigHashReusedValuesUnsync::new();
+        let flags = EngineFlags { covenants_enabled: true, ..Default::default() };
+        let result = execute_zk_script_with_flags(&script, &Cache::new(0), &reused_values, flags);
+        assert!(matches!(result, Err(TxScriptError::InvalidOpcode(_))), "{result:?}");
+        execute_zk_script_with_flags(&script, &Cache::new(0), &reused_values, zk_test_flags()).unwrap();
+    }
 
     fn r0_script_with_seal(seal: &[u8]) -> Vec<u8> {
         let mut fields = R0Fields::from_fixture();
