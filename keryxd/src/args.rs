@@ -395,7 +395,7 @@ Setting to 0 prevents the preallocation and sets the maximum to {}, leading to 0
                 .require_equals(true)
                 .value_name("path")
                 .value_parser(clap::value_parser!(String))
-                .help("Directory of model GGUF files (SSD advised). PoM proofs of the matching tiers are rebuilt locally and compared with the received ones; observation only"),
+                .help("Directory of model GGUF files (SSD advised). PoM proofs of the matching tiers are rebuilt locally and only compared with the received ones, unless --pom-proofless-relay is set"),
         )
         .arg(arg!(--"pom-proofless-relay" "Receive relay blocks without the PoM proofs that the models of --pom-models-dir can rebuild (less download)").env("KERYXD_POM_PROOFLESS_RELAY"))
         .arg(arg!(--sanity "Enable various sanity checks which might be compute-intensive (mostly performed during pruning)").env("KERYXD_SANITY"))
