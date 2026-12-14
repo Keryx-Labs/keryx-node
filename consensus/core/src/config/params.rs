@@ -824,19 +824,27 @@ pub enum Lineup {
     H14,
     /// `POM_TIERS_H18`, from `h18_activation`.
     H18,
+    /// `POM_TIERS_H18` under the H19 per-tier rules, from `h19_activation`.
+    H19,
 }
 
 impl Lineup {
     /// Lineup of a block or request at `daa_score`.
-    pub fn at(h18: ForkActivation, daa_score: u64) -> Lineup {
-        if h18.is_active(daa_score) { Lineup::H18 } else { Lineup::H14 }
+    pub fn at(h18: ForkActivation, h19: ForkActivation, daa_score: u64) -> Lineup {
+        if h19.is_active(daa_score) {
+            Lineup::H19
+        } else if h18.is_active(daa_score) {
+            Lineup::H18
+        } else {
+            Lineup::H14
+        }
     }
 
     /// Possession anchors of the lineup.
     pub fn tiers(self) -> &'static [crate::pom::PomTier] {
         match self {
             Lineup::H14 => POM_TIERS_H14,
-            Lineup::H18 => POM_TIERS_H18,
+            Lineup::H18 | Lineup::H19 => POM_TIERS_H18,
         }
     }
 }
@@ -850,7 +858,7 @@ pub fn lineup_tier_replaced(tier: u8, from: Lineup, to: Lineup) -> bool {
 /// Context pad tiles of `tier`; 0 = no pad.
 pub fn pom_v5_pad_tiles(tier: u8, pad_margin: bool, lineup: Lineup) -> u64 {
     let table: &[u64] = match lineup {
-        Lineup::H18 => POM_V5_PAD_TILES_H18,
+        Lineup::H18 | Lineup::H19 => POM_V5_PAD_TILES_H18,
         Lineup::H14 if pad_margin => &POM_V5_PAD_TILES_H16,
         Lineup::H14 => &POM_V5_PAD_TILES_H14,
     };
@@ -1917,7 +1925,7 @@ impl TraceRules {
 /// `chain` stage 2 and its manifests, `attention` the attention manifests of the tiers that have one.
 pub fn trace_rules(tier: u8, prefix: bool, audit_all: bool, chain: bool, attention: bool, lineup: Lineup) -> Option<TraceRules> {
     let h18 = match lineup {
-        Lineup::H18 => Some(TRACE_TIERS_H18.get(tier as usize)?.clone()?),
+        Lineup::H18 | Lineup::H19 => Some(TRACE_TIERS_H18.get(tier as usize)?.clone()?),
         Lineup::H14 => None,
     };
     let t = lineup.tiers().get(tier as usize)?;
@@ -1975,6 +1983,9 @@ pub const CONTEXT_FLOORS_H18: &[u32] = &[32_768, 32_768, 32_768, 32_768, 32_768,
 
 const _: () = assert!(CONTEXT_FLOORS_H18.len() == POM_TIERS_H18.len());
 
+/// Context floor of every tier from `h19_activation`, in tokens.
+pub const CONTEXT_FLOOR_H19: u32 = 65_536;
+
 /// Positions the chat template and the request prefix add to a prompt, at most.
 pub const CONTEXT_OVERHEAD_TOKENS: u32 = 512;
 
@@ -1983,6 +1994,7 @@ pub fn context_floor(tier: u8, lineup: Lineup) -> Option<u32> {
     let floors: &[u32] = match lineup {
         Lineup::H14 => &CONTEXT_FLOORS_H14,
         Lineup::H18 => CONTEXT_FLOORS_H18,
+        Lineup::H19 => return lineup.tiers().get(tier as usize).map(|_| CONTEXT_FLOOR_H19),
     };
     floors.get(tier as usize).copied()
 }
@@ -2088,6 +2100,9 @@ pub const TIER_REWARD_BPS_H6: [u64; 5] = [6_000, 7_000, 8_000, 9_000, 10_000];
 /// its excess from the tier reserve, which collects the shortfall of the values below it.
 pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [4_500, 6_000, 7_500, 8_500, 9_500, 25_000, 28_000, 54_000];
 
+/// [`TIER_REWARD_BPS_H18`] from `h19_activation`.
+pub const TIER_REWARD_BPS_H19: [u64; H18_TIER_COUNT] = [3_500, 5_000, 6_500, 7_500, 8_500, 25_000, 28_000, 54_000];
+
 /// Ceiling of the tier reserve, in sompi (about six hours of inflow); inflow above it is burned.
 pub const TIER_RESERVE_CAP_SOMPI: u64 = 360_000 * crate::constants::SOMPI_PER_KASPA;
 
@@ -2097,12 +2112,14 @@ pub const TIER_RESERVE_AVERAGE_BLOCKS: u64 = 3_000;
 /// Chain blocks of average excess the reserve must hold for draws to be paid in full.
 pub const TIER_RESERVE_HORIZON_BLOCKS: u64 = 600;
 
-/// Tier-reward schedule for a block at `daa_score`: 8-tier H18 once `h18_activation` is live,
+/// Tier-reward schedule for a block at `daa_score`: H19 once `h19_activation` is live, 8-tier H18 once `h18_activation` is live,
 /// 5-tier H6 once `pom_v3_activation` is live, 5-tier H2 once `very_light_activation`, legacy
 /// 4-tier before. Chosen per block from that block's own DAA (never frozen) — same gating
 /// discipline as `pom_tiers`, so archival/IBD recomputation of older blocks stays canonical.
-pub fn tier_reward_bps(very_light_active: bool, pom_v3_active: bool, h18_active: bool) -> &'static [u64] {
-    if h18_active {
+pub fn tier_reward_bps(very_light_active: bool, pom_v3_active: bool, h18_active: bool, h19_active: bool) -> &'static [u64] {
+    if h19_active {
+        &TIER_REWARD_BPS_H19
+    } else if h18_active {
         &TIER_REWARD_BPS_H18
     } else if pom_v3_active {
         &TIER_REWARD_BPS_H6
@@ -4295,14 +4312,34 @@ mod pad_table_tests {
     }
 
     #[test]
+    fn h19_keeps_the_models_and_changes_context_and_rewards() {
+        let (h18, h19) = (ForkActivation::new(1_000), ForkActivation::new(2_000));
+        assert_eq!(Lineup::at(h18, h19, 1_999), Lineup::H18);
+        assert_eq!(Lineup::at(h18, h19, 2_000), Lineup::H19);
+        for t in 0..POM_TIERS_H18.len() as u8 {
+            assert!(!lineup_tier_replaced(t, Lineup::H18, Lineup::H19));
+            assert_eq!(pom_v5_pad_tiles(t, true, Lineup::H19), pom_v5_pad_tiles(t, true, Lineup::H18));
+            assert_eq!(context_floor(t, Lineup::H19), Some(65_536));
+            let model = |l| trace_rules(t, true, true, true, true, l).map(|r| (r.ctx.r_t, r.ctx.m_t));
+            assert_eq!(model(Lineup::H19), model(Lineup::H18));
+        }
+        assert_eq!(context_floor(POM_TIERS_H18.len() as u8, Lineup::H19), None);
+        let bps = tier_reward_bps(true, true, true, true);
+        assert_eq!(bps, &TIER_REWARD_BPS_H19);
+        assert!(bps.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(bps[5..], TIER_REWARD_BPS_H18[5..]);
+    }
+
+    #[test]
     fn h18_lineup_rules() {
         let anchors = |tiers: &[crate::pom::PomTier]| tiers.iter().map(|t| (t.model_id, t.root, t.chunks)).collect::<Vec<_>>();
         let h18 = ForkActivation::new(1_000);
-        assert_eq!(Lineup::at(h18, 999), Lineup::H14);
-        assert_eq!(Lineup::at(h18, 1_000), Lineup::H18);
-        assert_eq!(Lineup::at(ForkActivation::never(), u64::MAX - 1), Lineup::H14);
-        assert_eq!(tier_reward_bps(true, true, true), &TIER_REWARD_BPS_H18);
-        assert_eq!(tier_reward_bps(true, true, false), &TIER_REWARD_BPS_H6);
+        let never = ForkActivation::never();
+        assert_eq!(Lineup::at(h18, never, 999), Lineup::H14);
+        assert_eq!(Lineup::at(h18, never, 1_000), Lineup::H18);
+        assert_eq!(Lineup::at(never, never, u64::MAX - 1), Lineup::H14);
+        assert_eq!(tier_reward_bps(true, true, true, false), &TIER_REWARD_BPS_H18);
+        assert_eq!(tier_reward_bps(true, true, false, false), &TIER_REWARD_BPS_H6);
         assert!(TIER_REWARD_BPS_H18.windows(2).all(|w| w[0] < w[1]));
         assert!(TIER_REWARD_BPS_H18[..5].iter().all(|b| *b < TIER_REWARD_BPS_DIVISOR));
         assert!(TIER_REWARD_BPS_H18[5..].iter().all(|b| *b > TIER_REWARD_BPS_DIVISOR));

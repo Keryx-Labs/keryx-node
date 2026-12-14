@@ -1,5 +1,5 @@
 use keryx_inference::{
-    AiChallengePayload, AiResponsePayload, MAX_AI_CHALLENGE_PAYLOAD_LEN, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN, MAX_AI_RESPONSE_PAYLOAD_LEN,
+    AiChallengePayload, AiResponsePayload, MAX_AI_CHALLENGE_PAYLOAD_LEN, MAX_AI_REQUEST_PAYLOAD_LEN_H19, MAX_AI_RESPONSE_PAYLOAD_LEN,
     MIN_AI_CHALLENGE_PAYLOAD_LEN, MIN_AI_REQUEST_PAYLOAD_LEN, MIN_AI_RESPONSE_PAYLOAD_LEN,
 };
 
@@ -220,7 +220,7 @@ fn check_ai_response_request_hash(tx: &Transaction) -> TxResult<()> {
 
 fn check_ai_payload_len(tx: &Transaction) -> TxResult<()> {
     let (min, max) = if tx.is_ai_request() {
-        (MIN_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN)
+        (MIN_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PAYLOAD_LEN_H19)
     } else if tx.is_ai_response() {
         (MIN_AI_RESPONSE_PAYLOAD_LEN, MAX_AI_RESPONSE_PAYLOAD_LEN)
     } else if tx.is_ai_challenge() {
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn ai_request_private_lengths_in_isolation() {
         use keryx_consensus_core::subnets::SUBNETWORK_ID_AI_REQUEST;
-        use keryx_inference::{MAX_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN};
+        use keryx_inference::{MAX_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PAYLOAD_LEN_H19};
 
         let params = MAINNET_PARAMS.clone();
         let tv = TransactionValidator::new_for_tests(
@@ -374,9 +374,9 @@ mod tests {
         };
         let request = |len: usize| Transaction::new(TX_VERSION, vec![input()], vec![], 0, SUBNETWORK_ID_AI_REQUEST, 0, vec![0u8; len]);
         tv.validate_tx_in_isolation(&request(MAX_AI_REQUEST_PAYLOAD_LEN + 1)).unwrap();
-        tv.validate_tx_in_isolation(&request(MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN)).unwrap();
+        tv.validate_tx_in_isolation(&request(MAX_AI_REQUEST_PAYLOAD_LEN_H19)).unwrap();
         assert_match!(
-            tv.validate_tx_in_isolation(&request(MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN + 1)),
+            tv.validate_tx_in_isolation(&request(MAX_AI_REQUEST_PAYLOAD_LEN_H19 + 1)),
             Err(TxRuleError::AiPayloadTooLong(_, _))
         );
     }

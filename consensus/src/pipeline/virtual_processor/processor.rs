@@ -2052,9 +2052,12 @@ impl VirtualStateProcessor {
             return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} on a decision model", req.max_tokens)));
         }
         // Private inference: the block rule, evaluated at the virtual score.
-        check_private_inference_era(&mutable_tx.tx, virtual_daa_score, self.private_inference_activation).map_err(|v| match v {
+        check_private_inference_era(&mutable_tx.tx, virtual_daa_score, self.private_inference_activation, self.h19_activation).map_err(|v| match v {
             PrivateEraViolation::RequestTooLongBeforeActivation(len) => {
                 TxRuleError::AiPayloadTooLong(len, keryx_inference::MAX_AI_REQUEST_PAYLOAD_LEN)
+            }
+            PrivateEraViolation::RequestTooLongBeforeH19(len) => {
+                TxRuleError::AiPayloadTooLong(len, keryx_inference::MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN)
             }
             PrivateEraViolation::ResponseBodyBeforeActivation(len) => {
                 TxRuleError::AiPayloadTooLong(len, keryx_inference::AI_RESPONSE_PAYLOAD_V2_LEN)
@@ -2167,7 +2170,7 @@ impl VirtualStateProcessor {
             virtual_state.past_median_time,
         )?;
         // The block era rules move with the score, past the admission of the transaction.
-        check_private_inference_era(tx, virtual_state.daa_score, self.private_inference_activation)
+        check_private_inference_era(tx, virtual_state.daa_score, self.private_inference_activation, self.h19_activation)
             .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
         check_verifiable_inference_era(
             tx,

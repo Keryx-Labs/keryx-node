@@ -558,7 +558,7 @@ impl VirtualStateProcessor {
             self.trace_audit_activation.is_active(at),
             self.trace_chain_activation.is_active(at),
             self.attention_activation.is_active(at),
-            Lineup::at(self.h18_activation, at),
+            Lineup::at(self.h18_activation, self.h19_activation, at),
         );
         keryx_consensus_core::collateral::required_pieces(rules.as_ref())
     }
@@ -751,6 +751,7 @@ impl VirtualStateProcessor {
         ledger.set_window_v2_activation(self.service_bond_v2_activation.daa_score());
         ledger.set_reward_routing_activation(self.reward_routing_activation.daa_score());
         ledger.set_h18_activation(self.h18_activation.daa_score());
+        ledger.set_h19_activation(self.h19_activation.daa_score());
         ledger.set_burnable_window(self.service_burnable_window_daa);
         let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, responses } = self
             .service_events_of_chain_block(
@@ -809,7 +810,7 @@ impl VirtualStateProcessor {
             let attn_at = |at: u64| self.attention_activation.is_active(at);
             let tier = |t: u8, at: u64| {
                 if h14 {
-                    trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at), Lineup::at(self.h18_activation, at))
+                    trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at), Lineup::at(self.h18_activation, self.h19_activation, at))
                         .map(|rules| rules.with_h19(self.h19_activation.is_active(at)))
                 } else {
                     None

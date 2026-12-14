@@ -31,9 +31,9 @@ pub(crate) const MAXIMUM_STANDARD_TRANSACTION_MASS_PRE_TOCCATA: u64 = 100_000;
 const STANDARD_MASS_RELAXATION_WINDOW_SECONDS: u64 = 30 * 60;
 
 /// Maximum standard transient mass of an AiRequest: the largest private payload plus room for its
-/// inputs and outputs. Consensus caps the payload at the pre-activation length until the gate.
+/// inputs and outputs. Consensus caps the payload at the length of its era.
 const MAXIMUM_STANDARD_AI_REQUEST_TRANSIENT_MASS: u64 =
-    (keryx_inference::MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN as u64 + 4_096) * TRANSIENT_BYTE_TO_MASS_FACTOR;
+    (keryx_inference::MAX_AI_REQUEST_PAYLOAD_LEN_H19 as u64 + 4_096) * TRANSIENT_BYTE_TO_MASS_FACTOR;
 
 /// Maximum standard transient mass of an AiResponse: the largest payload plus the transaction header.
 const MAXIMUM_STANDARD_AI_RESPONSE_TRANSIENT_MASS: u64 =
@@ -788,7 +788,7 @@ mod tests {
         let config = Config::build_default(params.target_time_per_block(), false, params.mempool_block_mass_limits(), params.block_lane_limits);
         let mempool = Mempool::new(Arc::new(config), params.toccata_activation, Arc::new(MiningCounters::default()));
 
-        let full_request = (keryx_inference::MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN as u64 + 2_000) * TRANSIENT_BYTE_TO_MASS_FACTOR;
+        let full_request = (keryx_inference::MAX_AI_REQUEST_PAYLOAD_LEN_H19 as u64 + 2_000) * TRANSIENT_BYTE_TO_MASS_FACTOR;
         assert!(mempool.check_transaction_standard_in_isolation(&with_transient(SUBNETWORK_ID_AI_REQUEST, full_request), 0).is_ok());
         assert!(matches!(
             mempool.check_transaction_standard_in_isolation(&with_transient(

@@ -72,7 +72,7 @@ use secp256k1::ecdh::SharedSecret;
 use secp256k1::{Parity, PublicKey, SECP256K1, SecretKey, XOnlyPublicKey};
 use sha2::Sha256;
 
-use crate::ai_payload::{AI_REQUEST_HEADER_LEN, AiRequestPayload, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN};
+use crate::ai_payload::{AI_REQUEST_HEADER_LEN, AiRequestPayload, MAX_AI_REQUEST_PAYLOAD_LEN_H19, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN};
 
 /// Envelope marker: a leading NUL so no UTF-8 prompt can collide with it.
 pub const PRIVATE_MAGIC: [u8; 4] = [0x00, b'K', b'X', b'P'];
@@ -398,7 +398,16 @@ impl Drop for OpenedRequest {
 /// Largest plaintext prompt a request naming `n_recipients` responders can carry, given the
 /// private AiRequest payload cap.
 pub fn max_private_prompt_len(n_recipients: usize) -> usize {
-    (MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN - AI_REQUEST_HEADER_LEN)
+    prompt_room(MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN, n_recipients)
+}
+
+/// [`max_private_prompt_len`] from the H19 activation on.
+pub fn max_private_prompt_len_h19(n_recipients: usize) -> usize {
+    prompt_room(MAX_AI_REQUEST_PAYLOAD_LEN_H19, n_recipients)
+}
+
+fn prompt_room(max_payload_len: usize, n_recipients: usize) -> usize {
+    (max_payload_len - AI_REQUEST_HEADER_LEN)
         .saturating_sub(PRIVATE_REQUEST_HEADER_LEN + n_recipients * PRIVATE_RECIPIENT_ENTRY_LEN + PRIVATE_TAG_LEN)
 }
 
@@ -494,7 +503,7 @@ fn seal_payload(
         return Err(PrivateError::TooManyRecipients(keys.len()));
     }
     let points = keys.iter().map(lift_x).collect::<Result<Vec<PublicKey>, _>>()?;
-    let max_prompt = max_private_prompt_len(keys.len());
+    let max_prompt = max_private_prompt_len_h19(keys.len());
     if prompt.len() > max_prompt {
         return Err(PrivateError::PromptTooLarge(prompt.len(), max_prompt));
     }
@@ -922,19 +931,21 @@ mod tests {
             PrivateError::TooManyRecipients(MAX_PRIVATE_RECIPIENTS + 1)
         );
 
-        let max = max_private_prompt_len(1);
+        let max = max_private_prompt_len_h19(1);
         let (payload, _) = seal(&vec![b'a'; max], &[pk], &mut r);
-        assert_eq!(payload.serialize().len(), MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN);
+        assert_eq!(payload.serialize().len(), MAX_AI_REQUEST_PAYLOAD_LEN_H19);
         assert!(AiRequestPayload::deserialize(&payload.serialize()).is_some());
         assert_eq!(
             seal_request_with_rng(MODEL, 1, 1, 1, &vec![b'a'; max + 1], &[pk], &mut r).unwrap_err(),
             PrivateError::PromptTooLarge(max + 1, max)
         );
+        let (legacy, _) = seal(&vec![b'a'; max_private_prompt_len(1)], &[pk], &mut r);
+        assert_eq!(legacy.serialize().len(), MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN);
         // A full cohort still fits a useful prompt, and parses back.
         let full: Vec<[u8; 32]> = many[..MAX_PRIVATE_RECIPIENTS].to_vec();
-        assert!(max_private_prompt_len(MAX_PRIVATE_RECIPIENTS) >= 4_000);
-        let (payload, _) = seal(&vec![b'b'; max_private_prompt_len(MAX_PRIVATE_RECIPIENTS)], &full, &mut r);
-        assert_eq!(payload.serialize().len(), MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN);
+        assert!(max_private_prompt_len_h19(MAX_PRIVATE_RECIPIENTS) >= 4_000);
+        let (payload, _) = seal(&vec![b'b'; max_private_prompt_len_h19(MAX_PRIVATE_RECIPIENTS)], &full, &mut r);
+        assert_eq!(payload.serialize().len(), MAX_AI_REQUEST_PAYLOAD_LEN_H19);
         assert_eq!(PrivateRequestEnvelope::parse(&payload.prompt).unwrap().recipients.len(), MAX_PRIVATE_RECIPIENTS);
     }
 

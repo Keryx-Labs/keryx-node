@@ -214,7 +214,7 @@ pub enum RuleError {
     #[error("AiResponse tx {0} carries an inline body before the private-inference activation")]
     AiResponseBodyBeforeActivation(TransactionId),
 
-    #[error("AiRequest tx {0} payload of {1} bytes exceeds the maximum before the private-inference activation")]
+    #[error("AiRequest tx {0} payload of {1} bytes exceeds the maximum of its era")]
     AiRequestTooLongBeforeActivation(TransactionId, usize),
 
     #[error("AiRequest tx {0} is not a private-inference request: {1}")]

@@ -168,7 +168,9 @@ impl Inference {
         let request = parse_decision(options.kind.as_deref(), state, &options.words.join(" "))?;
         let plain = request.encode();
         let tier = service_tiers(true, true).iter().position(|t| t.model_id == model_id).unwrap_or_default() as u8;
-        let limit = safe_prompt_len(tier, 0, Lineup::H18).unwrap_or_default() as usize;
+        let params = Params::from(ctx.wallet().network_id()?);
+        let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
+        let limit = safe_prompt_len(tier, 0, lineup).unwrap_or_default() as usize;
         if plain.len() > limit {
             return Err(Error::custom(format!("the decision takes {} bytes, the model accepts {limit}", plain.len())));
         }

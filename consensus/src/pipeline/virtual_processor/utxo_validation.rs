@@ -984,6 +984,7 @@ impl VirtualStateProcessor {
             self.very_light_activation.is_active(pov_daa_score),
             self.pom_v3_activation.is_active(pov_daa_score),
             self.h18_activation.is_active(pov_daa_score),
+            self.h19_activation.is_active(pov_daa_score),
         );
         // H6: the tier bonus is gated on standing — an identity in probation earns the floor
         // rate whatever tier it proves, so rotating identities forfeits the bonus for the whole

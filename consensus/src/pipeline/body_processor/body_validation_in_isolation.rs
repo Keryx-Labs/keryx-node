@@ -106,7 +106,7 @@ impl BlockBodyProcessor {
             false,
             true,
             false,
-            keryx_consensus_core::config::params::Lineup::at(self.h18_activation, block.header.daa_score),
+            keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, block.header.daa_score),
         )
             .ok_or(RuleError::BadBlockTask(Fail::Manifest))?;
         let (Some(chain), Some(prefix)) = (rules.chain.as_ref(), rules.prefix.as_ref()) else {
@@ -201,9 +201,9 @@ impl BlockBodyProcessor {
     /// AI transactions must match the private-inference era of the block, trusted blocks included.
     fn check_private_inference_era(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
         for tx in block.transactions.iter().skip(1) {
-            if let Err(v) = check_private_inference_era(tx, block.header.daa_score, self.private_inference_activation) {
+            if let Err(v) = check_private_inference_era(tx, block.header.daa_score, self.private_inference_activation, self.h19_activation) {
                 return Err(match v {
-                    PrivateEraViolation::RequestTooLongBeforeActivation(len) => RuleError::AiRequestTooLongBeforeActivation(tx.id(), len),
+                    PrivateEraViolation::RequestTooLongBeforeActivation(len) | PrivateEraViolation::RequestTooLongBeforeH19(len) => RuleError::AiRequestTooLongBeforeActivation(tx.id(), len),
                     PrivateEraViolation::ResponseBodyBeforeActivation(_) => RuleError::AiResponseBodyBeforeActivation(tx.id()),
                     PrivateEraViolation::RequestNotPrivate(e) => RuleError::AiRequestNotPrivate(tx.id(), e),
                     PrivateEraViolation::ResponseWithoutBody => RuleError::AiResponseWithoutPrivateBody(tx.id()),
@@ -440,7 +440,7 @@ impl BlockBodyProcessor {
             let n_pad = keryx_consensus_core::config::params::pom_v5_pad_tiles(
                 proof.tier,
                 self.pad_margin_activation.is_active(header.daa_score),
-                keryx_consensus_core::config::params::Lineup::at(self.h18_activation, header.daa_score),
+                keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score),
             );
             let pad_seed = v5_pad_seed(proof.tier, &tier.model_id, &tier.root);
             return verify_pom_proof_v5_container(seed, proof, tier.chunks, &tier.root, &pad_seed, n_pad, &target, final_hash)
