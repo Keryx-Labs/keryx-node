@@ -115,6 +115,27 @@ pub fn h18_active(daa_score: u64) -> bool {
     daa_score >= H18_ACTIVATION_DAA.load(Ordering::Relaxed)
 }
 
+/// DAA score at which the H19 tier lineup applies; u64::MAX = never. Initialised at startup from
+/// `Params::h19_activation`, for the paths that only hold a header.
+static H19_ACTIVATION_DAA: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Called once at startup with the value from `Params::h19_activation`.
+pub fn init_h19_activation(daa_score: u64) {
+    H19_ACTIVATION_DAA.store(daa_score, Ordering::Relaxed);
+}
+
+/// Tier lineup of a block at `daa_score`.
+pub fn lineup_at(daa_score: u64) -> crate::config::params::Lineup {
+    use crate::config::params::Lineup;
+    if daa_score >= H19_ACTIVATION_DAA.load(Ordering::Relaxed) {
+        Lineup::H19
+    } else if h18_active(daa_score) {
+        Lineup::H18
+    } else {
+        Lineup::H14
+    }
+}
+
 /// A PoM tier binding: the model whose possession this tier proves, plus its canonical
 /// 32 B-chunk Merkle root `R_T` and chunk count `N` (from the offline `pom-rt-builder`).
 /// Pinned per network in `config::params` (`POM_TIERS`); the tier index is the slice

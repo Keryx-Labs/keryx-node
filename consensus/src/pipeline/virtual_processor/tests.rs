@@ -871,6 +871,71 @@ async fn service_cohort_from_recent_tier_producers() {
     tc.shutdown(handles);
 }
 
+/// A block merged across the H19 gate keeps the tier of its own lineup.
+#[tokio::test]
+async fn a_block_merged_across_the_h19_gate_keeps_its_old_tier() {
+    use crate::model::stores::daa::DaaStoreReader;
+    use crate::model::stores::ghostdag::GhostdagStoreReader;
+    use keryx_consensus_core::collateral::{escrow_miner_key, miner_key};
+    use keryx_consensus_core::config::params::{ForkActivation, TIER_REWARD_BPS_H18, TIER_REWARD_BPS_H19};
+    use keryx_consensus_core::pom::PomProof;
+
+    let mut params = MAINNET_PARAMS;
+    params.pom_activation = ForkActivation::always();
+    params.pom_v3_activation = ForkActivation::always();
+    params.h18_activation = ForkActivation::always();
+    params.h19_activation = ForkActivation::new(2);
+    let config = ConfigBuilder::new(params).skip_proof_of_work().build();
+    let tc = TestConsensus::new(&config);
+    let handles = tc.init();
+
+    let miner = |secret: u8| {
+        let key = keryx_inference::escrow_pubkey_of(&[secret; 32]).unwrap();
+        let mut data = new_miner_data();
+        data.extra_data.extend_from_slice(format!("/escrow:{}", key.iter().map(|b| format!("{b:02x}")).collect::<String>()).as_bytes());
+        let ids = (miner_key(&data.script_public_key), escrow_miner_key(&key));
+        (data, ids)
+    };
+    let (old, _) = miner(1);
+    let (new, new_ids) = miner(2);
+    let mut parent = config.genesis.hash;
+    for (n, data, tier) in [(1u64, &old, 5u8), (2, &old, 5), (3, &new, 5), (4, &new, 0), (5, &new, 0)] {
+        let mut mutable = tc.build_utxo_valid_block_with_parents(n.into(), vec![parent], data.clone(), vec![]);
+        assert_eq!(mutable.header.daa_score, n - 1);
+        mutable.header.pom_tier = tier;
+        let proof = PomProof {
+            tier,
+            trace_root: [0; 32],
+            pow_value: [0; 32],
+            final_state: 0,
+            initial_trace_path: vec![],
+            final_trace_path: vec![],
+            openings: vec![],
+            steps_v2: None,
+            v3: None,
+            v4: None,
+            task: None,
+        };
+        tc.validate_and_insert_block(mutable.to_immutable().with_pom_proof(proof)).virtual_state_task.await.unwrap();
+        parent = n.into();
+    }
+
+    let vp = tc.virtual_processor().clone();
+    assert!(vp.service_producers_of_chain_block(3u64.into()).is_empty(), "block 2 is from before the gate");
+    assert_eq!(vp.service_producers_of_chain_block(4u64.into()), vec![(new_ids.0, 5, new_ids.1)]);
+    assert_eq!(vp.service_eligible_miners(5u64.into(), 5), vec![new_ids]);
+
+    // Both miners are in probation: each earns the floor of its own schedule.
+    for (merging, blue, bps) in [(3u64, 2u64, TIER_REWARD_BPS_H18[0]), (4, 3, TIER_REWARD_BPS_H19[0])] {
+        let ghostdag = vp.ghostdag_store.get_data(merging.into()).unwrap();
+        let non_daa = vp.daa_excluded_store.get_mergeset_non_daa(merging.into()).unwrap();
+        let map = vp.tier_bps_by_block(&ghostdag, &non_daa, merging - 1);
+        assert_eq!(map.get(&Hash::from(blue)), Some(&bps), "block {blue} merged by {merging}");
+    }
+
+    tc.shutdown(handles);
+}
+
 /// Gold-standard prefix-sum production index E2E: maintained in lockstep through the real
 /// `commit_virtual_state` path, its windowed value at the sink (Case A of
 /// `windowed_production_for_block`) accumulates one base miner cut per in-window selected-chain block

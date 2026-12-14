@@ -3,7 +3,7 @@ use keryx_consensus_core::collateral::{
     PrivateCohortSeed, private_cohort_rank, private_cohort_seed, private_target_cohort,
 };
 use keryx_consensus_core::config::params::{
-    DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
+    CERNO_27B_MODEL_ID, GEMMA_4_26B_A4B_SMALL_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
     GLM_5_3_FLASH_MODEL_ID, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
     inference_price_floor_h19, inference_price_h19, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
     QWEN3_5_9B_ABLITERATED_MODEL_ID, QWEN3_6_27B_MODEL_ID, QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
@@ -29,8 +29,8 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 use workflow_core::task::sleep;
 
-/// Display names of the tier models, H6, H14 and H18 lineups.
-const MODEL_NAMES: [([u8; 32], &str); 14] = [
+/// Display names of the tier models, H6 to H19 lineups.
+const MODEL_NAMES: [([u8; 32], &str); 18] = [
     (QWEN3_5_9B_ABLITERATED_MODEL_ID, "Qwen3.5-9B"),
     (GLM_4_9B_0414_MODEL_ID, "GLM-4-9B"),
     (GEMMA_4_12B_ABLITERATED_MODEL_ID, "Gemma-4-12B"),
@@ -45,6 +45,10 @@ const MODEL_NAMES: [([u8; 32], &str); 14] = [
     (LING_3_2_AIR_MODEL_ID, "Ling-3.2-Air"),
     (GLM_5_3_FLASH_MODEL_ID, "GLM-5.3-Flash"),
     (DEEPSEEK_V4_1_FLASH_MODEL_ID, "DeepSeek-V4.1"),
+    (GEMMA_4_26B_A4B_SMALL_MODEL_ID, "Gemma-4-26B"),
+    (CERNO_27B_MODEL_ID, "Cerno-27B"),
+    (INKLING_2_MINI_Q6_MODEL_ID, "Inkling-2-Mini"),
+    (QWEN4_35B_A3B_MODEL_ID, "Qwen4-35B-A3B"),
 ];
 /// A request always leaves at least this much change: a tiny change output makes the KIP-9
 /// storage mass of the transaction exceed the standard limit and the mempool rejects it.
@@ -138,8 +142,8 @@ impl Inference {
         if options.kind.is_some() || options.state.is_some() {
             return Err(Error::custom("--type and --state belong to `inference decide`"));
         }
-        let (model_id, daa) = self.resolve_model(ctx, &options).await?;
-        if is_decision_model(&model_id) {
+        let (model_id, daa, lineup) = self.resolve_model(ctx, &options).await?;
+        if is_decision_model(&model_id, lineup) {
             return Err(Error::custom("this model only answers decisions: use `inference decide`"));
         }
         let prompt = read_text_argument(&options.words)?;
@@ -157,8 +161,8 @@ impl Inference {
         if options.max_tokens.is_some() {
             return Err(Error::custom("a decision generates no tokens: drop --max-tokens"));
         }
-        let (model_id, daa) = self.resolve_model(ctx, &options).await?;
-        if !is_decision_model(&model_id) {
+        let (model_id, daa, lineup) = self.resolve_model(ctx, &options).await?;
+        if !is_decision_model(&model_id, lineup) {
             return Err(Error::custom("this model does not answer decisions: use `inference send`"));
         }
         let state = match options.state.as_deref() {
@@ -167,9 +171,7 @@ impl Inference {
         };
         let request = parse_decision(options.kind.as_deref(), state, &options.words.join(" "))?;
         let plain = request.encode();
-        let tier = service_tiers(true, true).iter().position(|t| t.model_id == model_id).unwrap_or_default() as u8;
-        let params = Params::from(ctx.wallet().network_id()?);
-        let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
+        let tier = service_tiers(true, lineup).iter().position(|t| t.model_id == model_id).unwrap_or_default() as u8;
         let limit = safe_prompt_len(tier, 0, lineup).unwrap_or_default() as usize;
         if plain.len() > limit {
             return Err(Error::custom(format!("the decision takes {} bytes, the model accepts {limit}", plain.len())));
@@ -177,19 +179,20 @@ impl Inference {
         self.submit(ctx, &options, model_id, daa, 0, &plain, Some(&request)).await
     }
 
-    /// The model named by the options at the node's DAA score, and that score.
-    async fn resolve_model(&self, ctx: &Arc<KaspaCli>, options: &RequestOptions) -> Result<([u8; 32], u64)> {
+    /// The model named by the options at the node's DAA score, that score and its lineup.
+    async fn resolve_model(&self, ctx: &Arc<KaspaCli>, options: &RequestOptions) -> Result<([u8; 32], u64, Lineup)> {
         let params = Params::from(ctx.wallet().network_id()?);
         let daa = ctx.wallet().rpc_api().get_service_providers(None).await?.virtual_daa_score;
+        let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
         let model_id = match (options.model, options.tier) {
             (Some(m), _) => m,
             (None, Some(t)) => {
-                let tiers = service_tiers(params.private_inference_activation.is_active(daa), params.h18_activation.is_active(daa));
+                let tiers = service_tiers(params.private_inference_activation.is_active(daa), lineup);
                 tiers.get(t).map(|m| m.model_id).ok_or_else(|| Error::custom(format!("--tier must be 0-{}", tiers.len() - 1)))?
             }
             (None, None) => return Err(Error::custom("choose the model with --tier <n> or --model <hex>")),
         };
-        Ok((model_id, daa))
+        Ok((model_id, daa, lineup))
     }
 
     /// Seals `plain` to the cohort of `model_id`, funds and submits the request.
@@ -627,11 +630,12 @@ fn option_label(kind: QuestionType, option: &DecisionOption) -> String {
 /// its tier, completed by rank with the tier's providers of the last `SEAL_WINDOW_DAA` up to the
 /// recipient cap.
 async fn cohort_recipients(ctx: &Arc<KaspaCli>, model_id: &[u8; 32], seed: &PrivateCohortSeed) -> Result<Vec<[u8; 32]>> {
-    let position = |h18: bool| service_tiers(true, h18).iter().position(|t| t.model_id == *model_id);
-    let tier = position(true).or_else(|| position(false)).ok_or_else(|| Error::custom("unknown model: no tier serves it"))? as u32;
+    if !MODEL_NAMES.iter().any(|(id, _)| id == model_id) {
+        return Err(Error::custom("unknown model: no tier serves it"));
+    }
     let rpc = ctx.wallet().rpc_api();
     let keys_of = |resp: &keryx_rpc_core::GetServiceProvidersResponse| -> Vec<[u8; 32]> {
-        let mut keys: Vec<[u8; 32]> = resp.providers.iter().filter(|p| p.tier == tier).map(|p| p.escrow_pubkey.as_bytes()).collect();
+        let mut keys: Vec<[u8; 32]> = resp.providers.iter().filter(|p| p.model_id.as_bytes() == *model_id).map(|p| p.escrow_pubkey.as_bytes()).collect();
         keys.sort_unstable();
         keys.dedup();
         keys
@@ -713,8 +717,8 @@ mod tests {
 
     #[test]
     fn every_tier_model_has_a_name() {
-        for (private, h18) in [(false, false), (true, false), (true, true)] {
-            assert!(service_tiers(private, h18).iter().all(|t| MODEL_NAMES.iter().any(|(id, _)| *id == t.model_id)));
+        for (private, lineup) in [(false, Lineup::H14), (true, Lineup::H14), (true, Lineup::H18), (true, Lineup::H19)] {
+            assert!(service_tiers(private, lineup).iter().all(|t| MODEL_NAMES.iter().any(|(id, _)| *id == t.model_id)));
         }
     }
 }

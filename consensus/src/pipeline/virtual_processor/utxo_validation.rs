@@ -704,11 +704,12 @@ impl VirtualStateProcessor {
             }
         }
         if self.h18_activation.is_active(header.daa_score) {
+            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score);
             for tx in txs.iter().skip(1) {
                 if tx.is_ai_request()
                     && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
                     && req.max_tokens != 0
-                    && keryx_consensus_core::config::params::is_decision_model(&req.model_id)
+                    && keryx_consensus_core::config::params::is_decision_model(&req.model_id, lineup)
                 {
                     return Err(AiRequestDecisionMaxTokens(tx.id(), req.max_tokens));
                 }
@@ -989,12 +990,15 @@ impl VirtualStateProcessor {
         }
         // Reward schedule gated per block by daa_score (5-tier H6 once pom_v3 is live, else 5-tier H2,
         // else legacy 4-tier), keyed on this block's own daa_score to match `pom_tiers` under IBD.
-        let schedule = tier_reward_bps(
-            self.very_light_activation.is_active(pov_daa_score),
-            self.pom_v3_activation.is_active(pov_daa_score),
-            self.h18_activation.is_active(pov_daa_score),
-            self.h19_activation.is_active(pov_daa_score),
-        );
+        // A blue from before the H19 gate keeps the H18 schedule its tier number belongs to.
+        let schedule_of = |blue_daa_score: u64| {
+            tier_reward_bps(
+                self.very_light_activation.is_active(pov_daa_score),
+                self.pom_v3_activation.is_active(pov_daa_score),
+                self.h18_activation.is_active(pov_daa_score),
+                self.h19_activation.is_active(pov_daa_score) && self.h19_activation.is_active(blue_daa_score),
+            )
+        };
         // H6: the tier bonus is gated on standing — an identity in probation earns the floor
         // rate whatever tier it proves, so rotating identities forfeits the bonus for the whole
         // probation. Before service_bond_v2 a strike as of the lagged anchor also demotes.
@@ -1009,6 +1013,7 @@ impl VirtualStateProcessor {
                 self.pom_tier_store.get(*blue).optional().unwrap()
             };
             let Some(tier) = tier else { continue };
+            let schedule = schedule_of(header.daa_score);
             let mut bps = schedule.get(tier as usize).copied().unwrap_or(TIER_REWARD_BPS_DIVISOR);
             if standing_gate {
                 let txs = self.block_transactions_store.get(*blue).unwrap();
@@ -2431,7 +2436,8 @@ fn check_ai_request_payload_rules(
             .iter()
             .find(|(id, _)| *id == req.model_id)
             .map(|(_, base)| base + (req.max_tokens as u64).div_ceil(64) * step),
-        (None, RequestPrice::BySize) => minimums.iter().find(|(id, _)| *id == req.model_id).map(|(_, base)| *base),
+        // A known model without a price left the lineup.
+        (None, RequestPrice::BySize) => minimums.iter().any(|(id, _)| *id == req.model_id).then_some(u64::MAX),
     };
     if let Some(effective_min) = reward_min {
         if req.inference_reward < effective_min {
@@ -2895,7 +2901,7 @@ mod tests {
 
     #[test]
     fn from_h19_a_request_is_priced_by_its_sealed_size_and_its_answer() {
-        use keryx_consensus_core::config::params::{GEMMA_4_26B_A4B_MODEL_ID, INFERENCE_REWARD_MINIMUMS_H18, QWEN3_8_27B_MODEL_ID};
+        use keryx_consensus_core::config::params::{GEMMA_4_26B_A4B_SMALL_MODEL_ID, INFERENCE_REWARD_MINIMUMS_H18, INKLING_2_MINI_MODEL_ID, QWEN3_8_27B_MODEL_ID};
         use keryx_inference::{escrow_pubkey_of, seal_request};
         let keys: Vec<[u8; 32]> = (1..=20u8).map(|b| escrow_pubkey_of(&[b; 32]).unwrap()).collect();
         let vault = ScriptPublicKey::new(0, keryx_inference::INFERENCE_VAULT_SCRIPT.to_vec().into());
@@ -2907,22 +2913,24 @@ mod tests {
         };
         let check = |model, reward, fee, len, recipients, price| check_answer(model, 0, reward, fee, len, recipients, price);
         let by_size = RequestPrice::BySize;
-        let (reward, fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_MODEL_ID, 50_000, 0).unwrap();
+        let (reward, fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 0).unwrap();
         assert_eq!((reward, fee), (4_500_000, 500_000));
-        let (long_reward, long_fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_MODEL_ID, 50_000, 10_000).unwrap();
+        let (long_reward, long_fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 10_000).unwrap();
         assert_eq!((long_reward, long_fee), (9_900_000, 1_100_000));
-        assert!(check_answer(GEMMA_4_26B_A4B_MODEL_ID, 10_000, long_reward, long_fee, 50_000, 1, by_size).is_ok());
+        assert!(check_answer(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 10_000, long_reward, long_fee, 50_000, 1, by_size).is_ok());
         assert!(matches!(
-            check_answer(GEMMA_4_26B_A4B_MODEL_ID, 10_001, long_reward, long_fee, 50_000, 1, by_size),
+            check_answer(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 10_001, long_reward, long_fee, 50_000, 1, by_size),
             Err(AiRequestInferenceRewardBelowMinimum(..))
         ));
         for recipients in [1, 20] {
-            assert!(check(GEMMA_4_26B_A4B_MODEL_ID, reward, fee, 50_000, recipients, by_size).is_ok(), "the envelope is not charged");
+            assert!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward, fee, 50_000, recipients, by_size).is_ok(), "the envelope is not charged");
         }
-        assert!(matches!(check(GEMMA_4_26B_A4B_MODEL_ID, reward - 1, fee, 50_000, 1, by_size), Err(AiRequestInferenceRewardBelowMinimum(..))));
-        assert!(matches!(check(GEMMA_4_26B_A4B_MODEL_ID, reward, fee - 1, 50_000, 1, by_size), Err(AiRequestPriorityFeeBelowMinimum(..))));
-        assert!(check(GEMMA_4_26B_A4B_MODEL_ID, reward, fee, 50_000, 1, RequestPrice::PerStep(0)).is_err(), "before the gate");
-        assert!(check(QWEN3_8_27B_MODEL_ID, 1 << 50, 1 << 30, 10, 1, by_size).is_err(), "a retired model stays refused");
+        assert!(matches!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward - 1, fee, 50_000, 1, by_size), Err(AiRequestInferenceRewardBelowMinimum(..))));
+        assert!(matches!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward, fee - 1, 50_000, 1, by_size), Err(AiRequestPriorityFeeBelowMinimum(..))));
+        assert!(check(INKLING_2_MINI_MODEL_ID, reward, fee, 50_000, 1, RequestPrice::PerStep(0)).is_err(), "before the gate");
+        for retired in [QWEN3_8_27B_MODEL_ID, INKLING_2_MINI_MODEL_ID] {
+            assert!(check(retired, 1 << 50, 1 << 30, 10, 1, by_size).is_err(), "a retired model is refused");
+        }
     }
 
     /// Rule moved forward on nectopower's review: a below-minimum `priority_fee` needs no UTXO

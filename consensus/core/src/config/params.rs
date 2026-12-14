@@ -215,6 +215,9 @@ pub const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
 /// Number of tiers of the H18 lineup.
 pub const H18_TIER_COUNT: usize = 8;
 
+/// Number of tiers of the H19 lineup.
+pub const H19_TIER_COUNT: usize = 9;
+
 /// Chain-anchor checkpoint (LOCAL PEERING POLICY, not a consensus rule — patched and unpatched
 /// nodes accept exactly the same blocks): a selected-chain block of the relaunched (bubble)
 /// chain, together with its daa score. Once the local DAG contains this block, IBD chain
@@ -467,15 +470,52 @@ pub const INFERENCE_REWARD_MINIMUMS_H18: &[([u8; 32], u64)] = &[
     (KIMI_LINEAR_48B_MODEL_ID,         u64::MAX),
 ];
 
+/// Gemma-4-26B-A4B IQ3_M (Huihui abliterated, mradermacher GGUF, arch gemma4 MoE). H19 tier 2. `model_id` =
+/// CIDv0[2..34] of the pinned GGUF (IPFS QmVg8kEhGKwVGjxg6K8if9BvPpR2DDrTXazx4gR7ATgBny).
+pub const GEMMA_4_26B_A4B_SMALL_MODEL_ID: [u8; 32] = [
+    0x6c, 0xff, 0x8b, 0x8a, 0xda, 0x12, 0x90, 0xd6,
+    0x9d, 0x8c, 0xa1, 0x64, 0x02, 0xac, 0xde, 0x29,
+    0x4a, 0xc4, 0x56, 0xaa, 0x9c, 0xff, 0x9f, 0x92,
+    0xcf, 0x61, 0x02, 0x48, 0x4c, 0x6a, 0xea, 0xaa,
+];
+
+/// Cerno-27B v1.1 Q4_K_M (arch qwen35, decision model). H19 tier 3. `model_id` =
+/// CIDv0[2..34] of the pinned GGUF (IPFS QmerNcQUgMJEGS7V9w3MAr7GpmWkK7eaA6D8JX3XbXWcEd).
+pub const CERNO_27B_MODEL_ID: [u8; 32] = [
+    0xf5, 0x58, 0x36, 0x73, 0x2d, 0xaa, 0x1f, 0x6a,
+    0xe8, 0x30, 0x68, 0x06, 0x21, 0x9c, 0x87, 0xff,
+    0x05, 0xee, 0x27, 0x63, 0x15, 0xa0, 0x6b, 0x25,
+    0xf3, 0xe8, 0x98, 0x04, 0x42, 0x5c, 0x61, 0x2a,
+];
+
+/// Inkling-2-Mini Q6_K (AtomicChat uncensored, loop controllers in Q8_0). H19 tier 4. `model_id` =
+/// CIDv0[2..34] of the pinned GGUF (IPFS QmPJ3PqPM5MkjoPnCQMPRGT75Pv3neo22c4hBZeE5wdsS1).
+pub const INKLING_2_MINI_Q6_MODEL_ID: [u8; 32] = [
+    0x0e, 0x30, 0x98, 0x2f, 0xcb, 0xbd, 0xca, 0x3b,
+    0x38, 0x82, 0x96, 0xe9, 0x12, 0xfa, 0xc5, 0x62,
+    0xad, 0xd3, 0xea, 0x48, 0x4a, 0xa2, 0xe5, 0xd2,
+    0x96, 0x28, 0xf6, 0x5f, 0xe0, 0x14, 0xbd, 0xf2,
+];
+
+/// Qwen4-35B-A3B Q8_0 (AtomicChat uncensored, body without the n-gram table). H19 tier 5. `model_id` =
+/// CIDv0[2..34] of the pinned GGUF (IPFS QmQouMuTSeHadVX4we1fqYJ4S3h1n7b6NJVkUzfAhWnRMn).
+pub const QWEN4_35B_A3B_MODEL_ID: [u8; 32] = [
+    0x24, 0xb2, 0x9f, 0x57, 0x68, 0xb3, 0x4e, 0x65,
+    0x3c, 0x22, 0x93, 0xc9, 0x2f, 0x98, 0x53, 0x34,
+    0xba, 0x00, 0x4a, 0xc5, 0x09, 0x42, 0x45, 0x1f,
+    0x19, 0x63, 0xc3, 0x94, 0x89, 0x6d, 0xef, 0x2d,
+];
+
 /// Price of a request from `h19_activation`, in units of 1e-8 USD per 1 000 sealed prompt bytes
 /// (about 1 000 tokens). Read in sompi it is the price at 1 USD per KRX. A requested answer token
 /// costs [`INFERENCE_ANSWER_PRICE_FACTOR_H19`] prompt bytes.
 pub const INFERENCE_PRICES_H19: &[([u8; 32], u64)] = &[
     (KEV_4B_MODEL_ID,              500),
     (GLIDE_9B_MODEL_ID,            800),
-    (GEMMA_4_26B_A4B_MODEL_ID,   1_000),
-    (INKLING_2_MINI_MODEL_ID,    1_300),
-    (QWEN3_8_27B_TURBO_MODEL_ID, 1_600),
+    (GEMMA_4_26B_A4B_SMALL_MODEL_ID, 1_000),
+    (CERNO_27B_MODEL_ID,         1_300),
+    (INKLING_2_MINI_Q6_MODEL_ID, 1_600),
+    (QWEN4_35B_A3B_MODEL_ID,     1_700),
     (LING_3_2_AIR_MODEL_ID,      1_900),
     (GLM_5_3_FLASH_MODEL_ID,     2_200),
     (DEEPSEEK_V4_1_FLASH_MODEL_ID, 2_500),
@@ -872,6 +912,53 @@ const _: () = assert!(
         && POM_TIERS_H18.len() <= H18_TIER_COUNT
 );
 
+/// H19 possession anchors, by tier. Gated by `h19_activation`, which stays unscheduled until every
+/// tier has its pad and its trace data.
+pub const POM_TIERS_H19: &[crate::pom::PomTier] = &[
+    POM_TIERS_H18[0],
+    POM_TIERS_H18[1],
+    crate::pom::PomTier {
+        model_id: GEMMA_4_26B_A4B_SMALL_MODEL_ID,
+        root: [
+            0x40, 0x85, 0x04, 0x15, 0x9b, 0xd7, 0xe0, 0x0a, 0xa5, 0x3f, 0x7c, 0x5d, 0x40, 0xd9, 0xc1, 0x44,
+            0xe1, 0xdc, 0xbd, 0x23, 0xc8, 0xfd, 0x8e, 0xde, 0xc7, 0x5a, 0x68, 0x05, 0x2c, 0x69, 0x81, 0x56,
+        ],
+        chunks: 386_773_136,
+    },
+    crate::pom::PomTier {
+        model_id: CERNO_27B_MODEL_ID,
+        root: [
+            0x31, 0x9d, 0x59, 0x33, 0x30, 0xec, 0x6a, 0x0f, 0x2a, 0x98, 0x2e, 0x00, 0x5d, 0x79, 0x6e, 0xe5,
+            0x3d, 0x4f, 0x2d, 0x36, 0x09, 0xd4, 0xb7, 0x16, 0xd6, 0x8e, 0xee, 0xf4, 0x02, 0xc9, 0xb2, 0x9b,
+        ],
+        chunks: 516_762_688,
+    },
+    crate::pom::PomTier {
+        model_id: INKLING_2_MINI_Q6_MODEL_ID,
+        root: [
+            0x56, 0x30, 0xb5, 0xde, 0x5b, 0xaa, 0x1e, 0xd0, 0xa0, 0x19, 0x2c, 0xcf, 0x8f, 0xab, 0x46, 0xd6,
+            0xfa, 0x7c, 0xea, 0x2b, 0x74, 0x8f, 0x65, 0x76, 0x9f, 0x45, 0xf0, 0x85, 0x9e, 0x3e, 0x02, 0xd1,
+        ],
+        chunks: 742_984_224,
+    },
+    crate::pom::PomTier {
+        model_id: QWEN4_35B_A3B_MODEL_ID,
+        root: [
+            0x90, 0xd7, 0x9f, 0x92, 0xea, 0xf4, 0x44, 0x69, 0x69, 0x95, 0x3d, 0xb6, 0x7e, 0x52, 0x00, 0x87,
+            0xe3, 0xa1, 0x3c, 0x90, 0x50, 0xb4, 0x3d, 0x1d, 0xea, 0x3e, 0x56, 0x4e, 0x44, 0x96, 0x99, 0x04,
+        ],
+        chunks: 1_194_006_896,
+    },
+    POM_TIERS_H18[5],
+    POM_TIERS_H18[6],
+    POM_TIERS_H18[7],
+];
+
+/// Context pad tiles of each `POM_TIERS_H19` tier.
+pub const POM_V5_PAD_TILES_H19: &[u64] = &[2_345_984, 1_465_344, 0, 0, 0, 0, 11_763_712, 2_916_352, 9_437_184];
+
+const _: () = assert!(POM_TIERS_H19.len() == H19_TIER_COUNT && POM_V5_PAD_TILES_H19.len() == H19_TIER_COUNT);
+
 /// Lineup the per-tier rules follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lineup {
@@ -879,7 +966,7 @@ pub enum Lineup {
     H14,
     /// `POM_TIERS_H18`, from `h18_activation`.
     H18,
-    /// `POM_TIERS_H18` under the H19 per-tier rules, from `h19_activation`.
+    /// `POM_TIERS_H19`, from `h19_activation`.
     H19,
 }
 
@@ -899,7 +986,8 @@ impl Lineup {
     pub fn tiers(self) -> &'static [crate::pom::PomTier] {
         match self {
             Lineup::H14 => POM_TIERS_H14,
-            Lineup::H18 | Lineup::H19 => POM_TIERS_H18,
+            Lineup::H18 => POM_TIERS_H18,
+            Lineup::H19 => POM_TIERS_H19,
         }
     }
 }
@@ -913,7 +1001,8 @@ pub fn lineup_tier_replaced(tier: u8, from: Lineup, to: Lineup) -> bool {
 /// Context pad tiles of `tier`; 0 = no pad.
 pub fn pom_v5_pad_tiles(tier: u8, pad_margin: bool, lineup: Lineup) -> u64 {
     let table: &[u64] = match lineup {
-        Lineup::H18 | Lineup::H19 => POM_V5_PAD_TILES_H18,
+        Lineup::H18 => POM_V5_PAD_TILES_H18,
+        Lineup::H19 => POM_V5_PAD_TILES_H19,
         Lineup::H14 if pad_margin => &POM_V5_PAD_TILES_H16,
         Lineup::H14 => &POM_V5_PAD_TILES_H14,
     };
@@ -1468,9 +1557,13 @@ pub struct TraceTierH18 {
 /// Models whose requests are decisions (`max_tokens` = 0, answered without generation).
 pub const DECISION_MODELS_H18: &[[u8; 32]] = &[KEV_4B_MODEL_ID, GLIDE_9B_MODEL_ID];
 
-/// Whether `model_id` is a decision model.
-pub fn is_decision_model(model_id: &[u8; 32]) -> bool {
-    DECISION_MODELS_H18.contains(model_id)
+/// The same from `h19_activation`.
+pub const DECISION_MODELS_H19: &[[u8; 32]] = &[KEV_4B_MODEL_ID, GLIDE_9B_MODEL_ID, CERNO_27B_MODEL_ID];
+
+/// Whether `model_id` is a decision model under `lineup`.
+pub fn is_decision_model(model_id: &[u8; 32], lineup: Lineup) -> bool {
+    let models = if lineup == Lineup::H19 { DECISION_MODELS_H19 } else { DECISION_MODELS_H18 };
+    models.contains(model_id)
 }
 
 const KEV_PREFIX: TracePrefix = TracePrefix { offset: 1, embd_entry: 250, norm_entry: 251, ..QWEN3_5_PREFIX };
@@ -1976,11 +2069,18 @@ impl TraceRules {
     }
 }
 
+/// Trace data of `tier` from H18: it follows the model, whatever tier the model serves.
+fn trace_tier(tier: u8, lineup: Lineup) -> Option<TraceTierH18> {
+    let model = lineup.tiers().get(tier as usize)?.model_id;
+    let index = POM_TIERS_H18.iter().position(|t| t.model_id == model)?;
+    TRACE_TIERS_H18.get(index)?.clone()
+}
+
 /// Audit rules of `tier` in `lineup`; `prefix` selects the prefix rule and its manifests,
 /// `chain` stage 2 and its manifests, `attention` the attention manifests of the tiers that have one.
 pub fn trace_rules(tier: u8, prefix: bool, audit_all: bool, chain: bool, attention: bool, lineup: Lineup) -> Option<TraceRules> {
     let h18 = match lineup {
-        Lineup::H18 | Lineup::H19 => Some(TRACE_TIERS_H18.get(tier as usize)?.clone()?),
+        Lineup::H18 | Lineup::H19 => Some(trace_tier(tier, lineup)?),
         Lineup::H14 => None,
     };
     let t = lineup.tiers().get(tier as usize)?;
@@ -2039,9 +2139,9 @@ pub const CONTEXT_FLOORS_H18: &[u32] = &[32_768, 32_768, 32_768, 32_768, 32_768,
 const _: () = assert!(CONTEXT_FLOORS_H18.len() == POM_TIERS_H18.len());
 
 /// Context floor of each tier from `h19_activation`, in tokens.
-pub const CONTEXT_FLOORS_H19: &[u32] = &[131_072, 131_072, 131_072, 131_072, 131_072, 262_144, 262_144, 262_144];
+pub const CONTEXT_FLOORS_H19: &[u32] = &[131_072, 131_072, 131_072, 131_072, 131_072, 262_144, 262_144, 262_144, 262_144];
 
-const _: () = assert!(CONTEXT_FLOORS_H19.len() == POM_TIERS_H18.len());
+const _: () = assert!(CONTEXT_FLOORS_H19.len() == H19_TIER_COUNT);
 
 /// Positions the chat template and the request prefix add to a prompt, at most.
 pub const CONTEXT_OVERHEAD_TOKENS: u32 = 512;
@@ -2065,7 +2165,7 @@ pub fn safe_prompt_len(tier: u8, max_tokens: u32, lineup: Lineup) -> Option<u32>
 /// Largest sealed prompt a request to `model_id` may send in parts: two bytes per token of the
 /// tier context floor.
 pub fn max_split_prompt_len_h19(model_id: &[u8; 32]) -> Option<usize> {
-    let tier = POM_TIERS_H18.iter().position(|t| t.model_id == *model_id)?;
+    let tier = POM_TIERS_H19.iter().position(|t| t.model_id == *model_id)?;
     Some(2 * context_floor(tier as u8, Lineup::H19)? as usize)
 }
 
@@ -2075,11 +2175,11 @@ pub fn prompt_fits_floor(tier: u8, n_prompt: u32, max_tokens: u32, lineup: Lineu
     context_floor(tier, lineup).is_some_and(|floor| n_prompt.saturating_add(max_tokens) <= floor)
 }
 
-/// Tier lineup of the service ledger and the provider queries: the H18 set once `h18_activation`
-/// is live, else the H14 set once `private_inference_activation` is live, else the H6 set.
-pub fn service_tiers(private_inference_active: bool, h18_active: bool) -> &'static [crate::pom::PomTier] {
-    if h18_active {
-        POM_TIERS_H18
+/// Tier lineup of the service ledger and the provider queries: the set of `lineup` from H18, else
+/// the H14 set once `private_inference_activation` is live, else the H6 set.
+pub fn service_tiers(private_inference_active: bool, lineup: Lineup) -> &'static [crate::pom::PomTier] {
+    if lineup != Lineup::H14 {
+        lineup.tiers()
     } else if private_inference_active {
         POM_TIERS_H14
     } else {
@@ -2087,22 +2187,22 @@ pub fn service_tiers(private_inference_active: bool, h18_active: bool) -> &'stat
     }
 }
 
-/// Possession anchors for a block at `daa_score`: the H18 set once `h18_activation` is live, the
+/// Possession anchors for a block at `daa_score`: the set of `lineup` from H18, the
 /// H14 set once `private_inference_activation` is live, else the H6 set, else the H5 set once `h5_activation` is live (tier-0 model swap),
 /// else the H4 candle-free set, else the 5-tier H2 set once `very_light_activation`, else the
 /// legacy 4-tier set. The choice MUST be made per block from that block's own DAA (never
 /// frozen) — an archival/IBD node recomputing an older block under a newer scheme would validate
 /// against the wrong anchors and reject the chain.
 pub fn pom_tiers(
-    h18_active: bool,
+    lineup: Lineup,
     private_inference_active: bool,
     pom_v3_active: bool,
     h5_active: bool,
     coin_age_active: bool,
     very_light_active: bool,
 ) -> &'static [crate::pom::PomTier] {
-    if h18_active {
-        POM_TIERS_H18
+    if lineup != Lineup::H14 {
+        lineup.tiers()
     } else if private_inference_active {
         POM_TIERS_H14
     } else if pom_v3_active {
@@ -2164,8 +2264,8 @@ pub const TIER_REWARD_BPS_H6: [u64; 5] = [6_000, 7_000, 8_000, 9_000, 10_000];
 /// its excess from the tier reserve, which collects the shortfall of the values below it.
 pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [4_500, 6_000, 7_500, 8_500, 9_500, 25_000, 28_000, 54_000];
 
-/// [`TIER_REWARD_BPS_H18`] from `h19_activation`.
-pub const TIER_REWARD_BPS_H19: [u64; H18_TIER_COUNT] = [3_500, 5_000, 6_500, 7_500, 8_500, 25_000, 28_000, 54_000];
+/// H19 (9-tier) tier-reward schedule, gated by `h19_activation`.
+pub const TIER_REWARD_BPS_H19: [u64; H19_TIER_COUNT] = [3_500, 5_000, 6_500, 7_500, 8_500, 15_000, 25_000, 28_000, 54_000];
 
 /// Ceiling of the tier reserve, in sompi (about six hours of inflow); inflow above it is burned.
 pub const TIER_RESERVE_CAP_SOMPI: u64 = 360_000 * crate::constants::SOMPI_PER_KASPA;
@@ -2176,7 +2276,7 @@ pub const TIER_RESERVE_AVERAGE_BLOCKS: u64 = 3_000;
 /// Chain blocks of average excess the reserve must hold for draws to be paid in full.
 pub const TIER_RESERVE_HORIZON_BLOCKS: u64 = 600;
 
-/// Tier-reward schedule for a block at `daa_score`: H19 once `h19_activation` is live, 8-tier H18 once `h18_activation` is live,
+/// Tier-reward schedule for a block at `daa_score`: H19 once `h19_activation` is live (9 tiers), 8-tier H18 once `h18_activation` is live,
 /// 5-tier H6 once `pom_v3_activation` is live, 5-tier H2 once `very_light_activation`, legacy
 /// 4-tier before. Chosen per block from that block's own DAA (never frozen) — same gating
 /// discipline as `pom_tiers`, so archival/IBD recomputation of older blocks stays canonical.
@@ -4223,6 +4323,18 @@ mod pad_table_tests {
     }
 
     #[test]
+    fn h19_gate_waits_for_the_full_lineup() {
+        let pinned = |t: usize| {
+            POM_V5_PAD_TILES_H19[t] > 0
+                && trace_rules(t as u8, true, true, true, true, Lineup::H19).is_some()
+        };
+        let missing: Vec<usize> = (0..H19_TIER_COUNT).filter(|t| !pinned(*t)).collect();
+        for p in [&MAINNET_PARAMS, &TESTNET_PARAMS, &SIMNET_PARAMS, &DEVNET_PARAMS] {
+            assert!(p.h19_activation == ForkActivation::never() || missing.is_empty(), "H19 scheduled with tiers {missing:?} not pinned");
+        }
+    }
+
+    #[test]
     fn h18_traces_tiers_0_and_1() {
         for t in (0..H18_TIER_COUNT as u8).filter(|t| *t > 7) {
             assert!(trace_rules(t, true, true, true, true, Lineup::H18).is_none());
@@ -4359,7 +4471,8 @@ mod pad_table_tests {
 
     #[test]
     fn h18_tier_0_is_the_traced_decision_model() {
-        assert!(is_decision_model(&KEV_4B_MODEL_ID) && is_decision_model(&GLIDE_9B_MODEL_ID) && !is_decision_model(&GEMMA_4_26B_A4B_MODEL_ID));
+        let decision = |model: &[u8; 32]| is_decision_model(model, Lineup::H18);
+        assert!(decision(&KEV_4B_MODEL_ID) && decision(&GLIDE_9B_MODEL_ID) && !decision(&GEMMA_4_26B_A4B_MODEL_ID));
         assert_eq!(POM_TIERS_H18[0].model_id, KEV_4B_MODEL_ID);
         let t0 = TRACE_TIERS_H18[0].as_ref().unwrap();
         let attn = trace_rules(0, true, true, true, true, Lineup::H18).unwrap();
@@ -4377,7 +4490,7 @@ mod pad_table_tests {
 
     #[test]
     fn h19_prices_follow_the_tier_the_size_and_the_answer() {
-        assert_eq!(INFERENCE_PRICES_H19.iter().map(|(id, _)| *id).collect::<Vec<_>>(), POM_TIERS_H18.iter().map(|t| t.model_id).collect::<Vec<_>>());
+        assert_eq!(INFERENCE_PRICES_H19.iter().map(|(id, _)| *id).collect::<Vec<_>>(), POM_TIERS_H19.iter().map(|t| t.model_id).collect::<Vec<_>>());
         assert!(INFERENCE_PRICES_H19.windows(2).all(|w| w[0].1 < w[1].1));
         let floor = |model: &[u8; 32], len| inference_price_floor_h19(model, len, 0);
         assert_eq!(floor(&KEV_4B_MODEL_ID, 0), Some((45_000, 5_000)));
@@ -4389,11 +4502,15 @@ mod pad_table_tests {
         // 1 000 answer tokens cost 6 000 prompt bytes.
         assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 64_000, 1_000), inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 70_000, 0));
         assert_eq!(inference_price_floor_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 32_768), Some((44_461_800, 4_940_200)));
-        assert_eq!(inference_reward_guaranteed_h19(7, 0, 32_768), Some(444_618_000));
+        assert_eq!(inference_reward_guaranteed_h19(8, 0, 32_768), Some(444_618_000));
         assert_eq!(floor(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 64_000), Some((14_400_000, 1_600_000)));
-        assert_eq!(inference_reward_guaranteed_h19(7, 64_000, 0), Some(144_000_000));
-        assert_eq!(floor(&QWEN3_8_27B_MODEL_ID, 1_000), None);
-        assert_eq!(inference_reward_guaranteed_h19(POM_TIERS_H18.len() as u8, 1_000, 0), None);
+        assert_eq!(inference_reward_guaranteed_h19(8, 64_000, 0), Some(144_000_000));
+        // 0.017 USD per million on the 64 GB tier.
+        assert_eq!(inference_price_h19(&QWEN4_35B_A3B_MODEL_ID, 1_000_000, 0), Some((1_530_000, 170_000)));
+        for retired in [QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, INKLING_2_MINI_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID] {
+            assert_eq!(floor(&retired, 1_000), None);
+        }
+        assert_eq!(inference_reward_guaranteed_h19(H19_TIER_COUNT as u8, 1_000, 0), None);
         for (tier, (model, _)) in INFERENCE_PRICES_H19.iter().enumerate() {
             for len in [0, 1_001, 64_000, 512 * 1024] {
                 for max_tokens in [0, 1, 32_768] {
@@ -4405,23 +4522,38 @@ mod pad_table_tests {
     }
 
     #[test]
-    fn h19_keeps_the_models_and_changes_context_and_rewards() {
+    fn h19_lineup_rules() {
         let (h18, h19) = (ForkActivation::new(1_000), ForkActivation::new(2_000));
         assert_eq!(Lineup::at(h18, h19, 1_999), Lineup::H18);
         assert_eq!(Lineup::at(h18, h19, 2_000), Lineup::H19);
-        for t in 0..POM_TIERS_H18.len() as u8 {
-            assert!(!lineup_tier_replaced(t, Lineup::H18, Lineup::H19));
-            assert_eq!(pom_v5_pad_tiles(t, true, Lineup::H19), pom_v5_pad_tiles(t, true, Lineup::H18));
+        let models = |tiers: &[crate::pom::PomTier]| tiers.iter().map(|t| t.model_id).collect::<Vec<_>>();
+        assert_eq!(models(service_tiers(true, Lineup::H19)), models(POM_TIERS_H19));
+        assert_eq!(models(pom_tiers(Lineup::H19, true, true, true, true, true)), models(POM_TIERS_H19));
+        assert_eq!(models(POM_TIERS_H19).into_iter().collect::<std::collections::HashSet<_>>().len(), H19_TIER_COUNT);
+        // Tiers 0 and 1 keep their model, the last three move up by one, the others change.
+        for (t, from) in [Some(0), Some(1), None, None, None, None, Some(5), Some(6), Some(7)].into_iter().enumerate() {
+            let t = t as u8;
+            assert_eq!(lineup_tier_replaced(t, Lineup::H18, Lineup::H19), from != Some(t));
             assert_eq!(context_floor(t, Lineup::H19), Some(if t < 5 { 131_072 } else { 262_144 }));
             assert!(context_floor(t, Lineup::H19).unwrap() <= keryx_verifiable_inference::shape::MAX_TRACE_POSITIONS_H19);
-            let model = |l| trace_rules(t, true, true, true, true, l).map(|r| (r.ctx.r_t, r.ctx.m_t));
-            assert_eq!(model(Lineup::H19), model(Lineup::H18));
+            let rules = |t, l| trace_rules(t, true, true, true, true, l).map(|r| (r.ctx.r_t, r.ctx.m_t));
+            match from {
+                Some(from) => {
+                    assert_eq!(POM_TIERS_H19[t as usize].root, POM_TIERS_H18[from as usize].root);
+                    assert!(rules(t, Lineup::H19).is_some());
+                    assert_eq!(rules(t, Lineup::H19), rules(from, Lineup::H18));
+                }
+                None => assert!(POM_TIERS_H18.iter().all(|old| old.model_id != POM_TIERS_H19[t as usize].model_id)),
+            }
         }
-        assert_eq!(context_floor(POM_TIERS_H18.len() as u8, Lineup::H19), None);
+        assert_eq!(context_floor(H19_TIER_COUNT as u8, Lineup::H19), None);
+        assert!(is_decision_model(&CERNO_27B_MODEL_ID, Lineup::H19) && !is_decision_model(&CERNO_27B_MODEL_ID, Lineup::H18));
+        assert_eq!(max_split_prompt_len_h19(&QWEN4_35B_A3B_MODEL_ID), Some(2 * 262_144));
+        assert_eq!(max_split_prompt_len_h19(&QWEN3_8_27B_TURBO_MODEL_ID), None);
         let bps = tier_reward_bps(true, true, true, true);
         assert_eq!(bps, &TIER_REWARD_BPS_H19);
         assert!(bps.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(bps[5..], TIER_REWARD_BPS_H18[5..]);
+        assert_eq!(bps[6..], TIER_REWARD_BPS_H18[5..]);
     }
 
     #[test]
@@ -4437,8 +4569,8 @@ mod pad_table_tests {
         assert!(TIER_REWARD_BPS_H18.windows(2).all(|w| w[0] < w[1]));
         assert!(TIER_REWARD_BPS_H18[..5].iter().all(|b| *b < TIER_REWARD_BPS_DIVISOR));
         assert!(TIER_REWARD_BPS_H18[5..].iter().all(|b| *b > TIER_REWARD_BPS_DIVISOR));
-        assert_eq!(anchors(pom_tiers(true, true, true, true, true, true)), anchors(POM_TIERS_H18));
-        assert_eq!(anchors(service_tiers(true, true)), anchors(POM_TIERS_H18));
+        assert_eq!(anchors(pom_tiers(Lineup::H18, true, true, true, true, true)), anchors(POM_TIERS_H18));
+        assert_eq!(anchors(service_tiers(true, Lineup::H18)), anchors(POM_TIERS_H18));
         for (t, tier) in POM_TIERS_H18.iter().enumerate() {
             assert!(lineup_tier_replaced(t as u8, Lineup::H14, Lineup::H18));
             assert!(POM_TIERS_H14.iter().all(|old| old.model_id != tier.model_id));
@@ -4509,10 +4641,10 @@ mod h14_lineup_tests {
     #[test]
     fn h14_swaps_only_tier_3() {
         let anchors = |tiers: &[crate::pom::PomTier]| tiers.iter().map(|t| (t.model_id, t.root, t.chunks)).collect::<Vec<_>>();
-        assert_eq!(anchors(pom_tiers(false, true, true, true, true, true)), anchors(POM_TIERS_H14));
-        assert_eq!(anchors(pom_tiers(false, false, true, true, true, true)), anchors(POM_TIERS_H6));
-        assert_eq!(anchors(service_tiers(true, false)), anchors(POM_TIERS_H14));
-        assert_eq!(anchors(service_tiers(false, false)), anchors(POM_TIERS_H6));
+        assert_eq!(anchors(pom_tiers(Lineup::H14, true, true, true, true, true)), anchors(POM_TIERS_H14));
+        assert_eq!(anchors(pom_tiers(Lineup::H14, false, true, true, true, true)), anchors(POM_TIERS_H6));
+        assert_eq!(anchors(service_tiers(true, Lineup::H14)), anchors(POM_TIERS_H14));
+        assert_eq!(anchors(service_tiers(false, Lineup::H14)), anchors(POM_TIERS_H6));
         assert_eq!(POM_TIERS_H14.len(), POM_TIERS_H6.len());
         for (i, (h6, h14)) in POM_TIERS_H6.iter().zip(POM_TIERS_H14).enumerate() {
             if i == 3 {

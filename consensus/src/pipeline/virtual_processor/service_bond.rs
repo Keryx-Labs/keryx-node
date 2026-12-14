@@ -220,12 +220,17 @@ impl VirtualStateProcessor {
     pub(super) fn service_producers_of_chain_block(&self, hash: Hash) -> Vec<(Hash, u8, Hash)> {
         let ghostdag_data = self.ghostdag_store.get_data(hash).unwrap();
         let non_daa = self.daa_excluded_store.get_mergeset_non_daa(hash).unwrap();
+        let h19 = self.h19_activation.is_active(self.headers_store.get_daa_score(hash).unwrap());
         ghostdag_data
             .mergeset_blues
             .iter()
             .filter(|b| !non_daa.contains(b))
             .filter_map(|b| {
-                let tier = self.headers_store.get_header(*b).unwrap().pom_tier;
+                let header = self.headers_store.get_header(*b).unwrap();
+                let tier = header.pom_tier;
+                if h19 && !self.h19_activation.is_active(header.daa_score) && lineup_tier_replaced(tier, Lineup::H18, Lineup::H19) {
+                    return None;
+                }
                 let txs = self.block_transactions_store.get(*b).unwrap();
                 let coinbase = self.coinbase_manager.deserialize_coinbase_payload(&txs[0].payload).unwrap();
                 let pubkey = crate::processes::coinbase::parse_escrow_pubkey_from_extra_data(coinbase.miner_data.extra_data)?;
@@ -280,6 +285,9 @@ impl VirtualStateProcessor {
         }
         if self.h18_activation.is_active(seed_header.daa_score) && lineup_tier_replaced(target_tier, Lineup::H14, Lineup::H18) {
             daa_bound = daa_bound.max(self.h18_activation.daa_score().saturating_sub(1));
+        }
+        if self.h19_activation.is_active(seed_header.daa_score) && lineup_tier_replaced(target_tier, Lineup::H18, Lineup::H19) {
+            daa_bound = daa_bound.max(self.h19_activation.daa_score().saturating_sub(1));
         }
         // A window crossing below retained history only happens while re-validating blocks near
         // the local pruning point (fresh IBD / restart catch-up). Past the ledger gate the part
@@ -341,7 +349,8 @@ impl VirtualStateProcessor {
     /// responder signature yields `None` (a volunteer — never serves the assignment). With
     /// `private` set, a request sealed to named responders also yields its recipient set.
     #[allow(clippy::type_complexity)]
-    fn service_events_of_chain_block(&self, hash: Hash, txid_identity: bool, private: bool, h18: bool, h19: bool) -> ServiceEvents {
+    fn service_events_of_chain_block(&self, hash: Hash, txid_identity: bool, private: bool, lineup: Lineup) -> ServiceEvents {
+        let h19 = lineup == Lineup::H19;
         let mut requests = Vec::new();
         let mut request_rewards = Vec::new();
         let mut request_recipients = Vec::new();
@@ -358,7 +367,7 @@ impl VirtualStateProcessor {
                 let tx = &txs[entry.index_within_block as usize];
                 if tx.is_ai_request() {
                     if let Some(req) = AiRequestPayload::deserialize(&tx.payload)
-                        && let Some(tier) = service_tiers(private, h18).iter().position(|t| t.model_id == req.model_id)
+                        && let Some(tier) = service_tiers(private, lineup).iter().position(|t| t.model_id == req.model_id)
                     {
                         // Past the gate a request is identified by its transaction id.
                         let mut request_hash = [0u8; 32];
@@ -695,7 +704,7 @@ impl VirtualStateProcessor {
         };
         for (tier, model) in service_tiers(
             self.private_inference_activation.is_active(virtual_daa_score),
-            self.h18_activation.is_active(virtual_daa_score),
+            Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score),
         )
         .iter()
         .enumerate()
@@ -724,7 +733,7 @@ impl VirtualStateProcessor {
             return None;
         }
         let tier =
-            service_tiers(true, self.h18_activation.is_active(virtual_daa_score)).iter().position(|t| t.model_id == *model_id)? as u8;
+            service_tiers(true, Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score)).iter().position(|t| t.model_id == *model_id)? as u8;
         let (own_pp, sc) = self.retained_pruning_point_and_chain();
         let sink = sc.get_tip().ok()?.1;
         let cohort: Vec<Hash> = self
@@ -808,8 +817,7 @@ impl VirtualStateProcessor {
                 hash,
                 self.reward_routing_activation.is_active(daa),
                 self.private_inference_activation.is_active(daa),
-                self.h18_activation.is_active(daa),
-                self.h19_activation.is_active(daa),
+                Lineup::at(self.h18_activation, self.h19_activation, daa),
             );
         let producers =
             if self.reward_routing_activation.is_active(daa) { self.service_producer_spks_of_chain_block(hash) } else { Vec::new() };

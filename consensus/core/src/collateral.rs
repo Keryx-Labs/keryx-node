@@ -933,9 +933,9 @@ pub const SERVICE_WINDOW_BASE_DAA_V2: u64 = 3_000;
 /// nonsense values.
 pub const AI_REQUEST_MAX_TOKENS_CAP: u32 = 4_096;
 /// The same from `h19_activation`, for each tier.
-pub const AI_REQUEST_MAX_TOKENS_CAPS_H19: &[u32] = &[16_384, 16_384, 16_384, 16_384, 16_384, 32_768, 32_768, 32_768];
+pub const AI_REQUEST_MAX_TOKENS_CAPS_H19: &[u32] = &[16_384, 16_384, 16_384, 16_384, 16_384, 32_768, 32_768, 32_768, 32_768];
 
-const _: () = assert!(AI_REQUEST_MAX_TOKENS_CAPS_H19.len() == crate::config::params::POM_TIERS_H18.len());
+const _: () = assert!(AI_REQUEST_MAX_TOKENS_CAPS_H19.len() == crate::config::params::H19_TIER_COUNT);
 
 /// Most tokens a request to `tier` may ask for.
 pub fn max_tokens_cap(tier: u8, lineup: Lineup) -> u32 {
@@ -977,7 +977,13 @@ pub const SERVICE_WINDOW_RATE_V3: [u64; 5] = [90, 180, 85, 70, 35];
 /// The same allowance for each `POM_TIERS_H18` tier.
 pub const SERVICE_WINDOW_RATE_H18: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35];
 
-const _: () = assert!(SERVICE_WINDOW_RATE_H18.len() == crate::config::params::POM_TIERS_H18.len());
+/// The same allowance for each `POM_TIERS_H19` tier.
+pub const SERVICE_WINDOW_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35, 35];
+
+const _: () = assert!(
+    SERVICE_WINDOW_RATE_H18.len() == crate::config::params::POM_TIERS_H18.len()
+        && SERVICE_WINDOW_RATE_H19.len() == crate::config::params::H19_TIER_COUNT
+);
 
 /// Reading allowance of the v3 window, in DAA per hundred prompt tokens.
 const SERVICE_PROMPT_RATE: u64 = 2;
@@ -1010,7 +1016,8 @@ pub fn service_work_daa(tier: u8, n_prompt: u32, generated: u32, lineup: Lineup)
 fn generation_daa(tier: u8, generated: u32, lineup: Lineup) -> u64 {
     let rates: &[u64] = match lineup {
         Lineup::H14 => &SERVICE_WINDOW_RATE_V3,
-        Lineup::H18 | Lineup::H19 => SERVICE_WINDOW_RATE_H18,
+        Lineup::H18 => SERVICE_WINDOW_RATE_H18,
+        Lineup::H19 => SERVICE_WINDOW_RATE_H19,
     };
     let rate = rates[(tier as usize).min(rates.len() - 1)];
     (rate * generated.min(max_tokens_cap(tier, lineup)) as u64).div_ceil(100)
@@ -8091,8 +8098,8 @@ mod tests {
 
         /// Longest prompt and answer of `tier` at H19; a decision generates nothing.
         fn longest(tier: u8) -> (u32, u32) {
-            use crate::config::params::{POM_TIERS_H18, context_floor, is_decision_model};
-            let decision = is_decision_model(&POM_TIERS_H18[tier as usize].model_id);
+            use crate::config::params::{POM_TIERS_H19, context_floor, is_decision_model};
+            let decision = is_decision_model(&POM_TIERS_H19[tier as usize].model_id, Lineup::H19);
             let g = if decision { 0 } else { max_tokens_cap(tier, Lineup::H19) };
             (context_floor(tier, Lineup::H19).unwrap() - g, g)
         }
@@ -8100,7 +8107,7 @@ mod tests {
         /// The whole audit of the longest answer of every tier fits the span, as the deadlines count it.
         #[test]
         fn the_longest_audit_fits_the_span() {
-            for tier in 0..crate::config::params::POM_TIERS_H18.len() as u8 {
+            for tier in 0..crate::config::params::H19_TIER_COUNT as u8 {
                 let (p, g) = longest(tier);
                 let first = TRACE_SEED_DELAY_DAA + first_opening_window_daa(tier, g, g, true, Lineup::H19) + attn_first_prompt_daa(p);
                 let phase = TRACE_SEED_DELAY_DAA + attn_phase_window_daa(tier, g, p, p + g, Lineup::H19);
@@ -8122,8 +8129,8 @@ mod tests {
 
         #[test]
         fn the_answer_cap_follows_the_tier_from_h19() {
-            use crate::config::params::{DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID};
-            for (model, cap) in [(GEMMA_4_26B_A4B_MODEL_ID, 16_384), (DEEPSEEK_V4_1_FLASH_MODEL_ID, 32_768), ([0xEE; 32], 4_096)] {
+            use crate::config::params::{DEEPSEEK_V4_1_FLASH_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID};
+            for (model, cap) in [(INKLING_2_MINI_Q6_MODEL_ID, 16_384), (QWEN4_35B_A3B_MODEL_ID, 32_768), (DEEPSEEK_V4_1_FLASH_MODEL_ID, 32_768), ([0xEE; 32], 4_096)] {
                 assert_eq!(model_max_tokens_cap(&model, Lineup::H19), cap);
                 assert_eq!(model_max_tokens_cap(&model, Lineup::H18), 4_096);
             }
@@ -8489,7 +8496,7 @@ mod tests {
             assert_eq!(super::super::prompt_tokens_bound(3, 66_000, Lineup::H19), 131_072);
             assert_eq!(super::super::prompt_tokens_bound(3, 0, Lineup::H19), 0);
             // Three rounds at full context and budget fit the ledger horizon.
-            for tier in 0..crate::config::params::POM_TIERS_H18.len() as u8 {
+            for tier in 0..crate::config::params::H19_TIER_COUNT as u8 {
                 let (p, g) = longest(tier);
                 let rounds = 3 * (service_window_daa_v3(tier, p, g, Lineup::H19) + SERVICE_DRAW_DELAY_DAA);
                 assert!(PROMPT_PARTS_WINDOW_DAA + rounds < SERVICE_LEDGER_HORIZON_DAA, "tier {tier}");

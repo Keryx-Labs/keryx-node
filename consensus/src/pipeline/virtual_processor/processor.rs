@@ -2048,7 +2048,10 @@ impl VirtualStateProcessor {
         if mutable_tx.tx.is_ai_request()
             && let Some(req) = keryx_inference::AiRequestPayload::deserialize(&mutable_tx.tx.payload)
             && req.max_tokens != 0
-            && keryx_consensus_core::config::params::is_decision_model(&req.model_id)
+            && keryx_consensus_core::config::params::is_decision_model(
+                &req.model_id,
+                keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score),
+            )
         {
             return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} on a decision model", req.max_tokens)));
         }

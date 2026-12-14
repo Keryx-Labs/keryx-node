@@ -398,7 +398,7 @@ impl BlockBodyProcessor {
         let pom_v3 = self.pom_v3_activation.is_active(header.daa_score);
         let pom_v4 = self.pom_v4_activation.is_active(header.daa_score);
         let tiers = pom_tiers(
-            self.h18_activation.is_active(header.daa_score),
+            keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score),
             self.private_inference_activation.is_active(header.daa_score),
             pom_v3,
             self.h5_activation.is_active(header.daa_score),
