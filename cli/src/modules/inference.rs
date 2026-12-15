@@ -602,8 +602,23 @@ fn parse_decision(kind: Option<&str>, state: String, line: &str) -> Result<Decis
     DecisionRequest::decode(&request.encode()).ok_or_else(|| Error::custom("give the options after the question, separated by |"))
 }
 
+const COMPRESSED_MAGIC: [u8; 4] = [0x00, b'K', b'Z', 0x01];
+const MAX_INFLATED_LEN: u64 = 2 << 20;
+
+/// `body` inflated when it carries the compression magic, cut at the cap.
+fn inflate_answer(body: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let Some(deflated) = body.strip_prefix(&COMPRESSED_MAGIC[..]) else { return body.to_vec() };
+    let mut out = Vec::new();
+    match flate2::read::DeflateDecoder::new(deflated).take(MAX_INFLATED_LEN).read_to_end(&mut out) {
+        Err(_) if out.is_empty() => body.to_vec(),
+        _ => out,
+    }
+}
+
 /// Readable form of an answer: its text, or the options of a decision by decreasing probability.
 fn answer_text(decision: Option<&DecisionRequest>, body: &[u8]) -> String {
+    let body = &inflate_answer(body)[..];
     let answer = match body.starts_with(ANSWER_MAGIC).then(|| DecisionAnswer::decode(body)).flatten() {
         Some(answer) if answer.scores.iter().all(|s| s.is_finite()) => answer,
         _ => return String::from_utf8_lossy(body).into_owned(),
@@ -713,6 +728,23 @@ mod tests {
         assert_eq!(answer_text(None, &body), "  88.1%  option 2\n  11.9%  option 1");
         assert_eq!(answer_text(None, b"plain text"), "plain text");
         assert_eq!(answer_text(None, b"KXDA is not a decision"), "KXDA is not a decision");
+    }
+
+    #[test]
+    fn compressed_answers_are_inflated() {
+        use std::io::Write;
+        let deflate = |plain: &[u8]| {
+            let mut out = COMPRESSED_MAGIC.to_vec();
+            let mut enc = flate2::write::DeflateEncoder::new(&mut out, flate2::Compression::best());
+            enc.write_all(plain).unwrap();
+            enc.finish().unwrap();
+            out
+        };
+        let text = "a long answer ".repeat(20);
+        assert_eq!(answer_text(None, &deflate(text.as_bytes())), text);
+        let request = parse_decision(None, String::new(), "is it safe ?").unwrap();
+        let decision = DecisionAnswer { positions: vec![3, 5], scores: vec![0.0, 2.0] }.encode();
+        assert_eq!(answer_text(Some(&request), &deflate(&decision)), "  88.1%  yes\n  11.9%  no");
     }
 
     #[test]
