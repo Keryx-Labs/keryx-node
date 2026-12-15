@@ -497,10 +497,14 @@ do you confirm? (answer y/n or pass --yes to the Keryxd command line to confirm 
             continue 'db_upgrade;
         }
 
-        let msg = "NOTE: Node database is from an older version. Proceeding with the upgrade is instant and safe.
+        if version <= 5 {
+            let msg = "NOTE: Node database is from an older version. Proceeding with the upgrade is instant and safe.
 However, downgrading to an older node version later will require deleting the database.
 Do you confirm? (y/n)";
-        get_user_approval_or_exit(msg, args.yes);
+            get_user_approval_or_exit(msg, args.yes);
+        } else {
+            info!("Upgrading database from version {version} to {LATEST_DB_VERSION}; older node versions will no longer open it");
+        }
         if version <= 4 {
             mcms.set_version(5).unwrap();
         }
