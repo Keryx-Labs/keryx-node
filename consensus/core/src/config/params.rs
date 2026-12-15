@@ -1580,6 +1580,9 @@ const QWEN3_8_TURBO_PREFIX: TracePrefix = TracePrefix { embd_entry: 496, norm_en
 
 const CERNO_27B_PREFIX: TracePrefix = TracePrefix { offset: 3, embd_entry: 497, norm_entry: 498, ..QWEN3_5_PREFIX };
 
+/// The norm covers the repeated embedding, one weight per stream.
+const QWEN4_35B_A3B_PREFIX: TracePrefix = TracePrefix { embd_entry: 555, norm_entry: 556, ..QWEN3_5_PREFIX };
+
 const LING_3_2_AIR_PREFIX: TracePrefix = TracePrefix { embd_entry: 569, norm_entry: 570, ..QWEN3_5_PREFIX };
 
 /// No norm weight: the first product of the layer-0 half reads the repeated embedding normed without weight.
@@ -2251,6 +2254,65 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                 n_sel: 0,
                 n_comp: 0,
                 n_engram: 0,
+            },
+            decision: None,
+        },
+    ),
+    (
+        QWEN4_35B_A3B_MODEL_ID,
+        TraceTierH18 {
+            prefix_manifest: TraceManifest {
+                m_t: [
+                    0x81, 0xff, 0xf6, 0x7b, 0xa3, 0x28, 0xce, 0x62, 0xd2, 0x64, 0x0c, 0x9b, 0xdc, 0x50, 0x66, 0x4e,
+                    0x4b, 0xd6, 0xe4, 0xc5, 0x6c, 0x3b, 0xbf, 0xa9, 0xf5, 0xc6, 0x97, 0xa9, 0xc0, 0x43, 0x26, 0x1d,
+                ],
+                n_entries: 921,
+                n_products: 555,
+            },
+            chain: TraceChain {
+                manifest: TraceManifest {
+                    m_t: [
+                        0x81, 0xff, 0xf6, 0x7b, 0xa3, 0x28, 0xce, 0x62, 0xd2, 0x64, 0x0c, 0x9b, 0xdc, 0x50, 0x66, 0x4e,
+                        0x4b, 0xd6, 0xe4, 0xc5, 0x6c, 0x3b, 0xbf, 0xa9, 0xf5, 0xc6, 0x97, 0xa9, 0xc0, 0x43, 0x26, 0x1d,
+                    ],
+                    n_entries: 921,
+                    n_products: 555,
+                },
+                ctx: keryx_verifiable_inference::chain::ChainCtx {
+                    output_role_feed: false,
+                    recur_out_f16: true,
+                    n_sel: 0,
+                    n_comp: 0,
+                    n_engram: 0,
+                    n_moe_out: 0,
+                    n_layers: 40,
+                    layer_base: 717,
+                    embd_entry: 555,
+                    eps: 9.999999974752427e-07,
+                    embd_scale: 1.0,
+                    trim_last: true,
+                    n_used: 8,
+                    n_attn: 0,
+                    n_recur: 0,
+                    seq_heads: 0,
+                },
+                prefix: QWEN4_35B_A3B_PREFIX,
+            },
+            attn: TraceNext {
+                manifest: TraceManifest {
+                    m_t: [
+                        0x81, 0xff, 0xf6, 0x7b, 0xa3, 0x28, 0xce, 0x62, 0xd2, 0x64, 0x0c, 0x9b, 0xdc, 0x50, 0x66, 0x4e,
+                        0x4b, 0xd6, 0xe4, 0xc5, 0x6c, 0x3b, 0xbf, 0xa9, 0xf5, 0xc6, 0x97, 0xa9, 0xc0, 0x43, 0x26, 0x1d,
+                    ],
+                    n_entries: 921,
+                    n_products: 555,
+                },
+                n_attn: 10,
+                n_recur: 30,
+                seq_heads: 32,
+                n_sel: 11,
+                n_comp: 0,
+                n_engram: 1,
             },
             decision: None,
         },
@@ -4527,7 +4589,7 @@ mod pad_table_tests {
 
     #[test]
     fn h19_traces_its_new_models() {
-        for (t, n_products) in [(2u8, 266u64), (3, 497), (4, 737)] {
+        for (t, n_products) in [(2u8, 266u64), (3, 497), (4, 737), (5, 555)] {
             let tier = &POM_TIERS_H19[t as usize];
             let r = trace_rules(t, true, true, true, true, Lineup::H19).unwrap();
             assert_eq!((r.ctx.r_t, r.ctx.n_chunks, r.ctx.n_products), (tier.root, tier.chunks, n_products));
@@ -4538,6 +4600,14 @@ mod pad_table_tests {
         let head = cerno.decision.unwrap();
         assert_eq!((head.head_rank as u64, head.labels.len()), (cerno.ctx.n_products - 1, 255));
         assert_eq!(cerno.prefix.unwrap().offset, 3);
+        let qwen4 = trace_rules(5, true, true, true, true, Lineup::H19).unwrap();
+        let ch = qwen4.chain.unwrap();
+        assert_eq!((ch.n_layers, ch.n_attn, ch.n_recur, ch.seq_heads, ch.n_sel, ch.n_engram), (40, 10, 30, 32, 11, 1));
+        let p = qwen4.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry), (6, 555, 556));
+        for t in 0..H19_TIER_COUNT as u8 {
+            assert!(trace_rules(t, true, true, true, true, Lineup::H19).is_some());
+        }
     }
 
     #[test]
