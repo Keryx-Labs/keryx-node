@@ -191,6 +191,22 @@ impl HcgTier {
         Self { weights, chunk_leaves, entries, entry_leaves }
     }
 
+    /// The serialized manifest of the tier.
+    pub fn manifest_file(&self) -> Vec<u8> {
+        let mut file = b"KXMANIF2".to_vec();
+        file.extend((self.entries.len() as u32).to_le_bytes());
+        file.extend((N_PRODUCTS as u32).to_le_bytes());
+        for (_, b) in &self.entries {
+            file.extend_from_slice(b);
+        }
+        file
+    }
+
+    /// The weight bytes the tier commits.
+    pub fn weights(&self) -> &[u8] {
+        &self.weights
+    }
+
     pub fn tier(&self) -> TierCtx {
         TierCtx {
             r_t: rt_range_proof(&self.chunk_leaves, 0, 1).0,
