@@ -212,6 +212,9 @@ pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
 /// Testnet H18 gate. Node and miner.
 pub const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
 
+/// Testnet H19 gate. Node and miner.
+pub const TESTNET_H19_ACTIVATION_DAA: u64 = 128_000;
+
 /// Number of tiers of the H18 lineup.
 pub const H18_TIER_COUNT: usize = 8;
 
@@ -4141,7 +4144,7 @@ pub const TESTNET_PARAMS: Params = Params {
     pad_margin_activation: ForkActivation::new(TESTNET_H16_ACTIVATION_DAA),
     ratio_probation_activation: ForkActivation::new(TESTNET_H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(TESTNET_H18_ACTIVATION_DAA),
-    h19_activation: ForkActivation::never(),
+    h19_activation: ForkActivation::new(TESTNET_H19_ACTIVATION_DAA),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     service_burnable_window_daa: 6_000,
     chain_anchor: None,
@@ -4159,7 +4162,7 @@ pub const TESTNET_PARAMS: Params = Params {
     coin_age_verification_activation: ForkActivation::new(0),
     coin_age_maturity_w: 2_000,
 
-    toccata_activation: ForkActivation::never(),
+    toccata_activation: ForkActivation::new(TESTNET_H19_ACTIVATION_DAA),
     zk_precompiles_activation: ForkActivation::never(),
 };
 
@@ -4884,6 +4887,7 @@ mod pad_table_tests {
     fn h18_gate_is_scheduled() {
         assert_eq!(MAINNET_PARAMS.h18_activation.daa_score(), H18_ACTIVATION_DAA);
         assert_eq!(TESTNET_PARAMS.h18_activation.daa_score(), TESTNET_H18_ACTIVATION_DAA);
+        assert_eq!(TESTNET_PARAMS.h19_activation.daa_score(), TESTNET_H19_ACTIVATION_DAA);
         assert!(H18_ACTIVATION_DAA > H17_ACTIVATION_DAA);
         assert_eq!(H18_ACTIVATION_DAA, 171_205_000);
         for p in [&SIMNET_PARAMS, &DEVNET_PARAMS] {
