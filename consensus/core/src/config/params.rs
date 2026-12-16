@@ -210,10 +210,10 @@ pub const TESTNET_H17_ACTIVATION_DAA: u64 = 1;
 pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
 
 /// Testnet H18 gate. Node and miner.
-pub const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
+pub const TESTNET_H18_ACTIVATION_DAA: u64 = 1;
 
 /// Testnet H19 gate. Node and miner.
-pub const TESTNET_H19_ACTIVATION_DAA: u64 = 128_000;
+pub const TESTNET_H19_ACTIVATION_DAA: u64 = 3_000;
 
 /// Number of tiers of the H18 lineup.
 pub const H18_TIER_COUNT: usize = 8;
