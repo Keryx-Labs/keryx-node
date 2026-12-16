@@ -2521,7 +2521,7 @@ pub const TIER_REWARD_BPS_H6: [u64; 5] = [6_000, 7_000, 8_000, 9_000, 10_000];
 pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [4_500, 6_000, 7_500, 8_500, 9_500, 25_000, 28_000, 54_000];
 
 /// H19 (9-tier) tier-reward schedule, gated by `h19_activation`.
-pub const TIER_REWARD_BPS_H19: [u64; H19_TIER_COUNT] = [3_500, 5_000, 6_500, 7_500, 8_500, 15_000, 28_000, 33_000, 100_000];
+pub const TIER_REWARD_BPS_H19: [u64; H19_TIER_COUNT] = [3_500, 5_000, 6_500, 8_000, 9_500, 25_000, 28_000, 33_000, 100_000];
 
 /// Ceiling of the tier reserve, in sompi (about six hours of inflow); inflow above it is burned.
 pub const TIER_RESERVE_CAP_SOMPI: u64 = 360_000 * crate::constants::SOMPI_PER_KASPA;
@@ -4784,7 +4784,7 @@ mod pad_table_tests {
         assert_eq!(inference_reward_guaranteed_h19(8, 0, 32_768), Some(444_618_000));
         assert_eq!(floor(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 64_000), Some((14_400_000, 1_600_000)));
         assert_eq!(inference_reward_guaranteed_h19(8, 64_000, 0), Some(144_000_000));
-        // 0.017 USD per million on the 64 GB tier.
+        // 0.017 USD per million on the 48 GB tier.
         assert_eq!(inference_price_h19(&QWEN4_35B_A3B_MODEL_ID, 1_000_000, 0), Some((1_530_000, 170_000)));
         for retired in [QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, INKLING_2_MINI_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID] {
             assert_eq!(floor(&retired, 1_000), None);
