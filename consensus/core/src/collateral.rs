@@ -8061,12 +8061,13 @@ mod tests {
         #[test]
         fn the_window_follows_the_announced_tokens() {
             let overhead = crate::config::params::CONTEXT_OVERHEAD_TOKENS;
-            for (tokens, counted) in [(0, 10_000), (2_000, 2_000 + overhead), (100_000, 100_000 + overhead), (u32::MAX, 131_072 - 256)] {
+            let floor = crate::config::params::context_floor(0, Lineup::H19).unwrap();
+            for (tokens, counted) in [(0, 10_000), (2_000, 2_000 + overhead), (50_000, 50_000 + overhead), (u32::MAX, floor - 256)] {
                 let mut net = sized_net(2, tokens);
                 net.fold(101, chain(2), &[], &[]);
                 assert_eq!(net.window_end(&RH), 101 + service_window_daa_v3(0, counted, 256, Lineup::H19), "{tokens}");
                 let req = net.ledger.pending.get(&RH).unwrap();
-                assert_eq!(req.may_exceed_context(Lineup::H19), tokens > 131_072 - 256 - overhead);
+                assert_eq!(req.may_exceed_context(Lineup::H19), tokens > floor - 256 - overhead);
             }
         }
 
