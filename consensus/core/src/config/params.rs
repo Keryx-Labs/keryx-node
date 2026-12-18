@@ -2395,7 +2395,7 @@ pub const CONTEXT_FLOORS_H18: &[u32] = &[32_768, 32_768, 32_768, 32_768, 32_768,
 const _: () = assert!(CONTEXT_FLOORS_H18.len() == POM_TIERS_H18.len());
 
 /// Context floor of each tier from `h19_activation`, in tokens.
-pub const CONTEXT_FLOORS_H19: &[u32] = &[65_536, 65_536, 131_072, 131_072, 131_072, 262_144, 262_144, 262_144, 262_144];
+pub const CONTEXT_FLOORS_H19: &[u32] = &[65_536; H19_TIER_COUNT];
 
 const _: () = assert!(CONTEXT_FLOORS_H19.len() == H19_TIER_COUNT);
 
@@ -4813,7 +4813,7 @@ mod pad_table_tests {
         for (t, from) in [Some(0), Some(1), None, None, None, None, Some(5), Some(6), Some(7)].into_iter().enumerate() {
             let t = t as u8;
             assert_eq!(lineup_tier_replaced(t, Lineup::H18, Lineup::H19), from != Some(t));
-            assert_eq!(context_floor(t, Lineup::H19), Some(if t < 2 { 65_536 } else if t < 5 { 131_072 } else { 262_144 }));
+            assert_eq!(context_floor(t, Lineup::H19), Some(65_536));
             assert!(context_floor(t, Lineup::H19).unwrap() <= keryx_verifiable_inference::shape::MAX_TRACE_POSITIONS_H19);
             let rules = |t, l| trace_rules(t, true, true, true, true, l).map(|r| (r.ctx.r_t, r.ctx.m_t));
             match from {
@@ -4827,7 +4827,7 @@ mod pad_table_tests {
         }
         assert_eq!(context_floor(H19_TIER_COUNT as u8, Lineup::H19), None);
         assert!(is_decision_model(&CERNO_27B_MODEL_ID, Lineup::H19) && !is_decision_model(&CERNO_27B_MODEL_ID, Lineup::H18));
-        assert_eq!(max_split_prompt_len_h19(&QWEN4_35B_A3B_MODEL_ID), Some(2 * 262_144));
+        assert_eq!(max_split_prompt_len_h19(&QWEN4_35B_A3B_MODEL_ID), Some(2 * 65_536));
         assert_eq!(max_split_prompt_len_h19(&QWEN3_8_27B_TURBO_MODEL_ID), None);
         let bps = tier_reward_bps(true, true, true, true);
         assert_eq!(bps, &TIER_REWARD_BPS_H19);

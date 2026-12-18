@@ -8494,7 +8494,7 @@ mod tests {
             assert_eq!(service_work_daa(2, 5_000, 2_048, Lineup::H18), 100 + 1_741);
             assert_eq!(super::super::prompt_tokens_bound(3, 500, Lineup::H18), 500);
             assert_eq!(super::super::prompt_tokens_bound(3, 500, Lineup::H19), 5_000);
-            assert_eq!(super::super::prompt_tokens_bound(3, 66_000, Lineup::H19), 131_072);
+            assert_eq!(super::super::prompt_tokens_bound(3, 66_000, Lineup::H19), 65_536);
             assert_eq!(super::super::prompt_tokens_bound(3, 0, Lineup::H19), 0);
             // Three rounds at full context and budget fit the ledger horizon.
             for tier in 0..crate::config::params::H19_TIER_COUNT as u8 {
