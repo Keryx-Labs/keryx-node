@@ -1310,9 +1310,9 @@ impl VirtualStateProcessor {
                     } else {
                         StrikeEntry { count: miss.consecutive_misses, last_daa: daa }
                     };
-                    if self.service_standing.write().record_strike(miss.miner, daa, record.count, record.last_daa) {
-                        self.service_strike_store.set(daa, miss.miner, record).unwrap();
-                        self.service_commit_index.add_row(&service_commit::strike_row_bytes(daa, miss.miner, record.count, record.last_daa));
+                    if self.service_standing.write().record_strike(miss.strike_id, daa, record.count, record.last_daa) {
+                        self.service_strike_store.set(daa, miss.strike_id, record).unwrap();
+                        self.service_commit_index.add_row(&service_commit::strike_row_bytes(daa, miss.strike_id, record.count, record.last_daa));
                     }
                     // A third strike, now reorg-immune, suspends the miner's production. The
                     // deadline is derived from the miss's own daa (deterministic), and the full
@@ -1320,7 +1320,7 @@ impl VirtualStateProcessor {
                     // [daa + finality, daa + finality + SERVICE_SUSPENSION_DAA].
                     if miss.penalty == ServicePenalty::Suspend {
                         let until = daa + self.finality_depth + SERVICE_SUSPENSION_DAA;
-                        record_suspension(&mut self.service_suspended.write(), miss.miner, until);
+                        record_suspension(&mut self.service_suspended.write(), miss.strike_id, until);
                         info!("service-bond: SUSPENSION FINAL for miner {} until daa {} (miss daa {})", miss.miner, until, daa);
                     }
                 }
@@ -2013,6 +2013,7 @@ impl VirtualStateProcessor {
         let miss = ServiceMiss {
             request_hash: [0; 32],
             miner,
+            strike_id: miner,
             consecutive_misses: 3,
             penalty: ServicePenalty::Suspend,
             burned: Vec::new(),

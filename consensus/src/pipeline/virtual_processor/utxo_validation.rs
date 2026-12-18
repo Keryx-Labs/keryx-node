@@ -923,7 +923,9 @@ impl VirtualStateProcessor {
             // Identity is the payout SPK key: rotating the hot escrow key does not shed a
             // suspension.
             let identity = keryx_consensus_core::collateral::miner_key(&coinbase.miner_data.script_public_key);
-            if self.is_producer_suspended(&identity, judged_at, at_parent) {
+            // A suspension from the per-tier strike rule covers the blocks of its tier only.
+            let tier_key = keryx_consensus_core::collateral::strike_key(&identity, self.headers_store.get_header(*blue).unwrap().pom_tier);
+            if self.is_producer_suspended(&identity, judged_at, at_parent) || self.is_producer_suspended(&tier_key, judged_at, at_parent) {
                 set.insert(*blue);
             }
         }

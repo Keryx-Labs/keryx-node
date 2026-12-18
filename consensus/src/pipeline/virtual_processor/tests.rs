@@ -2256,6 +2256,34 @@ async fn suspension_in_force_at_the_selected_parent_burns_the_cut() {
     assert_eq!(ctx.consensus.block_status(hash), BlockStatus::StatusUTXOValid);
 }
 
+/// A suspension of the per-tier strike rule burns the cut of the blocks of its tier only.
+#[tokio::test]
+async fn a_tier_suspension_burns_the_cut_of_its_tier_only() {
+    use crate::model::stores::headers::HeaderStoreReader;
+    use keryx_consensus_core::collateral::{SERVICE_SUSPENSION_DAA, miner_key, strike_key};
+
+    let (mut ctx, template, miner_spk) = suspension_fixture(true).await;
+    let parent = template.block.header.direct_parents()[0];
+    let vp = ctx.consensus.virtual_processor().clone();
+    let parent_daa = vp.headers_store.get_daa_score(parent).unwrap();
+    let tier = vp.headers_store.get_header(parent).unwrap().pom_tier;
+    let id = miner_key(&miner_spk);
+    let until = vec![parent_daa + SERVICE_SUSPENSION_DAA];
+
+    vp.service_suspended.write().insert(strike_key(&id, tier + 1), until.clone());
+    ctx.simulated_time += ctx.consensus.params().target_time_per_block();
+    let paid = ctx.build_block_template(1, ctx.simulated_time);
+    assert!(pays(&paid, &miner_spk), "a suspension on another tier leaves the block paid");
+
+    vp.service_suspended.write().insert(strike_key(&id, tier), until);
+    ctx.simulated_time += ctx.consensus.params().target_time_per_block();
+    let burning = ctx.build_block_template(1, ctx.simulated_time);
+    assert!(!pays(&burning, &miner_spk), "the identity suspended on this tier is still paid");
+    let hash = burning.block.header.hash;
+    ctx.validate_and_insert_block(burning.block.to_immutable()).await;
+    assert_eq!(ctx.consensus.block_status(hash), BlockStatus::StatusUTXOValid);
+}
+
 /// A second suspension does not erase the first one past the gate; before it only the latest counts.
 #[tokio::test]
 async fn second_suspension_keeps_the_first_window_past_the_gate() {

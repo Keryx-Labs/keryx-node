@@ -47,6 +47,15 @@ pub fn miner_key(spk: &ScriptPublicKey) -> Hash {
     TransactionHash::hash(data)
 }
 
+/// Key of the strike record of `identity` on `tier`, from the per-tier strike rule.
+pub fn strike_key(identity: &Hash, tier: u8) -> Hash {
+    let mut data = Vec::with_capacity(6 + 32 + 1);
+    data.extend_from_slice(b"strike");
+    data.extend_from_slice(&identity.as_bytes());
+    data.push(tier);
+    TransactionHash::hash(data)
+}
+
 /// Store key of an announced escrow pubkey, verbatim. The escrow key is the HOT key: it signs
 /// V2 AiResponses and spends the CSV escrow outputs. The service-ledger identity that takes the
 /// penalties is [`miner_key`] of the payout SPK — the escrow key is only bound to it through a
@@ -1288,6 +1297,8 @@ pub struct EscrowClaim {
 pub struct ServiceMiss {
     pub request_hash: [u8; 32],
     pub miner: Hash,
+    /// Key of the strike record the miss counts on: `miner` before the per-tier strike rule.
+    pub strike_id: Hash,
     pub consecutive_misses: u32,
     /// `Suspend` flags a production suspension for `miner`; the enforcement layer turns it into a
     /// finality-deep, reorg-immune deadline from the miss's own daa.
@@ -2112,15 +2123,12 @@ impl ServiceLedger {
             // accepted opening, not here.
             let reset_at_opening = self.reset_waits_for_opening(traces, rh, r, req_tier, daa);
             for identity in served {
+                let sid = self.strike_id(&identity, req_tier, daa);
                 // A warmup fold leaves strikes alone: the baseline already carries this reset.
-                if !warmup
-                    && !reset_at_opening
-                    && !(sanction && self.struck_at(&identity, daa))
-                    && self.strike_state(&identity).is_some_and(|e| e.count > 0)
-                {
-                    let preserved = self.reset_preserved_last_daa(&identity, daa);
-                    self.strikes.insert(identity, StrikeEntry { count: 0, last_daa: preserved });
-                    outcome.resets.push((identity, preserved));
+                if !warmup && !reset_at_opening && !(sanction && self.struck_at(&sid, daa)) && self.strike_state(&sid).is_some_and(|e| e.count > 0) {
+                    let preserved = self.reset_preserved_last_daa(&sid, daa);
+                    self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: preserved });
+                    outcome.resets.push((sid, preserved));
                 }
             }
         }
@@ -2166,10 +2174,11 @@ impl ServiceLedger {
         }
 
         let hashes: Vec<[u8; 32]> = self.pending.keys().copied().collect();
-        let mut served_at_arm: Vec<Hash> = Vec::new();
+        let mut served_at_arm: Vec<(Hash, u8)> = Vec::new();
         let mut armed_v3: Vec<[u8; 32]> = Vec::new();
         for rh in hashes {
             let req = self.pending.get(&rh).unwrap();
+            let miss_tier = req.tier;
             // A request whose tier serves another model past the gate cannot be served there: it
             // is dropped, armed or not, and nobody is struck.
             if daa > req.accepted_daa
@@ -2254,22 +2263,24 @@ impl ServiceLedger {
                         if is_late {
                             outcome.late.push((rh, *miner));
                         }
-                        if self.within_strike_interval(miner, daa) {
+                        let sid = self.strike_id(miner, miss_tier, daa);
+                        if self.within_strike_interval(&sid, daa) {
                             continue;
                         }
-                        let count = self.consecutive_misses(miner) + 1;
-                        self.strikes.insert(*miner, StrikeEntry { count, last_daa: daa });
+                        let count = self.consecutive_misses(&sid) + 1;
+                        self.strikes.insert(sid, StrikeEntry { count, last_daa: daa });
                         let penalty = strike_penalty_at(count, is_established(miner), self.v2_at(daa));
                         let burned = self.burn(miner, penalty);
                         if penalty == ServicePenalty::Suspend {
                             // The third strike executes the full drain and the suspension; the
                             // streak restarts so a later miss escalates from one instead of
                             // re-suspending forever. The strike daa keeps the rate-limit armed.
-                            self.strikes.insert(*miner, StrikeEntry { count: 0, last_daa: daa });
+                            self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: daa });
                         }
                         outcome.misses.push(ServiceMiss {
                             request_hash: rh,
                             miner: *miner,
+                            strike_id: sid,
                             consecutive_misses: count,
                             penalty,
                             burned,
@@ -2359,7 +2370,7 @@ impl ServiceLedger {
                                     }
                                     member = true;
                                     if !waits {
-                                        served_at_arm.push(*identity);
+                                        served_at_arm.push((*identity, req_tier));
                                     }
                                 }
                             }
@@ -2399,16 +2410,27 @@ impl ServiceLedger {
             }
         }
 
-        for identity in served_at_arm {
+        for (identity, tier) in served_at_arm {
+            let sid = self.strike_id(&identity, tier, daa);
             // A warmup fold leaves strikes alone: the baseline already carries this reset.
-            if !warmup && !(sanction && self.struck_at(&identity, daa)) && self.strike_state(&identity).is_some_and(|e| e.count > 0) {
-                let preserved = self.reset_preserved_last_daa(&identity, daa);
-                self.strikes.insert(identity, StrikeEntry { count: 0, last_daa: preserved });
-                outcome.resets.push((identity, preserved));
+            if !warmup && !(sanction && self.struck_at(&sid, daa)) && self.strike_state(&sid).is_some_and(|e| e.count > 0) {
+                let preserved = self.reset_preserved_last_daa(&sid, daa);
+                self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: preserved });
+                outcome.resets.push((sid, preserved));
             }
         }
 
         outcome
+    }
+
+    /// Key of the strike record of `identity` for a judgement on `tier` at `daa`: per tier from
+    /// the H19 gate, the identity alone before.
+    pub fn strike_id(&self, identity: &Hash, tier: u8, daa: u64) -> Hash {
+        if lineup_from(self.lineup_gates, daa) == Lineup::H19 {
+            strike_key(identity, tier)
+        } else {
+            *identity
+        }
     }
 
     /// Whether a strike on `miner` at `daa` falls inside the interval of its last strike.
@@ -2667,10 +2689,11 @@ impl ServiceLedger {
             });
             if verdict.is_ok() && tr.sanction && !warmup {
                 for miner in a.identities.iter() {
-                    if !self.struck_at(miner, daa) && self.strike_state(miner).is_some_and(|e| e.count > 0) {
-                        let preserved = self.reset_preserved_last_daa(miner, daa);
-                        self.strikes.insert(*miner, StrikeEntry { count: 0, last_daa: preserved });
-                        outcome.resets.push((*miner, preserved));
+                    let sid = self.strike_id(miner, a.tier, daa);
+                    if !self.struck_at(&sid, daa) && self.strike_state(&sid).is_some_and(|e| e.count > 0) {
+                        let preserved = self.reset_preserved_last_daa(&sid, daa);
+                        self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: preserved });
+                        outcome.resets.push((sid, preserved));
                     }
                 }
             }
@@ -2680,19 +2703,21 @@ impl ServiceLedger {
                     if tr.one_miss {
                         self.forget_struck(&a.request_hash, miner);
                     }
-                    if warmup || (tr.sanction && self.struck_at(miner, daa)) || (tr.uniform_strikes && self.within_strike_interval(miner, daa)) {
+                    let sid = self.strike_id(miner, a.tier, daa);
+                    if warmup || (tr.sanction && self.struck_at(&sid, daa)) || (tr.uniform_strikes && self.within_strike_interval(&sid, daa)) {
                         continue;
                     }
-                    let count = if tr.uniform_strikes { self.consecutive_misses(miner) + 1 } else { (self.consecutive_misses(miner) + 1).max(2) };
+                    let count = if tr.uniform_strikes { self.consecutive_misses(&sid) + 1 } else { (self.consecutive_misses(&sid) + 1).max(2) };
                     let penalty = strike_penalty_at(count, is_established(miner), self.v2_at(daa));
-                    self.strikes.insert(*miner, StrikeEntry { count, last_daa: daa });
+                    self.strikes.insert(sid, StrikeEntry { count, last_daa: daa });
                     let burned = self.burn(miner, penalty);
                     if penalty == ServicePenalty::Suspend {
-                        self.strikes.insert(*miner, StrikeEntry { count: 0, last_daa: daa });
+                        self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: daa });
                     }
                     outcome.misses.push(ServiceMiss {
                         request_hash: a.request_hash,
                         miner: *miner,
+                        strike_id: sid,
                         consecutive_misses: count,
                         penalty,
                         burned,
@@ -2714,20 +2739,22 @@ impl ServiceLedger {
                 if warmup {
                     continue;
                 }
-                let skip = if tr.sanction && !tr.uniform_strikes { self.struck_at(miner, daa) } else { self.within_strike_interval(miner, daa) };
+                let sid = self.strike_id(miner, a.tier, daa);
+                let skip = if tr.sanction && !tr.uniform_strikes { self.struck_at(&sid, daa) } else { self.within_strike_interval(&sid, daa) };
                 if skip {
                     continue;
                 }
-                let count = self.consecutive_misses(miner) + 1;
-                self.strikes.insert(*miner, StrikeEntry { count, last_daa: daa });
+                let count = self.consecutive_misses(&sid) + 1;
+                self.strikes.insert(sid, StrikeEntry { count, last_daa: daa });
                 let penalty = strike_penalty_at(count, is_established(miner), self.v2_at(daa));
                 let burned = self.burn(miner, penalty);
                 if penalty == ServicePenalty::Suspend {
-                    self.strikes.insert(*miner, StrikeEntry { count: 0, last_daa: daa });
+                    self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: daa });
                 }
                 outcome.misses.push(ServiceMiss {
                     request_hash: a.request_hash,
                     miner: *miner,
+                    strike_id: sid,
                     consecutive_misses: count,
                     penalty,
                     burned,
@@ -4864,7 +4891,8 @@ mod tests {
     use super::{
         eligible_pairs, is_valid_escrow_pubkey, private_cohort_rank, private_cohort_tolerance, private_target_cohort,
         sealable_private_cohort, service_window_daa, service_window_daa_at,
-        strike_penalty, strike_penalty_at, update_strikes, FoldOutcome, PRIVATE_COHORT_TARGET, ServiceLedger, ServicePenalty, ServiceReward,
+        strike_key, strike_penalty, strike_penalty_at, update_strikes, FoldOutcome, PRIVATE_COHORT_TARGET, ServiceLedger, ServiceMiss, ServicePenalty,
+        ServiceReward,
         StrikeEntry, AI_REQUEST_MAX_TOKENS_CAP, SERVICE_EARLY_RESPONSE_HORIZON_DAA, SERVICE_LEDGER_HORIZON_DAA,
         SERVICE_STRIKE_INTERVAL_DAA, STRIKE_1_BURN_CLAIMS,
     };
@@ -5546,6 +5574,37 @@ mod tests {
         let outcome = ledger.on_chain_block(far + 2, &[], &[(r2, Some(a))], &[], |_| true, cohort_of(&set));
         assert_eq!(outcome.resets, vec![(a, 0)]);
         assert_eq!(ledger.consecutive_misses(&a), 0);
+        assert!(ledger.strike_entries().is_empty());
+    }
+
+    /// Posts `rh` on `tier` at `at` to the cohort `set` and folds until its window closes.
+    fn miss_on(ledger: &mut ServiceLedger, at: u64, rh: [u8; 32], tier: u8, set: &[Hash]) -> (Vec<ServiceMiss>, u64) {
+        ledger.on_chain_block(at, &[(rh, tier, 256)], &[], &[], |_| true, cohort_of(set));
+        ledger.on_chain_block(at + 1, &[], &[], &[], |_| true, cohort_of(set));
+        for daa in at + 2..at + 200_000 {
+            let misses = ledger.on_chain_block(daa, &[], &[], &[], |_| true, cohort_of(set)).misses;
+            if !misses.is_empty() {
+                return (misses, daa);
+            }
+        }
+        panic!("no miss");
+    }
+
+    /// Posts `rh` on `tier` at `at` and has `who` serve it.
+    fn serve_on(ledger: &mut ServiceLedger, at: u64, rh: [u8; 32], tier: u8, who: Hash, set: &[Hash]) -> FoldOutcome {
+        ledger.on_chain_block(at, &[(rh, tier, 256)], &[], &[], |_| true, cohort_of(set));
+        ledger.on_chain_block(at + 1, &[], &[], &[], |_| true, cohort_of(set));
+        ledger.on_chain_block(at + 2, &[], &[(rh, Some(who))], &[], |_| true, cohort_of(set))
+    }
+
+    #[test]
+    fn a_serve_on_another_tier_resets_the_streak_before_the_per_tier_rule() {
+        let a = Hash::from_bytes([1u8; 32]);
+        let mut ledger = ServiceLedger::default();
+        let (misses, at) = miss_on(&mut ledger, 100, [1u8; 32], 3, &[a]);
+        assert_eq!((misses[0].miner, misses[0].strike_id, misses[0].consecutive_misses), (a, a, 1));
+        let far = at + 4 * SERVICE_LEDGER_HORIZON_DAA;
+        assert_eq!(serve_on(&mut ledger, far, [2u8; 32], 0, a, &[a]).resets, vec![(a, 0)]);
         assert!(ledger.strike_entries().is_empty());
     }
 
@@ -7693,6 +7752,8 @@ mod tests {
             prompt_parts: Vec<PromptPartEvent>,
             /// Tokens the requests announce.
             prompt_tokens: Vec<([u8; 32], u32)>,
+            /// Tier of the requests.
+            tier: u8,
         }
 
         impl Net {
@@ -7721,6 +7782,7 @@ mod tests {
                     split_prompts: Vec::new(),
                     prompt_parts: Vec::new(),
                     prompt_tokens: Vec::new(),
+                    tier: 0,
                 }
             }
 
@@ -7793,7 +7855,7 @@ mod tests {
                     uniform_strikes: self.uniform_strikes,
                     audit_queue: false,
                 };
-                let reqs: Vec<([u8; 32], u8, u32)> = requests.iter().map(|(h, m)| (*h, 0, *m)).collect();
+                let reqs: Vec<([u8; 32], u8, u32)> = requests.iter().map(|(h, m)| (*h, self.tier, *m)).collect();
                 let rewards: Vec<([u8; 32], u64)> = requests.iter().map(|(h, _)| (*h, self.reward)).collect();
                 let sealed: Vec<([u8; 32], PrivateCohortSeed, Vec<Hash>)> = if self.recipients.is_empty() {
                     Vec::new()
@@ -8043,6 +8105,92 @@ mod tests {
                 assert_eq!(net.ledger.pending, other.ledger.pending);
             }
             assert_eq!(cohort(&net, &RH).len(), SERVICE_DRAW_MINERS);
+        }
+
+        /// One producer at H19 from `gate`.
+        fn tier_net(gate: u64) -> Net {
+            let mut net = draw_net(1);
+            net.own_shape = true;
+            net.prompt_len = Some(1_000);
+            net.ledger.set_h18_activation(0);
+            net.ledger.set_h19_activation(gate);
+            net
+        }
+
+        /// Asks `rh` on `tier` at `at`; folds until the request is judged. The misses, and the daa
+        /// of the judgement.
+        fn tier_miss(net: &mut Net, at: u64, rh: [u8; 32], tier: u8) -> (Vec<ServiceMiss>, u64) {
+            net.tier = tier;
+            net.reward = crate::config::params::inference_reward_guaranteed_h19(tier, 1_000, 256).unwrap();
+            net.fold(at, chain(1), &[(rh, 256)], &[]);
+            for daa in at + 1..at + 400_000 {
+                let out = net.fold(daa, chain((daa % 200) as u8 + 2), &[], &[]);
+                if !out.misses.is_empty() || net.ledger.pending_len() == 0 {
+                    return (out.misses, daa);
+                }
+            }
+            panic!("never judged");
+        }
+
+        /// Asks `rh` on `tier` at `at`; the producer answers once drawn.
+        fn tier_serve(net: &mut Net, at: u64, rh: [u8; 32], tier: u8) -> FoldOutcome {
+            net.tier = tier;
+            net.reward = crate::config::params::inference_reward_guaranteed_h19(tier, 1_000, 256).unwrap();
+            net.fold(at, chain(1), &[(rh, 256)], &[]);
+            net.fold(at + 1, chain(2), &[], &[]);
+            net.fold(at + 11, chain(3), &[], &[]);
+            assert_eq!(cohort(net, &rh), vec![id(1)]);
+            net.fold(at + 12, chain(4), &[], &[(rh, id(1), None)])
+        }
+
+        #[test]
+        fn strikes_are_kept_per_tier_from_the_gate() {
+            let a = id(1);
+            let (k0, k3) = (strike_key(&a, 0), strike_key(&a, 3));
+            assert!(k0 != k3 && k0 != a && k3 != a);
+            // the vector the miner and the explorer pin too
+            assert_eq!(strike_key(&Hash::from_bytes([1u8; 32]), 3).to_string(), "1797eaf32ff9d286377bd555d415438beb94b93f114cb1251d160f1e07dbf71f");
+            let mut net = tier_net(0);
+            let (misses, at) = tier_miss(&mut net, 100, [1u8; 32], 3);
+            assert_eq!((misses[0].miner, misses[0].strike_id, misses[0].consecutive_misses), (a, k3, 1));
+            assert_eq!(net.ledger.strike_entries(), vec![(k3, 1, at)]);
+
+            // a response on another tier leaves the streak of tier 3 alone
+            let far = at + 4 * SERVICE_LEDGER_HORIZON_DAA;
+            assert!(tier_serve(&mut net, far, [2u8; 32], 0).resets.is_empty());
+            assert_eq!(net.ledger.consecutive_misses(&k3), 1);
+
+            // a response on tier 3 resets it
+            let far = far + 4 * SERVICE_LEDGER_HORIZON_DAA;
+            assert_eq!(tier_serve(&mut net, far, [3u8; 32], 3).resets.iter().map(|r| r.0).collect::<Vec<_>>(), vec![k3]);
+            assert!(net.ledger.strike_entries().is_empty());
+        }
+
+        #[test]
+        fn a_miss_on_another_tier_strikes_inside_the_interval() {
+            let a = id(1);
+            let mut net = tier_net(0);
+            let (first, at3) = tier_miss(&mut net, 100, [1u8; 32], 3);
+            let (second, at0) = tier_miss(&mut net, at3 + 1, [2u8; 32], 0);
+            assert!(at0 < at3 + SERVICE_STRIKE_INTERVAL_DAA);
+            assert_eq!((first[0].strike_id, first[0].consecutive_misses), (strike_key(&a, 3), 1));
+            assert_eq!((second[0].strike_id, second[0].consecutive_misses), (strike_key(&a, 0), 1));
+            // the same tier stays covered by its own interval
+            let (third, again) = tier_miss(&mut net, at0 + 1, [3u8; 32], 0);
+            assert!(again < at0 + SERVICE_STRIKE_INTERVAL_DAA && third.is_empty(), "{at0} {again} {third:?}");
+            assert_eq!(net.ledger.consecutive_misses(&strike_key(&a, 0)), 1);
+        }
+
+        #[test]
+        fn a_streak_from_before_the_gate_does_not_carry_over() {
+            let a = id(1);
+            let mut net = tier_net(u64::MAX);
+            let (misses, at) = tier_miss(&mut net, 100, [1u8; 32], 3);
+            assert_eq!((misses[0].strike_id, misses[0].consecutive_misses), (a, 1));
+            let gate = at + 4 * SERVICE_LEDGER_HORIZON_DAA;
+            net.ledger.set_h19_activation(gate);
+            let (misses, _) = tier_miss(&mut net, gate + 100, [2u8; 32], 3);
+            assert_eq!((misses[0].strike_id, misses[0].consecutive_misses), (strike_key(&a, 3), 1));
         }
 
         /// A net at H19 whose request of DAA 100 seals 1 000 bytes and announces `tokens`.
