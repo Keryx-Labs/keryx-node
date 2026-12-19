@@ -3037,6 +3037,8 @@ pub struct OverrideParams {
     pub inference_reward_minimums: Option<&'static [([u8; 32], u64)]>,
 
     pub service_burnable_window_daa: Option<u64>,
+    pub service_strike_interval_daa: Option<u64>,
+    pub service_suspension_daa: Option<u64>,
     pub ratio_reward_window: Option<u64>,
     pub ratio_reward_window_daa: Option<u64>,
 
@@ -3078,6 +3080,8 @@ impl From<Params> for OverrideParams {
             model_cap_enforcement_activation: Some(p.model_cap_enforcement_activation),
             inference_reward_minimums: Some(p.inference_reward_minimums),
             service_burnable_window_daa: Some(p.service_burnable_window_daa),
+            service_strike_interval_daa: Some(p.service_strike_interval_daa),
+            service_suspension_daa: Some(p.service_suspension_daa),
             ratio_reward_window: Some(p.ratio_reward_window),
             ratio_reward_window_daa: Some(p.ratio_reward_window_daa),
             toccata_activation: Some(p.toccata_activation),
@@ -3450,6 +3454,10 @@ pub struct Params {
     /// DAA window during which an escrow claim stays burnable (`collateral::SERVICE_BURNABLE_WINDOW_DAA`
     /// on mainnet; shrunk on test networks together with the depths).
     pub service_burnable_window_daa: u64,
+    /// Minimum DAA between two strikes of a miner (`collateral::SERVICE_STRIKE_INTERVAL_DAA` on mainnet).
+    pub service_strike_interval_daa: u64,
+    /// DAA a suspension lasts (`collateral::SERVICE_SUSPENSION_DAA` on mainnet).
+    pub service_suspension_daa: u64,
 
     /// Chain-anchor checkpoint `(hash, daa_score)` — local peering policy, see `CHAIN_ANCHOR_HASH`.
     /// `None` disables enforcement (all nets but mainnet).
@@ -3815,6 +3823,8 @@ impl Params {
             service_control_key: overrides.service_control_key.unwrap_or(self.service_control_key),
             krx_rate_key: overrides.krx_rate_key.unwrap_or(self.krx_rate_key),
             service_burnable_window_daa: overrides.service_burnable_window_daa.unwrap_or(self.service_burnable_window_daa),
+            service_strike_interval_daa: overrides.service_strike_interval_daa.unwrap_or(self.service_strike_interval_daa),
+            service_suspension_daa: overrides.service_suspension_daa.unwrap_or(self.service_suspension_daa),
 
             chain_anchor: self.chain_anchor,
             service_state_checkpoint: self.service_state_checkpoint,
@@ -4059,6 +4069,8 @@ pub const MAINNET_PARAMS: Params = Params {
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
+    service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
+    service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
     chain_anchor: Some((CHAIN_ANCHOR_HASH, CHAIN_ANCHOR_DAA)),
     service_state_checkpoint: Some((SERVICE_STATE_CHECKPOINT_DAA, SERVICE_STATE_CHECKPOINT)),
     ratio_reward_window: RATIO_REWARD_WINDOW,
@@ -4223,6 +4235,8 @@ pub const TESTNET_PARAMS: Params = Params {
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: 6_000,
+    service_strike_interval_daa: 3_000,
+    service_suspension_daa: 6_000,
     chain_anchor: None,
     service_state_checkpoint: None,
     // Testnet override: shrink the production window to ~100 s (1_000 blocks @ 10 BPS) instead of
@@ -4351,6 +4365,8 @@ pub const SIMNET_PARAMS: Params = Params {
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
+    service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
+    service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
     ratio_reward_window: RATIO_REWARD_WINDOW,
@@ -4473,6 +4489,8 @@ pub const DEVNET_PARAMS: Params = Params {
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
+    service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
+    service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
     ratio_reward_window: RATIO_REWARD_WINDOW,
@@ -4857,6 +4875,13 @@ mod pad_table_tests {
         let p = attn.prefix.unwrap();
         assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table), (1, 250, 251, TRACE_PREFIXES[0].as_ref().unwrap().table));
         assert!(trace_rules(0, true, true, false, false, Lineup::H18).unwrap().decision.is_none());
+    }
+
+    #[test]
+    fn only_the_testnet_shortens_the_strikes() {
+        let durations = |p: &Params| (p.service_strike_interval_daa, p.service_suspension_daa);
+        assert_eq!(durations(&MAINNET_PARAMS), (36_000, 864_000));
+        assert_eq!(durations(&TESTNET_PARAMS), (3_000, 6_000));
     }
 
     #[test]

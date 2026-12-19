@@ -2585,6 +2585,23 @@ async fn second_suspension_keeps_the_first_window_past_the_gate() {
     assert!(!vp.is_producer_suspended(&id, second, true));
 }
 
+/// A suspension covers the length its network sets, up to its deadline.
+#[tokio::test]
+async fn a_suspension_lasts_what_its_network_sets() {
+    use keryx_consensus_core::config::params::{SIMNET_PARAMS, TESTNET_PARAMS};
+
+    let id = Hash::from_bytes([7; 32]);
+    for length in [TESTNET_PARAMS.service_suspension_daa, SIMNET_PARAMS.service_suspension_daa] {
+        let config = ConfigBuilder::new(SIMNET_PARAMS).edit_consensus_params(|p| p.service_suspension_daa = length).build();
+        let tc = TestConsensus::new(&config);
+        let vp = tc.virtual_processor().clone();
+        let until = 2_000_000;
+        vp.service_suspended.write().insert(id, vec![until]);
+        let covered = [until - length - 1, until - length, until - 1, until].map(|daa| vp.is_producer_suspended(&id, daa, true));
+        assert_eq!(covered, [false, true, true, false], "{length}");
+    }
+}
+
 /// A node catching up in one batch across a suspension's start reaches the verdicts of the node
 /// that mined the chain block by block.
 #[tokio::test]

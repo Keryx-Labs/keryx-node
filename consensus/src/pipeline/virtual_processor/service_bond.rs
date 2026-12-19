@@ -14,7 +14,7 @@ use keryx_consensus_core::collateral::{
     FoldOutcome, PrivateCohortSeed, RewardEntry, ServiceLedger,
     ProductionIndexSnapshot, ServiceLedgerSnapshot,
     ServiceMiss, ServicePenalty, ServiceProvider, ServiceProvidersSnapshot, ServiceReward, ServiceStrikesSnapshot, StrikeEntry,
-    MAX_SERVICE_PROVIDERS_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA_V2, SERVICE_SUSPENSION_DAA,
+    MAX_SERVICE_PROVIDERS_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA_V2,
     PromptPartEvent, RequestPrompt, TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature,
 };
 use keryx_consensus_core::config::params::{Lineup, POM_TIERS_H6, POM_TIERS_H14, lineup_tier_replaced, service_tiers, trace_rules};
@@ -529,7 +529,7 @@ impl VirtualStateProcessor {
             .iter()
             .filter_map(|(m, deadlines)| {
                 let considered = if every_window { &deadlines[..] } else { &deadlines[deadlines.len().saturating_sub(1)..] };
-                considered.iter().rev().find(|&&until| suspension_covers(until, virtual_daa_score)).map(|&until| (*m, until))
+                considered.iter().rev().find(|&&until| suspension_covers(until, self.service_suspension_daa, virtual_daa_score)).map(|&until| (*m, until))
             })
             .collect();
         snapshot.suspended.sort_unstable();
@@ -813,6 +813,7 @@ impl VirtualStateProcessor {
         ledger.set_h18_activation(self.h18_activation.daa_score());
         ledger.set_h19_activation(self.h19_activation.daa_score());
         ledger.set_burnable_window(self.service_burnable_window_daa);
+        ledger.set_strike_interval(self.service_strike_interval_daa);
         let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, responses } = self
             .service_events_of_chain_block(
                 hash,
@@ -1320,9 +1321,9 @@ impl VirtualStateProcessor {
                     // A third strike, now reorg-immune, suspends the miner's production. The
                     // deadline is derived from the miss's own daa (deterministic), and the full
                     // window bites from finalization:
-                    // [daa + finality, daa + finality + SERVICE_SUSPENSION_DAA].
+                    // [daa + finality, daa + finality + service_suspension_daa].
                     if miss.penalty == ServicePenalty::Suspend {
-                        let until = daa + self.finality_depth + SERVICE_SUSPENSION_DAA;
+                        let until = daa + self.finality_depth + self.service_suspension_daa;
                         record_suspension(&mut self.service_suspended.write(), miss.strike_id, until);
                         info!("service-bond: SUSPENSION FINAL for miner {} until daa {} (miss daa {})", miss.miner, until, daa);
                     }
@@ -1718,7 +1719,7 @@ impl VirtualStateProcessor {
             // An executed suspension logs `{0, daa}` with `last_daa` equal to its own event daa;
             // a served reset carries a strictly older (or zero) preserved daa.
             if record.count == 0 && record.last_daa == event_daa {
-                record_suspension(&mut suspended, miner, record.last_daa + self.finality_depth + SERVICE_SUSPENSION_DAA);
+                record_suspension(&mut suspended, miner, record.last_daa + self.finality_depth + self.service_suspension_daa);
             }
         }
         drop(suspended);
@@ -1858,16 +1859,16 @@ impl VirtualStateProcessor {
         let suspended = self.service_suspended.read();
         let Some(deadlines) = suspended.get(producer) else { return false };
         if every_window {
-            deadlines.iter().any(|&until| suspension_covers(until, daa_score))
+            deadlines.iter().any(|&until| suspension_covers(until, self.service_suspension_daa, daa_score))
         } else {
-            deadlines.last().is_some_and(|&until| suspension_covers(until, daa_score))
+            deadlines.last().is_some_and(|&until| suspension_covers(until, self.service_suspension_daa, daa_score))
         }
     }
 }
 
-/// Whether the suspension ending at `until` is in force at `daa_score`.
-fn suspension_covers(until: u64, daa_score: u64) -> bool {
-    until.saturating_sub(SERVICE_SUSPENSION_DAA) <= daa_score && daa_score < until
+/// Whether the suspension of `length` daa ending at `until` is in force at `daa_score`.
+fn suspension_covers(until: u64, length: u64, daa_score: u64) -> bool {
+    until.saturating_sub(length) <= daa_score && daa_score < until
 }
 
 /// Adds a suspension deadline for `miner`, keeping the deadlines ascending and unique.

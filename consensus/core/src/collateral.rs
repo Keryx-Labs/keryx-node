@@ -1646,6 +1646,8 @@ pub struct ServiceLedger {
     lineup_gates: LineupGates,
     /// Burnable window override (test networks); `None` = `SERVICE_BURNABLE_WINDOW_DAA`.
     burnable_window_daa: Option<u64>,
+    /// Strike interval override (test networks); `None` = `SERVICE_STRIKE_INTERVAL_DAA`.
+    strike_interval_daa: Option<u64>,
     /// Activation daa of vault reward routing (requests accepted at or after it mint their
     /// reward to the first accepted responder); `None` = not armed. Configuration, like above.
     reward_routing_daa: Option<u64>,
@@ -2427,7 +2429,8 @@ impl ServiceLedger {
 
     /// Whether a strike on `miner` at `daa` falls inside the interval of its last strike.
     fn within_strike_interval(&self, miner: &Hash, daa: u64) -> bool {
-        self.strike_state(miner).is_some_and(|e| e.last_daa > 0 && daa < e.last_daa + SERVICE_STRIKE_INTERVAL_DAA)
+        let interval = self.strike_interval_daa.unwrap_or(SERVICE_STRIKE_INTERVAL_DAA);
+        self.strike_state(miner).is_some_and(|e| e.last_daa > 0 && daa < e.last_daa + interval)
     }
 
     /// Takes `identity` out of every other judgement of `request_hash`: its trace audits and its
@@ -2956,6 +2959,11 @@ impl ServiceLedger {
     /// Installs the network's burnable window.
     pub fn set_burnable_window(&mut self, daa: u64) {
         self.burnable_window_daa = Some(daa);
+    }
+
+    /// Installs the network's minimum daa between two strikes.
+    pub fn set_strike_interval(&mut self, daa: u64) {
+        self.strike_interval_daa = Some(daa);
     }
 
     /// Installs the reward-routing activation daa.
@@ -5461,6 +5469,33 @@ mod tests {
         ledger.on_chain_block(102, &[(r1, 0, 256)], &[], &[], |_| true, cohort_of(&set));
         let misses = ledger.on_chain_block(102 + w, &[], &[], &[], |_| true, cohort_of(&set)).misses;
         assert_eq!(misses.len(), 1, "the original window must still expire");
+    }
+
+    #[test]
+    fn a_shorter_strike_interval_only_changes_the_pace() {
+        let m = Hash::from_bytes([1u8; 32]);
+        let w = service_window_daa(0, 256);
+        // Strikes of a miner silent on a request every `step` daa, with the interval `interval`.
+        let strikes = |interval: Option<u64>, step: u64| {
+            let mut ledger = ServiceLedger::default();
+            if let Some(i) = interval {
+                ledger.set_strike_interval(i);
+            }
+            let mut seen = Vec::new();
+            for n in 0..3u64 {
+                let at = 100 + n * step;
+                ledger.on_chain_block(at, &[(([n as u8 + 1; 32]), 0, 256)], &[], &[], |_| true, cohort_of(&[m]));
+                ledger.on_chain_block(at + 1, &[], &[], &[], |_| true, cohort_of(&[m]));
+                let misses = ledger.on_chain_block(at + 2 + w, &[], &[], &[], |_| true, cohort_of(&[m])).misses;
+                seen.extend(misses.iter().filter(|x| x.penalty != ServicePenalty::None).map(|x| (x.consecutive_misses, x.penalty)));
+            }
+            seen
+        };
+        let full = vec![(1, ServicePenalty::BurnClaims(STRIKE_1_BURN_CLAIMS)), (2, ServicePenalty::SlashAllPending), (3, ServicePenalty::Suspend)];
+        assert_eq!(strikes(Some(3_000), 3_000), full);
+        assert_eq!(strikes(Some(3_000), 2_999), vec![full[0], full[1]], "the second miss falls inside the interval");
+        assert_eq!(strikes(None, 3_000), vec![full[0]]);
+        assert_eq!(strikes(None, SERVICE_STRIKE_INTERVAL_DAA), full);
     }
 
     #[test]
