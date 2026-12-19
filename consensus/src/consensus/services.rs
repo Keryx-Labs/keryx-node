@@ -140,6 +140,7 @@ impl ConsensusServices {
             params.bps_history().after(),
             params.pom_v3_activation,
             params.toccata_activation,
+            params.h19_activation,
         );
 
         let mass_calculator =

@@ -18,7 +18,7 @@ use keryx_consensus_core::collateral::{
     PromptPartEvent, RequestPrompt, TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature,
 };
 use keryx_consensus_core::config::params::{Lineup, POM_TIERS_H6, POM_TIERS_H14, lineup_tier_replaced, service_tiers, trace_rules};
-use keryx_consensus_core::tx::{ScriptPublicKey, Transaction, TransactionOutpoint};
+use keryx_consensus_core::tx::{ScriptPublicKey, Transaction, TransactionOutpoint, TransactionOutput};
 use keryx_consensus_core::utxo::utxo_collection::UtxoCollection;
 use keryx_consensus_core::ChainPath;
 use keryx_consensus_core::blockhash::BlockHashExtensions;
@@ -38,6 +38,25 @@ fn csv_escrow_pubkey(script: &[u8]) -> Option<[u8; 32]> {
     }
     let seq_len = script[0] as usize;
     script[seq_len + 3..seq_len + 35].try_into().ok()
+}
+
+/// For each `(payout script, escrow key)` of the paid blues of a coinbase, in order, the output
+/// locking its escrow. `paid_first` requires the payout of the same blue right before it: a blue
+/// whose escrow cut burned has neither output.
+fn pair_escrow_outputs(outputs: &[TransactionOutput], blues: &[(ScriptPublicKey, [u8; 32])], paid_first: bool) -> Vec<Option<usize>> {
+    let mut cursor = 0usize;
+    blues
+        .iter()
+        .map(|(payout, key)| {
+            let found = (cursor..outputs.len()).find(|&i| {
+                outputs[i].value > 0
+                    && csv_escrow_pubkey(outputs[i].script_public_key.script()) == Some(*key)
+                    && (!paid_first || i > 0 && outputs[i - 1].script_public_key == *payout)
+            })?;
+            cursor = found + 1;
+            Some(found)
+        })
+        .collect()
 }
 
 /// The authenticated responder key of a V2 response: its escrow pubkey, iff the schnorr
@@ -755,13 +774,12 @@ impl VirtualStateProcessor {
         let txs = self.block_transactions_store.get(hash).unwrap();
         let coinbase = &txs[0];
         let coinbase_id = coinbase.id();
-        let mut claims = Vec::new();
+        let mut blues = Vec::new();
         // Walk the coinbase outputs in lockstep with the paid blues, matching each blue to the CSV
         // output locking its own announced escrow key. Keying on that key rather than on the
         // position after the miner payout keeps the pairing exact when the payout output is absent
         // (a suspended producer's burned cut emits none). The cursor keeps two blues of the same
         // miner in chain order.
-        let mut cursor = 0usize;
         for blue in ghostdag_data.mergeset_blues.iter().filter(|b| !non_daa.contains(b)) {
             let blue_txs = self.block_transactions_store.get(*blue).unwrap();
             let blue_coinbase = self.coinbase_manager.deserialize_coinbase_payload(&blue_txs[0].payload).unwrap();
@@ -772,22 +790,22 @@ impl VirtualStateProcessor {
             else {
                 continue;
             };
-            let Some(escrow_idx) = (cursor..coinbase.outputs.len()).find(|&i| {
-                coinbase.outputs[i].value > 0 && csv_escrow_pubkey(coinbase.outputs[i].script_public_key.script()) == Some(pubkey)
-            }) else {
-                continue;
-            };
-            cursor = escrow_idx + 1;
-            claims.push((
-                miner_key(&blue_coinbase.miner_data.script_public_key),
-                EscrowClaim {
-                    outpoint: TransactionOutpoint::new(coinbase_id, escrow_idx as u32),
-                    value: coinbase.outputs[escrow_idx].value,
-                    daa,
-                },
-            ));
+            blues.push((blue_coinbase.miner_data.script_public_key, pubkey));
         }
-        claims
+        let paired = pair_escrow_outputs(&coinbase.outputs, &blues, self.h19_activation.is_active(daa));
+        blues
+            .iter()
+            .zip(paired)
+            .filter_map(|((payout, _), index)| {
+                let index = index?;
+                let claim = EscrowClaim {
+                    outpoint: TransactionOutpoint::new(coinbase_id, index as u32),
+                    value: coinbase.outputs[index].value,
+                    daa,
+                };
+                Some((miner_key(payout), claim))
+            })
+            .collect()
     }
 
     /// Folds one committed chain block into `ledger` and returns its outcome. No-op before
@@ -2009,6 +2027,35 @@ mod tests {
         let mut stolen = signed_response(&seckey, false);
         stolen.responder.as_mut().unwrap().escrow_pubkey = [0x55u8; 32];
         assert_eq!(verified_responder(&stolen), None);
+    }
+
+    /// Two producers sharing an escrow key: when the escrow of the first one burned, the second keeps
+    /// the claim on his own output.
+    #[test]
+    fn a_burned_escrow_is_not_paired_with_the_next_one() {
+        let csv = |key: u8| {
+            let mut s = vec![3u8, 1, 2, 3, keryx_txscript::opcodes::codes::OpCheckSequenceVerify, keryx_txscript::opcodes::codes::OpData32];
+            s.extend_from_slice(&[key; 32]);
+            s.push(keryx_txscript::opcodes::codes::OpCheckSig);
+            ScriptPublicKey::from_vec(0, s)
+        };
+        let payout = |b: u8| ScriptPublicKey::from_vec(0, vec![b]);
+        let out = |spk: ScriptPublicKey| TransactionOutput::new(5, spk);
+        let (x, y, k) = (payout(0xaa), payout(0xbb), [0x11u8; 32]);
+        let blues = [(x.clone(), k), (y.clone(), k)];
+
+        let paid = [out(x.clone()), out(csv(0x11)), out(payout(0xee)), out(y.clone()), out(csv(0x11))];
+        assert_eq!(pair_escrow_outputs(&paid, &blues, true), [Some(1), Some(4)]);
+        assert_eq!(pair_escrow_outputs(&paid, &blues, false), [Some(1), Some(4)]);
+        // x suspended: only y's outputs are left.
+        let burned = [out(y.clone()), out(csv(0x11)), out(payout(0xee))];
+        assert_eq!(pair_escrow_outputs(&burned, &blues, true), [None, Some(1)]);
+        assert_eq!(pair_escrow_outputs(&burned, &blues, false), [Some(1), None]);
+        // y suspended, then both.
+        assert_eq!(pair_escrow_outputs(&[out(x.clone()), out(csv(0x11)), out(payout(0xee))], &blues, true), [Some(1), None]);
+        assert_eq!(pair_escrow_outputs(&[out(payout(0xee))], &blues, true), [None, None]);
+        // One producer on two tiers, the first block suspended: his one output is claimed once.
+        assert_eq!(pair_escrow_outputs(&[out(x.clone()), out(csv(0x11))], &[(x.clone(), k), (x, k)], true), [Some(1), None]);
     }
 
     #[test]

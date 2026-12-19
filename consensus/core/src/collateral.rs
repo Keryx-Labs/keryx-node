@@ -1184,7 +1184,8 @@ pub enum ServicePenalty {
     /// Burn the miner's entire still-locked pending escrow.
     SlashAllPending,
     /// Suspend the miner: his miner cut is burned (blocks stay valid and merged, he is paid
-    /// nothing) for [`SERVICE_SUSPENSION_DAA`] once the suspension is finality-deep. Also drains
+    /// nothing, and from H19 his escrow cut burns too) for [`SERVICE_SUSPENSION_DAA`] once the
+    /// suspension is finality-deep. Also drains
     /// any escrow re-accumulated past the drain.
     Suspend,
 }

@@ -294,6 +294,8 @@ pub struct CoinbaseManager {
     /// runs once per (payout SPK, escrow key, sig) triple. Shared across manager clones.
     delegation_cache: std::sync::Arc<parking_lot::RwLock<std::collections::HashMap<keryx_hashes::Hash, bool>>>,
     toccata_activation: ForkActivation,
+    /// From this gate the escrow cut of a suspended producer is burned with his miner cut.
+    h19_activation: ForkActivation,
 }
 
 /// Struct used to streamline payload parsing
@@ -323,6 +325,7 @@ impl CoinbaseManager {
         bps: u64,
         pom_v3_activation: ForkActivation,
         toccata_activation: ForkActivation,
+        h19_activation: ForkActivation,
     ) -> Self {
         let emission_schedule = build_emission_schedule(bps);
         let tail_emission_per_block = KRX_TAIL_EMISSION_PER_SECOND.div_ceil(bps);
@@ -348,6 +351,7 @@ impl CoinbaseManager {
             pom_v3_activation,
             delegation_cache: Default::default(),
             toccata_activation,
+            h19_activation,
         }
     }
 
@@ -441,9 +445,10 @@ impl CoinbaseManager {
                 // own activation. Integer divisions are applied in a fixed order for determinism.
                 let tier_bps = tier_bps_by_block.get(blue).copied().unwrap_or(TIER_REWARD_BPS_DIVISOR);
                 let ratio_bps = ratio_bps_by_block.get(blue).copied().unwrap_or(RATIO_REWARD_BPS_DIVISOR);
-                // A suspended producer earns nothing: his whole miner cut is burned. The escrow and
-                // R&D cuts keep their full-subsidy base, so the total block reward is unchanged.
-                let miner_paid = if suspended_blues.contains(blue) {
+                // A suspended producer earns nothing: his whole miner cut is burned, and from H19 his
+                // escrow cut too. The total block reward is unchanged.
+                let suspended = suspended_blues.contains(blue);
+                let miner_paid = if suspended {
                     reward_burn_total += miner_subsidy;
                     0
                 } else if let Some(fold) = &reserve {
@@ -463,7 +468,9 @@ impl CoinbaseManager {
                 if miner_paid > 0 {
                     outputs.push(TransactionOutput::new(miner_paid, reward_data.script_public_key.clone()));
                 }
-                if escrow_cut > 0 {
+                if suspended && self.h19_activation.is_active(daa_score) {
+                    reward_burn_total += escrow_cut;
+                } else if escrow_cut > 0 {
                     let escrow_spk = reward_data
                         .escrow_script_public_key
                         .clone()
@@ -801,6 +808,7 @@ mod tests {
             params.bps_history().after(),
             params.pom_v3_activation,
             params.toccata_activation,
+            params.h19_activation,
         )
     }
 
@@ -1135,6 +1143,61 @@ mod tests {
         assert_eq!(total, 2 * subsidy, "suspension must not change the total block reward");
     }
 
+    /// From H19 the escrow cut of a suspended producer is burned too: his blocks leave him no output,
+    /// the other producers keep both cuts, and the total and the tier reserve do not move.
+    #[test]
+    fn suspended_producer_escrow_burned_from_h19() {
+        let mut params = MAINNET_PARAMS;
+        params.h19_activation = ForkActivation::new(1_000);
+        let cbm = create_manager(&params);
+        let subsidy = 1_000_000_000u64;
+        let (h_a, h_b): (Hash, Hash) = (1.into(), 2.into());
+        let [spk_a, spk_b, escrow_a, escrow_b] = [0xaa, 0xbb, 0xa1, 0xb1].map(|b| ScriptPublicKey::from_vec(0, vec![b]));
+        let mut mergeset_rewards = BlockHashMap::new();
+        mergeset_rewards.insert(h_a, BlockRewardData::new_with_escrow(subsidy, 7, spk_a.clone(), Some(escrow_a.clone())));
+        mergeset_rewards.insert(h_b, BlockRewardData::new_with_escrow(subsidy, 0, spk_b.clone(), Some(escrow_b.clone())));
+        let ghostdag = ghostdag_with_blues(vec![h_a, h_b]);
+        let none = BlockHashSet::new();
+        let suspended: BlockHashSet = [h_a].into_iter().collect();
+        let escrow = subsidy * ESCROW_RATE_BPS / ESCROW_RATE_BPS_DIVISOR;
+        let reserve = TierReserve::default();
+
+        let coinbase = |daa: u64, suspended: &BlockHashSet, reserve: Option<TierReserve>| {
+            let miner_data = MinerData::new(ScriptPublicKey::from_vec(0, vec![0xcc]), vec![]);
+            cbm.expected_coinbase_transaction(
+                daa,
+                miner_data,
+                &ghostdag,
+                &mergeset_rewards,
+                &none,
+                &BlockHashMap::new(),
+                &BlockHashMap::new(),
+                reserve,
+                suspended,
+                &[],
+            )
+            .unwrap()
+            .tx
+        };
+        let value_of = |tx: &Transaction, spk: &ScriptPublicKey| tx.outputs.iter().find(|o| &o.script_public_key == spk).map(|o| o.value);
+        let total = |tx: &Transaction| tx.outputs.iter().map(|o| o.value).sum::<u64>();
+
+        for with_reserve in [None, Some(reserve)] {
+            let before = coinbase(999, &suspended, with_reserve);
+            let after = coinbase(1_000, &suspended, with_reserve);
+            let free = coinbase(1_000, &none, with_reserve);
+            assert_eq!((value_of(&before, &spk_a), value_of(&before, &escrow_a)), (None, Some(escrow)));
+            assert_eq!((value_of(&after, &spk_a), value_of(&after, &escrow_a)), (None, None));
+            assert_eq!(value_of(&free, &escrow_a), Some(escrow));
+            assert!(value_of(&after, &spk_b).is_some());
+            assert_eq!(value_of(&after, &escrow_b), Some(escrow));
+            assert_eq!([total(&before), total(&after), total(&free)], [2 * subsidy + 7; 3]);
+            assert!(after.outputs.iter().all(|o| o.value > 0));
+            let implied = cbm.tier_reserve_implied(reserve.reserve, &after, &ghostdag, &mergeset_rewards, &none, &[]);
+            assert_eq!(implied, Some(reserve.reserve));
+        }
+    }
+
     /// Empty tier map (the pre-`pom_activation` state) is a no-op: the miner cut is paid in full,
     /// the total is unchanged, and no extra burn output is appended.
     #[test]
@@ -1387,6 +1450,7 @@ mod tests {
             MAINNET_PARAMS.bps_history().after(),
             ForkActivation::never(),
             ForkActivation::new(100),
+            ForkActivation::never(),
         );
         let version = |daa_score| {
             cbm.expected_coinbase_transaction(
@@ -1440,6 +1504,7 @@ mod tests {
                 MAINNET_PARAMS.pre_deflationary_phase_base_subsidy,
                 MAINNET_PARAMS.bps_history().after(),
                 gate,
+                ForkActivation::never(),
                 ForkActivation::never(),
             );
             let mut mergeset_rewards = BlockHashMap::new();
