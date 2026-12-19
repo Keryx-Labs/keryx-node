@@ -8302,8 +8302,8 @@ mod tests {
 
         #[test]
         fn the_answer_cap_follows_the_tier_from_h19() {
-            use crate::config::params::{DEEPSEEK_V4_1_FLASH_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID};
-            for (model, cap) in [(INKLING_2_MINI_Q6_MODEL_ID, 16_384), (QWEN4_35B_A3B_MODEL_ID, 32_768), (DEEPSEEK_V4_1_FLASH_MODEL_ID, 32_768), ([0xEE; 32], 4_096)] {
+            use crate::config::params::{DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID};
+            for (model, cap) in [(INKLING_2_MINI_Q6_MODEL_ID, 16_384), (QWEN4_35B_A3B_MODEL_ID, 32_768), (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 32_768), ([0xEE; 32], 4_096)] {
                 assert_eq!(model_max_tokens_cap(&model, Lineup::H19), cap);
                 assert_eq!(model_max_tokens_cap(&model, Lineup::H18), 4_096);
             }

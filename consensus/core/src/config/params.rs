@@ -509,6 +509,16 @@ pub const QWEN4_35B_A3B_MODEL_ID: [u8; 32] = [
     0x19, 0x63, 0xc3, 0x94, 0x89, 0x6d, 0xef, 0x2d,
 ];
 
+/// DeepSeek-V4.1-Flash-1214 Uncensored IQ2_XXS (AtomicChat GSQ-RCO), hyper-connection mixes, compressor and
+/// indexer requantized to Q8_0, routers in BF16; the Engram tables are a separate file committed by the
+/// manifest. H19 tier 8 (IPFS QmdyYiaRf9zpNpFVAegYoMrbM5u9ADxDjJRveMNw1fsbo4).
+pub const DEEPSEEK_V4_1_FLASH_1214_MODEL_ID: [u8; 32] = [
+    0xe8, 0x53, 0x04, 0xce, 0xd8, 0xa8, 0x6a, 0x04,
+    0x99, 0x89, 0x92, 0x2a, 0xd4, 0x9b, 0x0a, 0xd2,
+    0xdd, 0xd5, 0x52, 0x29, 0x16, 0x60, 0xaf, 0x67,
+    0x35, 0xc0, 0x2b, 0xe3, 0x73, 0x20, 0x1d, 0x67,
+];
+
 /// Price of a request from `h19_activation`, in units of 1e-8 USD per 1 000 prompt tokens. Read in
 /// sompi it is the price at 1 USD per KRX. A requested answer token costs
 /// [`INFERENCE_ANSWER_PRICE_FACTOR_H19`] prompt tokens.
@@ -521,7 +531,7 @@ pub const INFERENCE_PRICES_H19: &[([u8; 32], u64)] = &[
     (QWEN4_35B_A3B_MODEL_ID,     1_700),
     (LING_3_2_AIR_MODEL_ID,      1_900),
     (GLM_5_3_FLASH_MODEL_ID,     2_200),
-    (DEEPSEEK_V4_1_FLASH_MODEL_ID, 2_500),
+    (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 2_500),
 ];
 
 /// Prompt tokens a request pays for, at least.
@@ -941,7 +951,14 @@ pub const POM_TIERS_H19: &[crate::pom::PomTier] = &[
     },
     POM_TIERS_H18[5],
     POM_TIERS_H18[6],
-    POM_TIERS_H18[7],
+    crate::pom::PomTier {
+        model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        root: [
+            0xa3, 0xa7, 0x08, 0x43, 0x3d, 0x6d, 0x22, 0x8e, 0xec, 0x18, 0xb6, 0xec, 0x4b, 0xe9, 0xbb, 0x3c,
+            0x87, 0xd4, 0xac, 0x6c, 0x17, 0xcd, 0xb1, 0x7d, 0x2a, 0xe1, 0xb4, 0xec, 0xa0, 0x1c, 0x10, 0x9f,
+        ],
+        chunks: 4_314_362_864,
+    },
 ];
 
 /// Context pad tiles of each `POM_TIERS_H19` tier.
@@ -2303,6 +2320,65 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                 n_sel: 11,
                 n_comp: 0,
                 n_engram: 1,
+            },
+            decision: None,
+        },
+    ),
+    (
+        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        TraceTierH18 {
+            prefix_manifest: TraceManifest {
+                m_t: [
+                    0x8b, 0x68, 0x59, 0x90, 0x76, 0x8b, 0x9c, 0x03, 0x85, 0x9c, 0xa0, 0x92, 0x5d, 0xe7, 0xf4, 0xc9,
+                    0x37, 0x21, 0x02, 0xaa, 0xf3, 0xfb, 0x41, 0x9e, 0x7e, 0x64, 0x54, 0x07, 0x56, 0xc0, 0x5e, 0x34,
+                ],
+                n_entries: 548,
+                n_products: 546,
+            },
+            // attention is active wherever this lineup is: the chain fields hold the attention manifest
+            chain: TraceChain {
+                manifest: TraceManifest {
+                    m_t: [
+                        0x1e, 0x4a, 0xec, 0x54, 0x9e, 0xd8, 0x3f, 0xcc, 0x3a, 0x20, 0x16, 0xfd, 0x8e, 0x8a, 0x02, 0xbd,
+                        0xcc, 0xa8, 0xa0, 0x43, 0xd3, 0x77, 0x37, 0xcf, 0x05, 0xa2, 0xb4, 0xca, 0xba, 0xe7, 0x4a, 0xa1,
+                    ],
+                    n_entries: 962,
+                    n_products: 546,
+                },
+                ctx: keryx_verifiable_inference::chain::ChainCtx {
+                    output_role_feed: false, recur_out_f16: true,
+                    n_layers: 40,
+                    layer_base: 832,
+                    embd_entry: 546,
+                    eps: 9.999999682655225e-21,
+                    embd_scale: 1.0,
+                    trim_last: false,
+                    n_used: 6,
+                    n_attn: 0,
+                    n_recur: 0,
+                    seq_heads: 0,
+                    n_sel: 0,
+                    n_comp: 0,
+                    n_engram: 0,
+                    n_moe_out: 0,
+                },
+                prefix: DEEPSEEK41_PREFIX,
+            },
+            attn: TraceNext {
+                manifest: TraceManifest {
+                    m_t: [
+                        0x1e, 0x4a, 0xec, 0x54, 0x9e, 0xd8, 0x3f, 0xcc, 0x3a, 0x20, 0x16, 0xfd, 0x8e, 0x8a, 0x02, 0xbd,
+                        0xcc, 0xa8, 0xa0, 0x43, 0xd3, 0x77, 0x37, 0xcf, 0x05, 0xa2, 0xb4, 0xca, 0xba, 0xe7, 0x4a, 0xa1,
+                    ],
+                    n_entries: 962,
+                    n_products: 546,
+                },
+                n_attn: 40,
+                n_recur: 0,
+                seq_heads: 1,
+                n_sel: 9,
+                n_comp: 4,
+                n_engram: 2,
             },
             decision: None,
         },
@@ -4674,6 +4750,20 @@ mod pad_table_tests {
     }
 
     #[test]
+    fn h19_tier_8_traces_deepseek_v4_1_flash_1214() {
+        assert_eq!(POM_TIERS_H19[8].model_id, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
+        let t8 = trace_tier(8, Lineup::H19).unwrap();
+        let attn = trace_rules(8, true, true, true, true, Lineup::H19).unwrap();
+        assert_eq!((attn.ctx.r_t, attn.ctx.n_chunks), (POM_TIERS_H19[8].root, POM_TIERS_H19[8].chunks));
+        assert_eq!(attn.ctx.m_t, t8.attn.manifest.m_t);
+        assert_ne!(attn.ctx.m_t, TRACE_TIERS_H18[7].as_ref().unwrap().attn.manifest.m_t);
+        let ch = attn.chain.unwrap();
+        assert_eq!((ch.n_layers, ch.n_attn, ch.seq_heads, ch.n_sel, ch.n_comp, ch.n_engram), (40, 40, 1, 9, 4, 2));
+        let p = attn.prefix.unwrap();
+        assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table[0], p.table[0xff]), (5, 546, keryx_verifiable_inference::manifest::NONE, 191, 190));
+    }
+
+    #[test]
     fn recurrent_output_f16_slack_is_h18_only() {
         for t in 0..H18_TIER_COUNT as u8 {
             for attn in [true, false] {
@@ -4788,14 +4878,14 @@ mod pad_table_tests {
         assert_eq!(floor(&KEV_4B_MODEL_ID, 1_001), Some((45_045, 5_005)));
         assert_eq!(inference_price_h19(&KEV_4B_MODEL_ID, 0, 1_001, 0, USD), Some((450, 51)));
         // 64 000 tokens on the top tier: 0.0016 USD.
-        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 64_000, 0, USD), Some((144_000, 16_000)));
+        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 0, 64_000, 0, USD), Some((144_000, 16_000)));
         // 1 000 answer tokens cost 6 000 prompt tokens.
-        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 64_000, 1_000, USD), inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 70_000, 0, USD));
-        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 0, 32_768, FLOOR), Some((44_461_800, 4_940_200)));
-        assert_eq!(floor(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 64_000), Some((14_400_000, 1_600_000)));
+        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 0, 64_000, 1_000, USD), inference_price_h19(&DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 0, 70_000, 0, USD));
+        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 0, 0, 32_768, FLOOR), Some((44_461_800, 4_940_200)));
+        assert_eq!(floor(&DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 64_000), Some((14_400_000, 1_600_000)));
         // 0.017 USD per million on the 48 GB tier.
         assert_eq!(inference_price_h19(&QWEN4_35B_A3B_MODEL_ID, 0, 1_000_000, 0, USD), Some((1_530_000, 170_000)));
-        for retired in [QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, INKLING_2_MINI_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID] {
+        for retired in [QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, INKLING_2_MINI_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID] {
             assert_eq!(floor(&retired, 1_000), None);
         }
         // A compressed prompt pays for its tokens, a prompt announced too short for its size.
@@ -4805,7 +4895,7 @@ mod pad_table_tests {
         // Without an announcement it pays for all a responder may read.
         assert_eq!((units(0, 0), units(1_000, 0), units(50_000, 0)), (1_000, 10_000, 65_536));
         // At the rate of 2026-12-19: 4.21 KRX for a 62 500-token prompt on the top tier.
-        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 62_500, 256, KRX_RATE_INITIAL), Some((379_160_526, 42_128_948)));
+        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 0, 62_500, 256, KRX_RATE_INITIAL), Some((379_160_526, 42_128_948)));
     }
 
     #[test]
@@ -4818,7 +4908,7 @@ mod pad_table_tests {
         assert_eq!(models(pom_tiers(Lineup::H19, true, true, true, true, true)), models(POM_TIERS_H19));
         assert_eq!(models(POM_TIERS_H19).into_iter().collect::<std::collections::HashSet<_>>().len(), H19_TIER_COUNT);
         // Tiers 0 and 1 keep their model, the last three move up by one, the others change.
-        for (t, from) in [Some(0), Some(1), None, None, None, None, Some(5), Some(6), Some(7)].into_iter().enumerate() {
+        for (t, from) in [Some(0), Some(1), None, None, None, None, Some(5), Some(6), None].into_iter().enumerate() {
             let t = t as u8;
             assert_eq!(lineup_tier_replaced(t, Lineup::H18, Lineup::H19), from != Some(t));
             assert_eq!(context_floor(t, Lineup::H19), Some(65_536));
