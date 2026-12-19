@@ -963,6 +963,8 @@ async fn daemon_pruning_seqcommit_sync_test() {
         let template = rpc_client1.get_block_template(miner_address.clone(), vec![]).await.unwrap();
         rpc_client1.submit_block(template.block, false).await.unwrap();
         extra_blocks += 1;
+        // The pruning point moves again only once the node has built the proof of its last move.
+        tokio::time::sleep(Duration::from_millis(20)).await;
         dag_info = rpc_client1.get_block_dag_info().await.unwrap();
     }
     if dag_info.pruning_point_hash == SIMNET_GENESIS.hash {
@@ -1177,6 +1179,8 @@ async fn daemon_ibd_smt_state_sync_test() {
         let template = rpc_client1.get_block_template(miner_address.clone(), vec![]).await.unwrap();
         rpc_client1.submit_block(template.block, false).await.unwrap();
         extra_blocks += 1;
+        // The pruning point moves again only once the node has built the proof of its last move.
+        tokio::time::sleep(Duration::from_millis(20)).await;
         dag_info = rpc_client1.get_block_dag_info().await.unwrap();
         pruning_point_blue_score = rpc_client1.get_block(dag_info.pruning_point_hash, false).await.unwrap().header.blue_score;
     }
