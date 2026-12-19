@@ -135,12 +135,12 @@ impl StandingIndex {
             .collect()
     }
 
-    /// Whether the identity is in standing at `pov`: sighted at or before the lagged anchor.
+    /// Whether the identity is in standing at `pov`: sighted at or before the anchor `lag` behind.
     /// Before `service_bond_v2_activation` (`v2` false) a non-zero strike count as of that
     /// anchor also revokes standing; at and after it, standing is probation-only — strikes
     /// already carry their own penalty and no longer demote the reward rate.
-    fn standing(&self, id: &Hash, pov: u64, v2: bool) -> bool {
-        let anchor = pov.saturating_sub(keryx_consensus_core::collateral::SERVICE_STANDING_LAG_DAA);
+    fn standing(&self, id: &Hash, pov: u64, lag: u64, v2: bool) -> bool {
+        let anchor = pov.saturating_sub(lag);
         if self.first_seen.get(id).is_none_or(|&f| f > anchor) {
             return false;
         }
@@ -1011,7 +1011,7 @@ impl VirtualStateProcessor {
     /// strike-free there too before the v2 gate. Pure function of finality-flushed rows plus
     /// the POV daa; identical on every node at every POV.
     pub(super) fn service_standing_at(&self, identity: &Hash, pov_daa: u64) -> bool {
-        self.service_standing.read().standing(identity, pov_daa, self.service_bond_v2_activation.is_active(pov_daa))
+        self.service_standing.read().standing(identity, pov_daa, self.service_standing_lag_daa, self.service_bond_v2_activation.is_active(pov_daa))
     }
 
     /// Highest chain index whose daa is at or below `bound_daa`, searched down to `floor_idx`
@@ -1993,19 +1993,24 @@ mod tests {
         let pov = SERVICE_STANDING_LAG_DAA + 200;
 
         // Pre-gate a strike at the anchor revokes standing; at the gate it no longer does.
-        assert!(!idx.standing(&a, pov, false));
-        assert!(idx.standing(&a, pov, true));
+        assert!(!idx.standing(&a, pov, SERVICE_STANDING_LAG_DAA, false));
+        assert!(idx.standing(&a, pov, SERVICE_STANDING_LAG_DAA, true));
 
         // The sighting probation is era-independent: a young identity has no standing either way.
         let b = Hash::from_bytes([2u8; 32]);
         idx.record_sighting(b, pov - 10);
-        assert!(!idx.standing(&b, pov, false));
-        assert!(!idx.standing(&b, pov, true));
+        assert!(!idx.standing(&b, pov, SERVICE_STANDING_LAG_DAA, false));
+        assert!(!idx.standing(&b, pov, SERVICE_STANDING_LAG_DAA, true));
 
         // A served reset (count 0) at the anchor restores standing in both eras.
         idx.record_strike(a, 150, 0, 100);
-        assert!(idx.standing(&a, pov, false));
-        assert!(idx.standing(&a, pov, true));
+        assert!(idx.standing(&a, pov, SERVICE_STANDING_LAG_DAA, false));
+        assert!(idx.standing(&a, pov, SERVICE_STANDING_LAG_DAA, true));
+
+        // The probation lasts exactly the lag.
+        let seen = pov - 10;
+        assert!(!idx.standing(&b, seen + 8_999, 9_000, true));
+        assert!(idx.standing(&b, seen + 9_000, 9_000, true));
     }
 
     #[test]

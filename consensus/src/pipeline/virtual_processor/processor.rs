@@ -193,6 +193,7 @@ pub struct VirtualStateProcessor {
     pub(super) service_burnable_window_daa: u64,
     pub(super) service_strike_interval_daa: u64,
     pub(super) service_suspension_daa: u64,
+    pub(super) service_standing_lag_daa: u64,
     /// Finality-flushed reward wins by event daa — the coinbase mint expectation source.
     #[allow(clippy::type_complexity)]
     pub(super) service_reward_recent: parking_lot::RwLock<
@@ -492,6 +493,7 @@ impl VirtualStateProcessor {
             service_burnable_window_daa: params.service_burnable_window_daa,
             service_strike_interval_daa: params.service_strike_interval_daa,
             service_suspension_daa: params.service_suspension_daa,
+            service_standing_lag_daa: params.service_standing_lag_daa,
             service_reward_recent: Default::default(),
             reward_routing_activation: params.reward_routing_activation,
             private_inference_activation: params.private_inference_activation,

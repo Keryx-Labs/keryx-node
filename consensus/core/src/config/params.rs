@@ -3039,6 +3039,7 @@ pub struct OverrideParams {
     pub service_burnable_window_daa: Option<u64>,
     pub service_strike_interval_daa: Option<u64>,
     pub service_suspension_daa: Option<u64>,
+    pub service_standing_lag_daa: Option<u64>,
     pub ratio_reward_window: Option<u64>,
     pub ratio_reward_window_daa: Option<u64>,
 
@@ -3082,6 +3083,7 @@ impl From<Params> for OverrideParams {
             service_burnable_window_daa: Some(p.service_burnable_window_daa),
             service_strike_interval_daa: Some(p.service_strike_interval_daa),
             service_suspension_daa: Some(p.service_suspension_daa),
+            service_standing_lag_daa: Some(p.service_standing_lag_daa),
             ratio_reward_window: Some(p.ratio_reward_window),
             ratio_reward_window_daa: Some(p.ratio_reward_window_daa),
             toccata_activation: Some(p.toccata_activation),
@@ -3458,6 +3460,9 @@ pub struct Params {
     pub service_strike_interval_daa: u64,
     /// DAA a suspension lasts (`collateral::SERVICE_SUSPENSION_DAA` on mainnet).
     pub service_suspension_daa: u64,
+    /// DAA an identity must have been sighted for to earn its tier rate (`collateral::SERVICE_STANDING_LAG_DAA`
+    /// on mainnet). Must exceed the finality depth by more than one virtual resolution.
+    pub service_standing_lag_daa: u64,
 
     /// Chain-anchor checkpoint `(hash, daa_score)` — local peering policy, see `CHAIN_ANCHOR_HASH`.
     /// `None` disables enforcement (all nets but mainnet).
@@ -3825,6 +3830,7 @@ impl Params {
             service_burnable_window_daa: overrides.service_burnable_window_daa.unwrap_or(self.service_burnable_window_daa),
             service_strike_interval_daa: overrides.service_strike_interval_daa.unwrap_or(self.service_strike_interval_daa),
             service_suspension_daa: overrides.service_suspension_daa.unwrap_or(self.service_suspension_daa),
+            service_standing_lag_daa: overrides.service_standing_lag_daa.unwrap_or(self.service_standing_lag_daa),
 
             chain_anchor: self.chain_anchor,
             service_state_checkpoint: self.service_state_checkpoint,
@@ -4071,6 +4077,7 @@ pub const MAINNET_PARAMS: Params = Params {
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
     service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
+    service_standing_lag_daa: crate::collateral::SERVICE_STANDING_LAG_DAA,
     chain_anchor: Some((CHAIN_ANCHOR_HASH, CHAIN_ANCHOR_DAA)),
     service_state_checkpoint: Some((SERVICE_STATE_CHECKPOINT_DAA, SERVICE_STATE_CHECKPOINT)),
     ratio_reward_window: RATIO_REWARD_WINDOW,
@@ -4237,6 +4244,7 @@ pub const TESTNET_PARAMS: Params = Params {
     service_burnable_window_daa: 6_000,
     service_strike_interval_daa: 3_000,
     service_suspension_daa: 6_000,
+    service_standing_lag_daa: 9_000,
     chain_anchor: None,
     service_state_checkpoint: None,
     // Testnet override: shrink the production window to ~100 s (1_000 blocks @ 10 BPS) instead of
@@ -4367,6 +4375,7 @@ pub const SIMNET_PARAMS: Params = Params {
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
     service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
+    service_standing_lag_daa: crate::collateral::SERVICE_STANDING_LAG_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
     ratio_reward_window: RATIO_REWARD_WINDOW,
@@ -4491,6 +4500,7 @@ pub const DEVNET_PARAMS: Params = Params {
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
     service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
+    service_standing_lag_daa: crate::collateral::SERVICE_STANDING_LAG_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
     ratio_reward_window: RATIO_REWARD_WINDOW,
@@ -4882,6 +4892,17 @@ mod pad_table_tests {
         let durations = |p: &Params| (p.service_strike_interval_daa, p.service_suspension_daa);
         assert_eq!(durations(&MAINNET_PARAMS), (36_000, 864_000));
         assert_eq!(durations(&TESTNET_PARAMS), (3_000, 6_000));
+    }
+
+    /// Standing reads events up to the lag behind a block: they must be final on every node even when
+    /// the virtual moves by its longest step, an eighth of the finality depth, plus a full mergeset.
+    #[test]
+    fn the_standing_lag_outlasts_finality() {
+        assert_eq!((MAINNET_PARAMS.service_standing_lag_daa, TESTNET_PARAMS.service_standing_lag_daa), (504_000, 9_000));
+        for p in [&MAINNET_PARAMS, &TESTNET_PARAMS] {
+            let step = p.finality_depth() / 8 + p.mergeset_size_limit();
+            assert!(p.service_standing_lag_daa > p.finality_depth() + step, "{}", p.net);
+        }
     }
 
     #[test]
