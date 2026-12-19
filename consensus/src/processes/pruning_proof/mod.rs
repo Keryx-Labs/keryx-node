@@ -19,6 +19,7 @@ use keryx_consensus_core::{
     blockhash::{self, BlockHashExtensions},
     config::params::{ForkActivation, resolve_max_block_level},
     errors::{
+        block::RuleError,
         consensus::{ConsensusError, ConsensusResult},
         pruning::{PruningImportError, PruningImportResult},
     },
@@ -74,6 +75,18 @@ enum ProofInternalError {
 /// Pruning proof manager internal result
 type ProofInternalResult<T> = std::result::Result<T, ProofInternalError>;
 
+const IMPORT_SCORE_LIMIT: u64 = u64::MAX / 2;
+
+fn validate_header_scores(header: &Header) -> Result<(), PruningImportError> {
+    if header.blue_score >= IMPORT_SCORE_LIMIT {
+        return Err(PruningImportError::BlueScoreTooLarge(header.hash, header.blue_score, IMPORT_SCORE_LIMIT));
+    }
+    if header.daa_score >= IMPORT_SCORE_LIMIT {
+        return Err(PruningImportError::DaaScoreTooLarge(header.hash, header.daa_score, IMPORT_SCORE_LIMIT));
+    }
+    Ok(())
+}
+
 struct CachedPruningPointData<T: ?Sized> {
     pruning_point: Hash,
     data: Arc<T>,
@@ -118,6 +131,7 @@ pub struct PruningProofManager {
     anticone_finalization_depth: u64,
     finality_depth: u64,
     ghostdag_k: KType,
+    max_block_parents: u8,
     skip_proof_of_work: bool,
     // Post-PoM blocks carry no valid kHeavyHash PoW (PoM possession replaces it), so the proof's
     // per-level PoW check must skip them — mirror `pre_ghostdag_validation::check_pow_and_calc_block_level`.
@@ -133,6 +147,17 @@ pub struct PruningProofManager {
 }
 
 impl PruningProofManager {
+    fn check_header_direct_parents(&self, header: &Header) -> PruningImportResult<()> {
+        let count = header.direct_parents().len();
+        if count == 0 && header.hash != self.genesis_hash {
+            return Err(PruningImportError::NonGenesisParentlessHeader(header.hash));
+        }
+        if count > self.max_block_parents as usize {
+            return Err(RuleError::TooManyParents(count, self.max_block_parents as usize).into());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<DB>,
@@ -148,6 +173,7 @@ impl PruningProofManager {
         anticone_finalization_depth: u64,
         finality_depth: u64,
         ghostdag_k: KType,
+        max_block_parents: u8,
         skip_proof_of_work: bool,
         pom_activation: ForkActivation,
         pom_level_activation: ForkActivation,
@@ -187,6 +213,7 @@ impl PruningProofManager {
             anticone_finalization_depth,
             finality_depth,
             ghostdag_k,
+            max_block_parents,
             skip_proof_of_work,
             pom_activation,
             pom_level_activation,

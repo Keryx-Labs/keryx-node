@@ -266,6 +266,22 @@ mod tests {
 
     /// A block with no proof stays with no proof, in either format.
     #[test]
+    fn block_body_message_ignores_v0_covenant() {
+        use keryx_consensus_core::{
+            subnets::SubnetworkId,
+            tx::{CovenantBinding, ScriptPublicKey, Transaction, TransactionOutput},
+        };
+
+        let binding = CovenantBinding::new(0, Hash::from_bytes([7; 32]));
+        let output = TransactionOutput::with_covenant(1000, ScriptPublicKey::default(), Some(binding));
+        let tx = Transaction::new(0, vec![], vec![output], 0, SubnetworkId::default(), 0, vec![]);
+        let mut wire: protowire::BlockBodyMessage = (&vec![tx]).into();
+        wire.transactions[0].outputs[0].covenant = Some((&binding).into());
+        let decoded = BlockBody::try_from(wire).unwrap();
+        assert!(decoded[0].outputs[0].covenant.is_none());
+    }
+
+    #[test]
     fn absent_proof_stays_absent() {
         for format in [PomWireFormat::Legacy, PomWireFormat::Deduped] {
             let block = Block::from_precomputed_hash(Hash::from_bytes([3u8; 32]), vec![]);

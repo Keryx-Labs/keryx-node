@@ -195,6 +195,7 @@ impl ConsensusServices {
             params.anticone_finalization_depth(),
             params.finality_depth(),
             params.ghostdag_k(),
+            params.max_block_parents(),
             params.skip_proof_of_work,
             params.pom_activation,
             params.pom_level_activation,

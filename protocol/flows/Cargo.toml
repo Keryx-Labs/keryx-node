@@ -16,7 +16,7 @@ keryx-consensus-core.workspace = true
 keryx-consensus-notify.workspace = true
 keryx-p2p-lib.workspace = true
 keryx-p2p-mining.workspace = true
-keryx-utils = { workspace = true, features = ["fd_budget"]}
+keryx-utils = { workspace = true, features = ["fd_budget", "mem_size"]}
 keryx-utils-tower.workspace = true
 keryx-hashes.workspace = true
 keryx-muhash.workspace = true
