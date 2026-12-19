@@ -2063,8 +2063,8 @@ async fn a_tiny_inference_reward_fits_a_block_from_h19_test() {
     use keryx_inference::{AiRequestPayload, INFERENCE_VAULT_SCRIPT};
     init_allocator_with_default_settings();
     const ACTIVATION_DAA_SCORE: u64 = 8;
-    const REWARD: u64 = 45_000;
-    const FEE: u64 = 5_000;
+    use keryx_consensus_core::config::params::{KEV_4B_MODEL_ID, KRX_RATE_INITIAL, inference_price_h19};
+    let (reward, fee) = inference_price_h19(&KEV_4B_MODEL_ID, 0, 0, 0, KRX_RATE_INITIAL).unwrap();
     let config = ConfigBuilder::new(DEVNET_PARAMS)
         .skip_proof_of_work()
         .edit_consensus_params(|p| {
@@ -2093,10 +2093,10 @@ async fn a_tiny_inference_reward_fits_a_block_from_h19_test() {
 
         let Some(&(outpoint, value)) = funding.first().filter(|_| consensus.get_virtual_daa_score() >= 4) else { continue };
         let active = consensus.get_virtual_daa_score() >= ACTIVATION_DAA_SCORE;
-        let payload = AiRequestPayload::new(keryx_consensus_core::config::params::KEV_4B_MODEL_ID, 0, REWARD, FEE, b"prompt".to_vec()).serialize();
+        let payload = AiRequestPayload::new(KEV_4B_MODEL_ID, 0, reward, fee, b"prompt".to_vec()).serialize();
         let outputs = vec![
-            TransactionOutput::new(value - REWARD - FEE, ScriptPublicKey::from_vec(0, vec![OpTrue])),
-            TransactionOutput::new(REWARD, ScriptPublicKey::from_vec(0, INFERENCE_VAULT_SCRIPT.to_vec())),
+            TransactionOutput::new(value - reward - fee, ScriptPublicKey::from_vec(0, vec![OpTrue])),
+            TransactionOutput::new(reward, ScriptPublicKey::from_vec(0, INFERENCE_VAULT_SCRIPT.to_vec())),
         ];
         let input = TransactionInput::new(outpoint, vec![], 0, 0);
         let mut request = MutableTransaction::from_tx(Transaction::new(0, vec![input], outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload));

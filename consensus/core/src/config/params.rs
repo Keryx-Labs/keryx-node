@@ -3018,8 +3018,11 @@ pub const SERVICE_CONTROL_KEY: [u8; 32] = [
     0xbe, 0xcc, 0x84, 0x03, 0x98, 0xa8, 0xb3, 0x68, 0x12, 0xe9, 0xa7, 0x7d, 0xb6, 0x2e, 0x9d, 0x24,
 ];
 
-/// Key of the address that publishes the KRX rate; zero is no key, so nobody publishes.
-pub const KRX_RATE_KEY: [u8; 32] = [0; 32];
+/// Key of the address that publishes the KRX rate.
+pub const KRX_RATE_KEY: [u8; 32] = [
+    0xb9, 0x29, 0x81, 0xb6, 0x26, 0x3b, 0x3b, 0xde, 0x1f, 0xb4, 0x9b, 0xa7, 0x29, 0x99, 0x93, 0x91,
+    0x2d, 0xc4, 0xac, 0x87, 0xab, 0x24, 0x1a, 0x9d, 0xd7, 0x06, 0xd5, 0x61, 0x97, 0x47, 0xe9, 0x36,
+];
 
 /// Consensus parameters. Contains settings and configurations which are consensus-sensitive.
 /// Changing one of these on a network node would exclude and prevent it from reaching consensus
@@ -4764,6 +4767,13 @@ mod pad_table_tests {
         let p = attn.prefix.unwrap();
         assert_eq!((p.offset, p.embd_entry, p.norm_entry, p.table), (1, 250, 251, TRACE_PREFIXES[0].as_ref().unwrap().table));
         assert!(trace_rules(0, true, true, false, false, Lineup::H18).unwrap().decision.is_none());
+    }
+
+    #[test]
+    fn the_krx_rate_key_is_the_publishing_address() {
+        let address = |prefix| keryx_addresses::Address::new(prefix, keryx_addresses::Version::PubKey, &KRX_RATE_KEY).to_string();
+        assert_eq!(address(keryx_addresses::Prefix::Mainnet), "keryx:qzujnqdkycanhhslkjd6w2vejwgjm39vs74jgx5a6urd2cvhgl5nvlnkyge00");
+        assert_eq!(address(keryx_addresses::Prefix::Testnet), "keryxtest:qzujnqdkycanhhslkjd6w2vejwgjm39vs74jgx5a6urd2cvhgl5nvssrqvnr3");
     }
 
     #[test]
