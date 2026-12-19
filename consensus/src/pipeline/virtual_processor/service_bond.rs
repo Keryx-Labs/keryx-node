@@ -1,4 +1,5 @@
 use super::VirtualStateProcessor;
+use crate::model::stores::krx_rates::KrxRatesStoreReader;
 use crate::model::stores::tier_reserve::TierReserveStoreReader;
 use crate::processes::service_commit;
 use crate::model::stores::{
@@ -1112,6 +1113,7 @@ impl VirtualStateProcessor {
                 let mut snapshot = ledger.snapshot();
                 snapshot.recent_producers = self.recent_producers_below(sc, i, daa, pruning_point);
                 snapshot.tier_reserve = self.tier_reserve_at_sample(hash);
+                snapshot.krx_rates = self.krx_rates_at_sample(hash);
                 let bytes = snapshot.to_bytes();
                 let snapshot_hash = ServiceLedgerSnapshot::hash_of_bytes(&bytes);
                 self.service_ledger_hashes.write().insert(hash, snapshot_hash);
@@ -1232,6 +1234,7 @@ impl VirtualStateProcessor {
                 let mut snapshot = sync.ledger.snapshot();
                 snapshot.recent_producers = self.recent_producers_below(&*sc, idx, daa, pruning_point);
                 snapshot.tier_reserve = self.tier_reserve_at_sample(*h);
+                snapshot.krx_rates = self.krx_rates_at_sample(*h);
                 let bytes = snapshot.to_bytes();
                 self.service_ledger_hashes.write().insert(*h, ServiceLedgerSnapshot::hash_of_bytes(&bytes));
                 self.service_ledger_snapshot_store.set(*h, bytes).unwrap();
@@ -1619,8 +1622,16 @@ impl VirtualStateProcessor {
                 "ledger snapshot tier reserve does not match the gate at its sample",
             ));
         }
+        if self.h19_activation.is_active(sample_daa) != snapshot.krx_rates.is_some() {
+            return Err(keryx_consensus_core::errors::consensus::ConsensusError::General(
+                "ledger snapshot KRX rates do not match the gate at its sample",
+            ));
+        }
         if let Some(reserve) = snapshot.tier_reserve {
             self.tier_reserve_store.set(sample, reserve).unwrap();
+        }
+        if let Some(rates) = snapshot.krx_rates.clone() {
+            self.krx_rates_store.set(sample, rates).unwrap();
         }
         self.service_ledger_hashes.write().insert(sample, ServiceLedgerSnapshot::hash_of_bytes(&bytes));
         self.service_ledger_snapshot_store.set(sample, bytes).unwrap();
@@ -1788,6 +1799,14 @@ impl VirtualStateProcessor {
             return None;
         }
         Some(self.tier_reserve_store.get(hash).unwrap_or_else(|e| panic!("tier reserve of pruning sample {hash} is missing ({e})")))
+    }
+
+    /// KRX rates after pruning sample `hash`, required from H19.
+    fn krx_rates_at_sample(&self, hash: Hash) -> Option<keryx_consensus_core::krx_rate::KrxRates> {
+        if !self.h19_activation.is_active(self.headers_store.get_daa_score(hash).unwrap()) {
+            return None;
+        }
+        Some(self.krx_rates_store.get(hash).unwrap_or_else(|e| panic!("KRX rates of pruning sample {hash} are missing ({e})")))
     }
 
     /// Coinbase mint expectation for a block whose selected parent is `sp`: the reward wins

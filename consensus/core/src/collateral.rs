@@ -1445,13 +1445,6 @@ impl PendingRequest {
             Some(p) => p.is_complete().then_some(p.complete_daa),
         }
     }
-
-    /// Whether the reward is below the one that obligates a miner to answer.
-    fn is_optional(&self, lineup: Lineup) -> bool {
-        lineup == Lineup::H19
-            && crate::config::params::inference_reward_guaranteed_h19(self.tier, self.prompt_len as usize, self.prompt_tokens, self.max_tokens)
-                .is_some_and(|guaranteed| self.reward < guaranteed)
-    }
 }
 
 /// A reward draw kept past the end of its request's window while a candidate awaits the verdict
@@ -2231,7 +2224,6 @@ impl ServiceLedger {
                     let excused = traces.is_some_and(|tr| tr.context)
                         && !req.fit_proven
                         && req.may_exceed_context(lineup_from(self.lineup_gates, req.accepted_daa));
-                    let optional = req.is_optional(lineup_from(self.lineup_gates, req.accepted_daa));
                     let relay = req.service_draw.as_ref().is_some_and(|d| d.round < SERVICE_DRAW_ROUNDS)
                         && !audit.cohort.iter().any(|m| audit.responded.contains(m));
                     self.drop_draw_candidates(&rh, &late);
@@ -2241,7 +2233,7 @@ impl ServiceLedger {
                     let one_miss = traces.is_some_and(|tr| tr.one_miss);
                     for miner in audit.cohort.iter().filter(|m| !audit.responded.contains(m) || late.contains(m)) {
                         let is_late = late.contains(miner);
-                        let spared = optional || (excused && !is_late);
+                        let spared = excused && !is_late;
                         if one_miss {
                             if spared {
                                 if !warmup {
@@ -3252,11 +3244,10 @@ impl ServiceLedger {
         load.into_iter().filter(|(_, (end, work))| first.max(*end) + work + own + phases > daa + AUDIT_SPAN_DAA).map(|(id, _)| id).collect()
     }
 
-    /// Identities that owe [`SERVICE_DRAW_BUSY_REQUESTS`] answers or more, optional ones not counted.
+    /// Identities that owe [`SERVICE_DRAW_BUSY_REQUESTS`] answers or more.
     fn busy_miners(&self) -> std::collections::BTreeSet<Hash> {
         let mut owed: std::collections::BTreeMap<Hash, usize> = Default::default();
-        let owed_requests = self.pending.values().filter(|r| !r.is_optional(lineup_from(self.lineup_gates, r.accepted_daa)));
-        for audit in owed_requests.filter_map(|r| r.audit.as_ref()) {
+        for audit in self.pending.values().filter_map(|r| r.audit.as_ref()) {
             for id in audit.cohort.iter().filter(|id| !audit.responded.contains(id)) {
                 *owed.entry(*id).or_default() += 1;
             }
@@ -3388,6 +3379,8 @@ pub struct ServiceLedgerSnapshot {
     held_draws: std::collections::BTreeMap<[u8; 32], HeldDraw>,
     /// Tier reserve state after the snapshot block, once the reserve rule applies.
     pub tier_reserve: Option<crate::coinbase::TierReserve>,
+    /// KRX rates published up to the snapshot block, from H19.
+    pub krx_rates: Option<crate::krx_rate::KrxRates>,
 }
 
 const SNAPSHOT_ENCODING_VERSION: u8 = 1;
@@ -3457,6 +3450,9 @@ const SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW: u8 = 18;
 /// accepted]) [complete_daa: u64]`, pending order) and the announced prompt tokens (`[n: u32] n ×
 /// [request_hash: 32] [tokens: u32]`, pending order).
 const SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS: u8 = 19;
+/// Sections of version 19 (possibly empty) followed by the KRX rates (`[n: u8] n × [hour: u64]
+/// [rate: u64]`, oldest first).
+const SNAPSHOT_ENCODING_VERSION_KRX_RATES: u8 = 20;
 /// Children an attention phase may commit.
 const MAX_ATTN_CHILDREN: u64 = 1 << 16;
 
@@ -3553,7 +3549,9 @@ impl ServiceLedgerSnapshot {
             self.pending.iter().filter_map(|(rh, r)| r.service_draw.as_ref().map(|d| (rh, d))).collect();
         let split: Vec<(&[u8; 32], &PromptParts)> = self.pending.iter().filter_map(|(rh, r)| r.parts.as_ref().map(|p| (rh, p))).collect();
         let sized: Vec<(&[u8; 32], u32)> = self.pending.iter().filter(|(_, r)| r.prompt_tokens > 0).map(|(rh, r)| (rh, r.prompt_tokens)).collect();
-        let version = if !split.is_empty() || !sized.is_empty() {
+        let version = if self.krx_rates.is_some() {
+            SNAPSHOT_ENCODING_VERSION_KRX_RATES
+        } else if !split.is_empty() || !sized.is_empty() {
             SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
         } else if !service_drawn.is_empty() {
             SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW
@@ -3879,6 +3877,13 @@ impl ServiceLedgerSnapshot {
                 out.extend_from_slice(&tokens.to_le_bytes());
             }
         }
+        if let Some(rates) = &self.krx_rates {
+            out.push(rates.hours().len() as u8);
+            for (hour, rate) in rates.hours() {
+                out.extend_from_slice(&hour.to_le_bytes());
+                out.extend_from_slice(&rate.to_le_bytes());
+            }
+        }
         out
     }
 
@@ -3906,6 +3911,7 @@ impl ServiceLedgerSnapshot {
                 | SNAPSHOT_ENCODING_VERSION_SEL_PARTS
                 | SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW
                 | SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
+                | SNAPSHOT_ENCODING_VERSION_KRX_RATES
         ) {
             return Err("unsupported snapshot encoding".into());
         }
@@ -4393,7 +4399,7 @@ impl ServiceLedgerSnapshot {
                 }
             }
             let n_sized = r.u32()?;
-            if n_split == 0 && n_sized == 0 {
+            if n_split == 0 && n_sized == 0 && version == SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS {
                 return Err("empty prompt parts section".into());
             }
             for _ in 0..n_sized {
@@ -4404,6 +4410,14 @@ impl ServiceLedgerSnapshot {
                     _ => return Err("malformed prompt size section".into()),
                 }
             }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_KRX_RATES {
+            let n = r.u8()? as usize;
+            let mut hours = Vec::with_capacity(n);
+            for _ in 0..n {
+                hours.push((r.u64()?, r.u64()?));
+            }
+            snap.krx_rates = Some(crate::krx_rate::KrxRates::from_hours(hours).ok_or("malformed KRX rate section")?);
         }
         if r.pos != bytes.len() {
             return Err("trailing bytes".into());
@@ -4671,6 +4685,7 @@ impl ServiceLedger {
             trace_roots: self.trace_roots.clone(),
             held_draws: self.held_draws.clone(),
             tier_reserve: None,
+            krx_rates: None,
         }
     }
 
@@ -4695,6 +4710,35 @@ impl ServiceLedger {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn snapshot_carries_the_krx_rates_only_when_set() {
+        use super::{SNAPSHOT_ENCODING_VERSION, SNAPSHOT_ENCODING_VERSION_KRX_RATES, ServiceLedgerSnapshot};
+        let empty = super::ServiceLedger::default().snapshot();
+        let reserved = ServiceLedgerSnapshot { tier_reserve: Some(Default::default()), ..empty.clone() };
+        assert_eq!(empty.to_bytes()[0], SNAPSHOT_ENCODING_VERSION);
+        let mut rates = crate::krx_rate::KrxRates::default();
+        let none = ServiceLedgerSnapshot { krx_rates: Some(rates.clone()), ..reserved.clone() };
+        for hour in 1..60u64 {
+            rates.record(hour * crate::krx_rate::RATE_HOUR_DAA, 3_800_000 + hour);
+        }
+        let some = ServiceLedgerSnapshot { krx_rates: Some(rates.clone()), ..reserved.clone() };
+        rates.record(60 * crate::krx_rate::RATE_HOUR_DAA, 1_000_000);
+        let other = ServiceLedgerSnapshot { krx_rates: Some(rates), ..reserved.clone() };
+        for snap in [&none, &some, &other] {
+            let bytes = snap.to_bytes();
+            assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_KRX_RATES);
+            assert_eq!(&ServiceLedgerSnapshot::from_bytes(&bytes).unwrap(), snap);
+            assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        }
+        let hashes: std::collections::HashSet<_> = [&reserved, &none, &some, &other].map(|s| s.hash()).into();
+        assert_eq!(hashes.len(), 4);
+        // A rate out of bounds is refused.
+        let mut bytes = some.to_bytes();
+        let at = bytes.len() - 8;
+        bytes[at..].copy_from_slice(&0u64.to_le_bytes());
+        assert!(ServiceLedgerSnapshot::from_bytes(&bytes).is_err());
+    }
 
     #[test]
     fn snapshot_carries_the_tier_reserve_only_when_set() {
@@ -7999,7 +8043,7 @@ mod tests {
                 let mut net = draw_net(2);
                 net.own_shape = true;
                 net.prompt_len = Some(1_000);
-                net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, 0, 256).unwrap();
+                net.reward = 1_000_000;
                 net.ledger.set_h18_activation(0);
                 net.ledger.set_h19_activation(if h19 { 0 } else { u64::MAX });
                 net.fold(100, chain(1), &[(RH, 256)], &[]);
@@ -8011,26 +8055,6 @@ mod tests {
                 let mut struck = Net::struck(&net.fold(801, chain(3), &[], &answers));
                 struck.extend(Net::struck(&net.fold(end.max(801) + 1, chain(4), &[], &[])));
                 assert_eq!(struck.is_empty(), h19, "h19 {h19}: {struck:?}");
-            }
-        }
-
-        #[test]
-        fn from_h19_a_request_below_the_guaranteed_price_obligates_nobody() {
-            let guaranteed = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, 0, 256).unwrap();
-            for (h19, reward, optional) in [(true, guaranteed - 1, true), (true, guaranteed, false), (false, guaranteed - 1, false)] {
-                let mut net = draw_net(2);
-                net.prompt_len = Some(1_000);
-                net.reward = reward;
-                net.ledger.set_h18_activation(0);
-                net.ledger.set_h19_activation(if h19 { 0 } else { u64::MAX });
-                net.fold(100, chain(1), &[(RH, 256), (RH2, 256)], &[]);
-                net.fold(101, chain(2), &[], &[]);
-                assert_eq!(cohort(&net, &RH), net.cohort, "still drawn");
-                assert_eq!(net.ledger.busy_miners().is_empty(), optional, "h19 {h19}, reward {reward}");
-                let end = net.window_end(&RH).max(net.window_end(&RH2));
-                let out = net.fold(end + 1, chain(3), &[], &[]);
-                assert_eq!(Net::struck(&out).is_empty(), optional, "h19 {h19}, reward {reward}");
-                assert_eq!(out.excused.is_empty(), !optional);
             }
         }
 
@@ -8121,7 +8145,7 @@ mod tests {
         /// of the judgement.
         fn tier_miss(net: &mut Net, at: u64, rh: [u8; 32], tier: u8) -> (Vec<ServiceMiss>, u64) {
             net.tier = tier;
-            net.reward = crate::config::params::inference_reward_guaranteed_h19(tier, 1_000, 0, 256).unwrap();
+            net.reward = 1_000_000;
             net.fold(at, chain(1), &[(rh, 256)], &[]);
             for daa in at + 1..at + 400_000 {
                 let out = net.fold(daa, chain((daa % 200) as u8 + 2), &[], &[]);
@@ -8135,7 +8159,7 @@ mod tests {
         /// Asks `rh` on `tier` at `at`; the producer answers once drawn.
         fn tier_serve(net: &mut Net, at: u64, rh: [u8; 32], tier: u8) -> FoldOutcome {
             net.tier = tier;
-            net.reward = crate::config::params::inference_reward_guaranteed_h19(tier, 1_000, 0, 256).unwrap();
+            net.reward = 1_000_000;
             net.fold(at, chain(1), &[(rh, 256)], &[]);
             net.fold(at + 1, chain(2), &[], &[]);
             net.fold(at + 11, chain(3), &[], &[]);
@@ -8199,7 +8223,7 @@ mod tests {
             net.own_shape = true;
             net.prompt_len = Some(1_000);
             net.prompt_tokens = if tokens > 0 { vec![(RH, tokens)] } else { Vec::new() };
-            net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, tokens, 256).unwrap();
+            net.reward = 1_000_000;
             net.ledger.set_h18_activation(0);
             net.ledger.set_h19_activation(0);
             net.fold(100, chain(1), &[(RH, 256)], &[]);
@@ -8348,7 +8372,7 @@ mod tests {
         }
 
         #[test]
-        fn an_answer_below_the_guaranteed_price_is_paid() {
+        fn the_answer_is_paid_and_the_silence_is_a_miss() {
             let mut net = draw_net(2);
             net.prompt_len = Some(1_000);
             net.ledger.set_h18_activation(0);
@@ -8358,7 +8382,7 @@ mod tests {
             let end = net.window_end(&RH);
             let mut paid = net.fold(102, chain(3), &[], &[(RH, id(1), Some((100, 300)))]).rewards;
             let out = net.fold(end + 1, chain(4), &[], &[]);
-            assert!(out.misses.is_empty());
+            assert_eq!(Net::struck(&out), vec![id(2)]);
             paid.extend(out.rewards);
             assert_eq!(paid.iter().map(|r| (r.winner, r.amount)).collect::<Vec<_>>(), vec![(id(1), REWARD)]);
         }

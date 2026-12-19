@@ -2258,6 +2258,66 @@ impl Deserializer for GetTierReserveResponse {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GetKrxRateRequest {
+    /// Chain block to read; the sink when `None`.
+    pub block_hash: Option<RpcHash>,
+}
+
+impl Serializer for GetKrxRateRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(Option<RpcHash>, &self.block_hash, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetKrxRateRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(Option<RpcHash>, reader)?;
+        Ok(Self { block_hash })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetKrxRateResponse {
+    pub block_hash: RpcHash,
+    pub daa_score: u64,
+    /// Whether the rate rule applies at this block.
+    pub active: bool,
+    /// Reference rate of the hour of the block, in 1e-10 USD per KRX: what a request should pay at.
+    pub rate: u64,
+    /// Highest rate a request may still have been priced at, in 1e-10 USD per KRX.
+    pub accepted_rate: u64,
+}
+
+impl Serializer for GetKrxRateResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.block_hash, writer)?;
+        store!(u64, &self.daa_score, writer)?;
+        store!(bool, &self.active, writer)?;
+        store!(u64, &self.rate, writer)?;
+        store!(u64, &self.accepted_rate, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetKrxRateResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(RpcHash, reader)?;
+        let daa_score = load!(u64, reader)?;
+        let active = load!(bool, reader)?;
+        let rate = load!(u64, reader)?;
+        let accepted_rate = load!(u64, reader)?;
+        Ok(Self { block_hash, daa_score, active, rate, accepted_rate })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GetRequestPromptRequest {
     /// Transaction id of the request.
     pub request_hash: RpcHash,

@@ -51,6 +51,7 @@ pub mod kaspad_request_convert {
     impl_into_kaspad_request!(GetServiceProviders);
     impl_into_kaspad_request!(GetAwaitedOpenings);
     impl_into_kaspad_request!(GetTierReserve);
+    impl_into_kaspad_request!(GetKrxRate);
     impl_into_kaspad_request!(GetRequestPrompt);
     impl_into_kaspad_request!(GetBalanceByAddress);
     impl_into_kaspad_request!(GetBalancesByAddresses);
@@ -199,6 +200,7 @@ pub mod kaspad_response_convert {
     impl_into_kaspad_response!(GetServiceProviders);
     impl_into_kaspad_response!(GetAwaitedOpenings);
     impl_into_kaspad_response!(GetTierReserve);
+    impl_into_kaspad_response!(GetKrxRate);
     impl_into_kaspad_response!(GetRequestPrompt);
     impl_into_kaspad_response!(GetBalanceByAddress);
     impl_into_kaspad_response!(GetBalancesByAddresses);

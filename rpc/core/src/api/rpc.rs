@@ -506,6 +506,16 @@ pub trait RpcApi: Sync + Send + AnySync {
         request: GetTierReserveRequest,
     ) -> RpcResult<GetTierReserveResponse>;
 
+    /// The KRX rate the requests are priced at after chain block `block_hash`, the sink when `None`.
+    async fn get_krx_rate(&self, block_hash: Option<RpcHash>) -> RpcResult<GetKrxRateResponse> {
+        self.get_krx_rate_call(None, GetKrxRateRequest { block_hash }).await
+    }
+    async fn get_krx_rate_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetKrxRateRequest,
+    ) -> RpcResult<GetKrxRateResponse>;
+
     /// The sealed prompt of the pending request `request_hash`, when it is sent in parts.
     async fn get_request_prompt(&self, request_hash: RpcHash) -> RpcResult<GetRequestPromptResponse> {
         self.get_request_prompt_call(None, GetRequestPromptRequest { request_hash }).await

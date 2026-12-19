@@ -158,6 +158,8 @@ pub enum RpcApiOps {
     GetSeqCommitLaneProof = 160,
     /// Sealed prompt of a pending request sent in parts
     GetRequestPrompt = 161,
+    /// Get the KRX rate the requests are priced at
+    GetKrxRate = 162,
 }
 
 impl RpcApiOps {

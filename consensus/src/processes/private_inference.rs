@@ -27,6 +27,8 @@ pub enum PrivateEraViolation {
     ResponseWithoutBody,
     /// A request part before H19, or one that does not decode or carries anything but its payload.
     BadRequestPart(&'static str),
+    /// A KRX rate publication before H19.
+    RateBeforeH19,
 }
 
 impl std::fmt::Display for PrivateEraViolation {
@@ -47,6 +49,7 @@ impl std::fmt::Display for PrivateEraViolation {
             Self::RequestNotPrivate(e) => write!(f, "AiRequest prompt is not a private-inference envelope: {e}"),
             Self::ResponseWithoutBody => write!(f, "AiResponse carries no inline private body"),
             Self::BadRequestPart(e) => write!(f, "AiRequestPart {e}"),
+            Self::RateBeforeH19 => write!(f, "KRX rate before the H19 activation"),
         }
     }
 }
@@ -58,6 +61,9 @@ impl std::fmt::Display for PrivateEraViolation {
 /// plus the ledger horizon on: every AiResponse carries an inline body. An AiRequest grows past the
 /// H14 maximum, or sends its prompt in parts, from H19 only.
 pub fn check_private_inference_era(tx: &Transaction, daa_score: u64, activation: ForkActivation, h19_activation: ForkActivation) -> Result<(), PrivateEraViolation> {
+    if tx.is_krx_rate() && !h19_activation.is_active(daa_score) {
+        return Err(PrivateEraViolation::RateBeforeH19);
+    }
     if tx.is_ai_request_part() {
         if !h19_activation.is_active(daa_score) {
             return Err(PrivateEraViolation::BadRequestPart("before the H19 activation"));

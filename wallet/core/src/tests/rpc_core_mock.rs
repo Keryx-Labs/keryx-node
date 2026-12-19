@@ -411,6 +411,14 @@ impl RpcApi for RpcCoreMock {
         Err(RpcError::NotImplemented)
     }
 
+    async fn get_krx_rate_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetKrxRateRequest,
+    ) -> RpcResult<GetKrxRateResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
     async fn get_daa_score_timestamp_estimate_call(
         &self,
         _connection: Option<&DynRpcConnection>,

@@ -317,6 +317,13 @@ pub trait ConsensusApi: Send + Sync {
         Vec::new()
     }
 
+    /// KRX rate after chain block `hash` (the sink when `None`): the reference rate of its hour and
+    /// the highest rate a request may have been priced at, `None` before H19.
+    fn krx_rate(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<(u64, u64)>)> {
+        let _ = hash;
+        Err(crate::errors::consensus::ConsensusError::General("the KRX rate is not available"))
+    }
+
     /// The tier reserve state after chain block `hash` (the sink when `None`): the block, its DAA
     /// score and its reserve, `None` before the reserve rule.
     fn tier_reserve(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<crate::coinbase::TierReserve>)> {

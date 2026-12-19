@@ -502,6 +502,9 @@ from!(item: RpcResult<&keryx_rpc_core::GetAwaitedOpeningsResponse>, protowire::G
 from!(item: &keryx_rpc_core::GetTierReserveRequest, protowire::GetTierReserveRequestMessage, {
     Self { block_hash: item.block_hash.map(|h| h.to_string()).unwrap_or_default() }
 });
+from!(item: &keryx_rpc_core::GetKrxRateRequest, protowire::GetKrxRateRequestMessage, {
+    Self { block_hash: item.block_hash.map(|h| h.to_string()).unwrap_or_default() }
+});
 from!(item: RpcResult<&keryx_rpc_core::GetTierReserveResponse>, protowire::GetTierReserveResponseMessage, {
     Self {
         block_hash: item.block_hash.to_string(),
@@ -509,6 +512,16 @@ from!(item: RpcResult<&keryx_rpc_core::GetTierReserveResponse>, protowire::GetTi
         active: item.active,
         reserve: item.reserve,
         ask_average: item.ask_average,
+        error: None,
+    }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetKrxRateResponse>, protowire::GetKrxRateResponseMessage, {
+    Self {
+        block_hash: item.block_hash.to_string(),
+        daa_score: item.daa_score,
+        active: item.active,
+        rate: item.rate,
+        accepted_rate: item.accepted_rate,
         error: None,
     }
 });
@@ -1200,6 +1213,9 @@ try_from!(item: &protowire::GetAwaitedOpeningsResponseMessage, RpcResult<keryx_r
 try_from!(item: &protowire::GetTierReserveRequestMessage, keryx_rpc_core::GetTierReserveRequest, {
     Self { block_hash: if item.block_hash.is_empty() { None } else { Some(RpcHash::from_str(&item.block_hash)?) } }
 });
+try_from!(item: &protowire::GetKrxRateRequestMessage, keryx_rpc_core::GetKrxRateRequest, {
+    Self { block_hash: if item.block_hash.is_empty() { None } else { Some(RpcHash::from_str(&item.block_hash)?) } }
+});
 try_from!(item: &protowire::GetTierReserveResponseMessage, RpcResult<keryx_rpc_core::GetTierReserveResponse>, {
     Self {
         block_hash: RpcHash::from_str(&item.block_hash)?,
@@ -1207,6 +1223,15 @@ try_from!(item: &protowire::GetTierReserveResponseMessage, RpcResult<keryx_rpc_c
         active: item.active,
         reserve: item.reserve,
         ask_average: item.ask_average,
+    }
+});
+try_from!(item: &protowire::GetKrxRateResponseMessage, RpcResult<keryx_rpc_core::GetKrxRateResponse>, {
+    Self {
+        block_hash: RpcHash::from_str(&item.block_hash)?,
+        daa_score: item.daa_score,
+        active: item.active,
+        rate: item.rate,
+        accepted_rate: item.accepted_rate,
     }
 });
 

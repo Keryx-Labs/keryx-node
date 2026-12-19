@@ -76,6 +76,7 @@ message KaspadRequest {
     GetBlockRewardInfoRequestMessage getBlockRewardInfoRequest = 1130;
     GetSeqCommitLaneProofRequestMessage getSeqCommitLaneProofRequest = 1132;
     GetRequestPromptRequestMessage getRequestPromptRequest = 1134;
+    GetKrxRateRequestMessage getKrxRateRequest = 1136;
   }
 }
 
@@ -152,6 +153,7 @@ message KaspadResponse {
     GetBlockRewardInfoResponseMessage getBlockRewardInfoResponse = 1131;
     GetSeqCommitLaneProofResponseMessage getSeqCommitLaneProofResponse = 1133;
     GetRequestPromptResponseMessage getRequestPromptResponse = 1135;
+    GetKrxRateResponseMessage getKrxRateResponse = 1137;
   }
 }
 

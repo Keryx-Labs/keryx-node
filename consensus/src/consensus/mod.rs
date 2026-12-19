@@ -852,6 +852,17 @@ impl ConsensusApi for Consensus {
         self.virtual_processor.awaited_openings(response_txids)
     }
 
+    fn krx_rate(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<(u64, u64)>)> {
+        use crate::model::stores::krx_rates::KrxRatesStoreReader;
+        use keryx_consensus_core::config::params::KRX_RATE_INITIAL;
+        let hash = hash.unwrap_or_else(|| self.get_sink());
+        let Some(daa) = self.headers_store.get_daa_score(hash).optional().unwrap() else {
+            return Err(ConsensusError::HeaderNotFound(hash));
+        };
+        let rates = self.storage.krx_rates_store.get(hash).optional().unwrap();
+        Ok((hash, daa, rates.map(|r| (r.reference(daa, KRX_RATE_INITIAL), r.accepted(daa, KRX_RATE_INITIAL)))))
+    }
+
     fn tier_reserve(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::coinbase::TierReserve>)> {
         use crate::model::stores::tier_reserve::TierReserveStoreReader;
         let hash = hash.unwrap_or_else(|| self.get_sink());

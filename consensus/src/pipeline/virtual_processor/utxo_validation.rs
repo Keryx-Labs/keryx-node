@@ -1,4 +1,5 @@
 use super::{VirtualStateProcessor, bounds::SeqCommitBounds};
+use crate::model::stores::krx_rates::KrxRatesStoreReader;
 use crate::model::stores::tier_reserve::TierReserveStoreReader;
 use crate::processes::coinbase::tier_reserve_bounds;
 use keryx_consensus_core::coinbase::TierReserve;
@@ -37,7 +38,8 @@ use crate::model::stores::pruning::PruningStoreReader;
 use crate::model::stores::selected_chain::{DbSelectedChainStore, SelectedChainStoreReader};
 use crate::model::stores::windowed_production_prefix::WindowedProductionPrefixStoreReader;
 use keryx_consensus_core::coin_age::eff_balance_from_buckets;
-use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, inference_price_floor_h19, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
+use keryx_consensus_core::krx_rate::{KrxRates, decode_publication};
+use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, inference_price_h19, KRX_RATE_INITIAL, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
 use keryx_database::prelude::StoreResultExt;
 use keryx_consensus_core::{
     BlockHashMap, BlockHashSet, ChainPath, HashMapCustomHasher,
@@ -167,6 +169,8 @@ pub(super) struct UtxoProcessingContext<'a> {
     pub pruning_sample_from_pov: Option<Hash>,
     /// Tier reserve after this chain block, under the reserve rule.
     pub tier_reserve_after: Option<TierReserve>,
+    /// KRX rates published up to this block, from H19.
+    pub krx_rates_after: Option<KrxRates>,
 }
 
 impl<'a> UtxoProcessingContext<'a> {
@@ -183,6 +187,7 @@ impl<'a> UtxoProcessingContext<'a> {
             mergeset_acceptance_data: Vec::with_capacity(mergeset_size),
             pruning_sample_from_pov: Default::default(),
             tier_reserve_after: None,
+            krx_rates_after: None,
         }
     }
 
@@ -212,6 +217,9 @@ impl VirtualStateProcessor {
         ctx.accepted_tx_ids.push(validated_coinbase_id);
         ctx.accepted_tx_versions.push(validated_coinbase.version());
 
+        let mut krx_rates = self.krx_rates_before(ctx.selected_parent(), pov_daa_score);
+        let price = self.ai_request_price_at(pov_daa_score, krx_rates.as_ref());
+
         for (i, (merged_block, txs)) in once((ctx.selected_parent(), selected_parent_transactions))
             .chain(
                 ctx.ghostdag_data
@@ -235,13 +243,17 @@ impl VirtualStateProcessor {
             // context is not monotonic (the threshold can be crossed), but it is only used by script checks,
             // which we skip for selected-parent transactions.
             let validation_flags = if is_selected_parent { TxValidationFlags::SkipScriptChecks } else { TxValidationFlags::Full };
+            let merged_daa_score = self.headers_store.get_daa_score(merged_block).unwrap();
+            // The requests of the selected parent were checked with it, as a chain block.
+            let check_requests = !is_selected_parent && self.h19_activation.is_active(merged_daa_score);
             let (validated_transactions, inner_multiset) = self.validate_transactions_with_muhash_in_parallel(
                 &txs,
                 &composed_view,
                 pov_daa_score,
-                self.headers_store.get_daa_score(merged_block).unwrap(),
+                merged_daa_score,
                 validation_flags,
                 ctx.selected_parent(),
+                |tx| !check_requests || self.merged_request_accepted(tx, pov_daa_score, price),
             );
 
             ctx.multiset_hash.combine(&inner_multiset);
@@ -252,6 +264,13 @@ impl VirtualStateProcessor {
                 ctx.accepted_tx_ids.push(validated_tx.id());
                 ctx.accepted_tx_versions.push(validated_tx.version());
                 block_fee += validated_tx.calculated_fee;
+                if let Some(rates) = krx_rates.as_mut()
+                    && validated_tx.tx.is_krx_rate()
+                    && let Some(rate) = decode_publication(&validated_tx.tx.payload)
+                    && self.is_paid_by_rate_key(&validated_tx.entries)
+                {
+                    rates.record(pov_daa_score, rate);
+                }
             }
 
             ctx.mergeset_acceptance_data.push(MergesetBlockAcceptanceData {
@@ -286,6 +305,46 @@ impl VirtualStateProcessor {
             // the read lock taken in validate_transaction_in_utxo_context.
             let coinbase_tx_id = txs[0].id();
             self.process_ai_txs_for_slash(&txs, pov_daa_score, coinbase_tx_id);
+        }
+        ctx.krx_rates_after = krx_rates;
+    }
+
+    /// Whether `entries` hold an output of the address that publishes the KRX rate.
+    pub(super) fn is_paid_by_rate_key(&self, entries: &[keryx_consensus_core::tx::UtxoEntry]) -> bool {
+        use keryx_addresses::{Address, Prefix, Version};
+        let script = keryx_txscript::pay_to_address_script(&Address::new(Prefix::Mainnet, Version::PubKey, self.krx_rate_key.as_bytes().as_slice()));
+        entries.iter().any(|e| e.script_public_key == script)
+    }
+
+    /// Whether a transaction of a merged block meets the rules a chain block checks on its own
+    /// AiRequests; any other transaction does.
+    fn merged_request_accepted(&self, tx: &ValidatedTransaction, pov_daa_score: u64, price: RequestPrice) -> bool {
+        if !tx.tx.is_ai_request() {
+            return true;
+        }
+        let Some(req) = AiRequestPayload::deserialize(&tx.tx.payload) else { return false };
+        let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, pov_daa_score);
+        let decision = keryx_consensus_core::config::params::is_decision_model(&req.model_id, lineup);
+        req.max_tokens <= model_max_tokens_cap(&req.model_id, lineup)
+            && (req.max_tokens == 0 || !decision)
+            && tx.calculated_fee >= req.priority_fee
+            && check_ai_request_tx_payload_rules(tx.tx, self.ai_reward_minimums(pov_daa_score), price, self.reward_routing_activation.is_active(pov_daa_score)).is_ok()
+    }
+
+    /// KRX rates a block at `daa_score` starts from: its selected parent's, `None` before H19. A
+    /// selected parent below the gate starts them empty.
+    pub(super) fn krx_rates_before(&self, selected_parent: Hash, daa_score: u64) -> Option<KrxRates> {
+        if !self.h19_activation.is_active(daa_score) {
+            return None;
+        }
+        if selected_parent == self.genesis.hash
+            || !self.h19_activation.is_active(self.headers_store.get_daa_score(selected_parent).unwrap())
+        {
+            return Some(KrxRates::default());
+        }
+        match self.krx_rates_store.get(selected_parent) {
+            Ok(rates) => Some(rates),
+            Err(e) => panic!("KRX rates of chain block {selected_parent} are missing ({e}): resync this node from scratch"),
         }
     }
 
@@ -735,7 +794,7 @@ impl VirtualStateProcessor {
             // disqualification, are unchanged, so patched and unpatched nodes agree and no gate
             // is needed. (The complementary fix is upstream — keeping such a tx out of the
             // mempool so honest miners never include it and lose their block.)
-            check_ai_request_payload_rules_all(&txs, self.ai_reward_minimums(header.daa_score), self.ai_request_price(header.daa_score), self.reward_routing_activation.is_active(header.daa_score))?;
+            check_ai_request_payload_rules_all(&txs, self.ai_reward_minimums(header.daa_score), self.ai_request_price(header.daa_score, ctx.selected_parent()), self.reward_routing_activation.is_active(header.daa_score))?;
         }
 
         // Verify the first parent is the selected parent
@@ -779,7 +838,7 @@ impl VirtualStateProcessor {
 
         // Enforce AiRequest inference_reward minimums and fee coverage after activation.
         if self.model_cap_enforcement_activation.is_active(header.daa_score) {
-            check_ai_request_inference_rewards(&txs, &validated_transactions, self.ai_reward_minimums(header.daa_score), self.ai_request_price(header.daa_score), self.reward_routing_activation.is_active(header.daa_score))?;
+            check_ai_request_inference_rewards(&txs, &validated_transactions, self.ai_reward_minimums(header.daa_score), self.ai_request_price(header.daa_score, ctx.selected_parent()), self.reward_routing_activation.is_active(header.daa_score))?;
         }
 
         Ok(smt_build)
@@ -808,10 +867,15 @@ impl VirtualStateProcessor {
         }
     }
 
-    /// How the `inference_reward` and `priority_fee` floors of a request follow it at `daa_score`.
-    pub(super) fn ai_request_price(&self, daa_score: u64) -> RequestPrice {
-        if self.h19_activation.is_active(daa_score) {
-            RequestPrice::BySize
+    /// How the `inference_reward` and `priority_fee` floors of a request follow it in a block at
+    /// `daa_score` over `selected_parent`.
+    pub(super) fn ai_request_price(&self, daa_score: u64, selected_parent: Hash) -> RequestPrice {
+        self.ai_request_price_at(daa_score, self.krx_rates_before(selected_parent, daa_score).as_ref())
+    }
+
+    fn ai_request_price_at(&self, daa_score: u64, rates: Option<&KrxRates>) -> RequestPrice {
+        if let Some(rates) = rates {
+            RequestPrice::AtRate(rates.accepted(daa_score, KRX_RATE_INITIAL))
         } else if self.private_inference_activation.is_active(daa_score) {
             RequestPrice::PerStep(0)
         } else {
@@ -1923,6 +1987,7 @@ impl VirtualStateProcessor {
         block_daa_score: u64,
         flags: TxValidationFlags,
         selected_parent: Hash,
+        accepted: impl Fn(&ValidatedTransaction) -> bool + Sync,
     ) -> (SmallVec<[(ValidatedTransaction<'a>, u32); 2]>, MuHash) {
         self.thread_pool.install(|| {
             txs
@@ -1930,7 +1995,7 @@ impl VirtualStateProcessor {
                             // that all txs within each block are independent
                 .enumerate()
                 .skip(1) // Skip the coinbase tx.
-                .filter_map(|(i, tx)| self.validate_transaction_in_utxo_context(tx, &utxo_view, pov_daa_score, block_daa_score, flags, selected_parent).ok().map(|vtx| {
+                .filter_map(|(i, tx)| self.validate_transaction_in_utxo_context(tx, &utxo_view, pov_daa_score, block_daa_score, flags, selected_parent).ok().filter(&accepted).map(|vtx| {
                     let mh = MuHash::from_transaction(&vtx, pov_daa_score, self.coin_age_activation);
                     (smallvec![(vtx, i as u32)], mh)
                 }
@@ -2411,8 +2476,9 @@ fn historical_anchor_override(outpoint: &TransactionOutpoint) -> Option<u64> {
 pub(super) enum RequestPrice {
     /// The base of its model plus this surcharge per 64 requested tokens, and a flat fee.
     PerStep(u64),
-    /// By its model, the tokens and size of its sealed prompt and the answer it asks for, from `h19_activation`.
-    BySize,
+    /// By its model, the tokens and size of its sealed prompt and the answer it asks for, at this
+    /// KRX rate, from `h19_activation`.
+    AtRate(u64),
 }
 
 /// Bytes of the sealed prompt, the envelope around it not counted, and the tokens it announces
@@ -2433,12 +2499,13 @@ fn check_ai_request_payload_rules(
     minimums: &[([u8; 32], u64)],
     price: RequestPrice,
 ) -> BlockProcessResult<()> {
-    let sized = (price == RequestPrice::BySize)
-        .then(|| {
+    let sized = match price {
+        RequestPrice::AtRate(rate) => {
             let (sealed_len, prompt_tokens) = sealed_prompt_size(&req.prompt);
-            inference_price_floor_h19(&req.model_id, sealed_len, prompt_tokens, req.max_tokens)
-        })
-        .flatten();
+            inference_price_h19(&req.model_id, sealed_len, prompt_tokens, req.max_tokens, rate)
+        }
+        RequestPrice::PerStep(_) => None,
+    };
     let reward_min = match (sized, price) {
         (Some((reward, _)), _) => Some(reward),
         (None, RequestPrice::PerStep(step)) => minimums
@@ -2446,7 +2513,7 @@ fn check_ai_request_payload_rules(
             .find(|(id, _)| *id == req.model_id)
             .map(|(_, base)| base + (req.max_tokens as u64).div_ceil(64) * step),
         // A known model without a price left the lineup.
-        (None, RequestPrice::BySize) => minimums.iter().any(|(id, _)| *id == req.model_id).then_some(u64::MAX),
+        (None, RequestPrice::AtRate(_)) => minimums.iter().any(|(id, _)| *id == req.model_id).then_some(u64::MAX),
     };
     if let Some(effective_min) = reward_min {
         if req.inference_reward < effective_min {
@@ -2927,10 +2994,11 @@ mod tests {
         };
         let check_answer = |model, max_tokens, reward, fee, len: usize, recipients, price| check_sized(model, max_tokens, reward, fee, (len, len as u32), recipients, price);
         let check = |model, reward, fee, len, recipients, price| check_answer(model, 0, reward, fee, len, recipients, price);
-        let by_size = RequestPrice::BySize;
-        let (reward, fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 50_000, 0).unwrap();
+        const RATE: u64 = keryx_consensus_core::krx_rate::RATE_UNITS_PER_USD / 100;
+        let by_size = RequestPrice::AtRate(RATE);
+        let (reward, fee) = inference_price_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 50_000, 0, RATE).unwrap();
         assert_eq!((reward, fee), (4_500_000, 500_000));
-        let (long_reward, long_fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 50_000, 10_000).unwrap();
+        let (long_reward, long_fee) = inference_price_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 50_000, 10_000, RATE).unwrap();
         assert_eq!((long_reward, long_fee), (9_900_000, 1_100_000));
         assert!(check_answer(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 10_000, long_reward, long_fee, 50_000, 1, by_size).is_ok());
         assert!(matches!(

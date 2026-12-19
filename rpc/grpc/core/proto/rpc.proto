@@ -1268,6 +1268,22 @@ message GetTierReserveResponseMessage {
   RPCError error = 1000;
 }
 
+message GetKrxRateRequestMessage {
+  // empty = the sink
+  string blockHash = 1;
+}
+
+message GetKrxRateResponseMessage {
+  string blockHash = 1;
+  uint64 daaScore = 2;
+  bool active = 3;
+  // 1e-10 USD per KRX: the reference rate of the hour, then the highest a request may be priced at
+  uint64 rate = 4;
+  uint64 acceptedRate = 5;
+
+  RPCError error = 1000;
+}
+
 message GetRequestPromptRequestMessage {
   string requestHash = 1;
 }

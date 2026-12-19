@@ -402,6 +402,14 @@ impl RpcApi for RpcCoreMock {
         Err(RpcError::NotImplemented)
     }
 
+    async fn get_krx_rate_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetKrxRateRequest,
+    ) -> RpcResult<GetKrxRateResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
     async fn get_coin_supply_call(
         &self,
         _connection: Option<&DynRpcConnection>,

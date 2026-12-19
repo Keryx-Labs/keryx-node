@@ -104,6 +104,7 @@ impl SubnetworkId {
             || *self == SUBNETWORK_ID_AI_CHALLENGE
             || *self == SUBNETWORK_ID_AI_OPENING
             || *self == SUBNETWORK_ID_AI_REQUEST_PART
+            || *self == SUBNETWORK_ID_KRX_RATE
     }
 
     /// Returns true if this is an OPoI AI transaction subnetwork.
@@ -114,6 +115,7 @@ impl SubnetworkId {
             || *self == SUBNETWORK_ID_AI_CHALLENGE
             || *self == SUBNETWORK_ID_AI_OPENING
             || *self == SUBNETWORK_ID_AI_REQUEST_PART
+            || *self == SUBNETWORK_ID_KRX_RATE
     }
 
     /// Returns true if the subnetwork is the native subnetwork
@@ -235,3 +237,6 @@ pub const SUBNETWORK_ID_AI_OPENING: SubnetworkId = SubnetworkId::from_byte(6);
 
 /// The SUBNETWORK_ID_AI_REQUEST_PART is the subnetwork of the parts of a long request prompt.
 pub const SUBNETWORK_ID_AI_REQUEST_PART: SubnetworkId = SubnetworkId::from_byte(7);
+
+/// The SUBNETWORK_ID_KRX_RATE is the subnetwork of the KRX rate publications.
+pub const SUBNETWORK_ID_KRX_RATE: SubnetworkId = SubnetworkId::from_byte(8);

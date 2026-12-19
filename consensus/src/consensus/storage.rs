@@ -26,6 +26,7 @@ use crate::{
         selected_chain::DbSelectedChainStore,
         smt_metadata::DbSmtMetadataStore,
         statuses::DbStatusesStore,
+        krx_rates::DbKrxRatesStore,
         tier_reserve::DbTierReserveStore,
         tips::DbTipsStore,
         utxo_diffs::DbUtxoDiffsStore,
@@ -74,6 +75,7 @@ pub struct ConsensusStorage {
     pub depth_store: Arc<DbDepthStore>,
     pub pom_tier_store: Arc<DbPomTierStore>,
     pub tier_reserve_store: Arc<DbTierReserveStore>,
+    pub krx_rates_store: Arc<DbKrxRatesStore>,
     pub pom_proof_store: Arc<DbPomProofStore>,
     pub pruning_samples_store: Arc<DbPruningSamplesStore>,
 
@@ -262,6 +264,7 @@ impl ConsensusStorage {
         let daa_excluded_store = Arc::new(DbDaaStore::new(db.clone(), daa_excluded_builder.build()));
         let pom_tier_store = Arc::new(DbPomTierStore::new(db.clone(), header_data_builder.build()));
         let tier_reserve_store = Arc::new(DbTierReserveStore::new(db.clone(), block_data_builder.build()));
+        let krx_rates_store = Arc::new(DbKrxRatesStore::new(db.clone(), block_data_builder.build()));
         let pom_proof_store = Arc::new(if config.pom_proof_ring_file {
             DbPomProofStore::open_file(db.path(), ring_capacity_from_env(DEFAULT_FILE_RING_BYTES))
                 .expect("open the PoM proof ring next to the consensus database")
@@ -378,6 +381,7 @@ impl ConsensusStorage {
             depth_store,
             pom_tier_store,
             tier_reserve_store,
+            krx_rates_store,
             pom_proof_store,
             pruning_samples_store,
             utxo_diffs_store,

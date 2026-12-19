@@ -229,6 +229,8 @@ fn check_ai_payload_len(tx: &Transaction) -> TxResult<()> {
         (keryx_verifiable_inference::opening::MIN_PAYLOAD_LEN, keryx_verifiable_inference::opening::MAX_PAYLOAD_LEN)
     } else if tx.is_ai_request_part() {
         (keryx_inference::MIN_AI_REQUEST_PART_PAYLOAD_LEN, keryx_inference::MAX_AI_REQUEST_PART_PAYLOAD_LEN)
+    } else if tx.is_krx_rate() {
+        (keryx_consensus_core::krx_rate::PUBLICATION_LEN, keryx_consensus_core::krx_rate::PUBLICATION_LEN)
     } else {
         return Ok(());
     };
@@ -504,7 +506,7 @@ mod tests {
         tv.validate_tx_in_isolation(&valid_tx).unwrap();
 
         let mut tx: Transaction = valid_tx.clone();
-        tx.subnetwork_id = SubnetworkId::from_byte(8); // bytes 3-7 are AI subnetworks
+        tx.subnetwork_id = SubnetworkId::from_byte(9); // bytes 3-8 are AI subnetworks
         assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::SubnetworksDisabled(_)));
 
         let mut tx = valid_tx.clone();
@@ -583,8 +585,8 @@ mod tests {
 
     #[test]
     fn only_known_system_subnetworks_are_accepted() {
-        // Native, coinbase, AiRequest, AiResponse, AiChallenge, AiOpening and AiRequestPart.
-        const ACCEPTED: [u8; 7] = [0, 1, 3, 4, 5, 6, 7];
+        // Native, coinbase, AiRequest, AiResponse, AiChallenge, AiOpening, AiRequestPart and KRX rate.
+        const ACCEPTED: [u8; 8] = [0, 1, 3, 4, 5, 6, 7, 8];
         for version in [TX_VERSION, TX_VERSION_TOCCATA] {
             for byte in 0..=u8::MAX {
                 let mut tx = Transaction::new(version, vec![], vec![], 0, SubnetworkId::from_byte(byte), 0, vec![]);
@@ -629,7 +631,7 @@ mod tests {
         // The 19-suffix shape is reserved for system use; only the two system
         // first bytes are valid. A namespace of `[x, 0, 0, 0]` must NOT sneak
         // through to the user-lane arm.
-        for byte in [0x02u8, 0x08, 0xff] {
+        for byte in [0x02u8, 0x09, 0xff] {
             let reserved_shape = SubnetworkId::from_byte(byte);
             for version in [TX_VERSION, TX_VERSION_TOCCATA] {
                 assert_match!(

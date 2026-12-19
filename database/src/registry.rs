@@ -164,6 +164,8 @@ pub enum DatabaseStorePrefixes {
     ProductionImportedWindow = 204,
     /// Tier reserve after each UTXO-valid chain block: block hash → sompi.
     TierReserve = 205,
+    /// KRX rates published up to each UTXO-valid chain block: block hash → rates.
+    KrxRates = 206,
 
     // ---- Separator ----
     /// Reserved as a separator

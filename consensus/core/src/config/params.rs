@@ -531,12 +531,8 @@ pub const INFERENCE_PRICE_BYTES_PER_TOKEN_H19: u64 = 4;
 /// Price of one token of `max_tokens`, in prompt tokens.
 pub const INFERENCE_ANSWER_PRICE_FACTOR_H19: u64 = 6;
 
-/// KRX per USD of the network floor: the price at 0.01 USD per KRX.
-pub const INFERENCE_FLOOR_KRX_PER_USD_H19: u64 = 100;
-/// KRX per USD from which a drawn miner must answer: the price at 0.001 USD per KRX.
-pub const INFERENCE_GUARANTEED_KRX_PER_USD_H19: u64 = 1_000;
-
-const _: () = assert!(INFERENCE_FLOOR_KRX_PER_USD_H19 < INFERENCE_GUARANTEED_KRX_PER_USD_H19);
+/// Rate of the KRX until the first publication, in [`crate::krx_rate`] units.
+pub const KRX_RATE_INITIAL: u64 = 3_800_000;
 
 /// Prompt tokens a request to `tier` pays for: the `prompt_tokens` it announces (0 = none, then
 /// the most a responder reads of `sealed_len` bytes), and no less than its size and the minimum.
@@ -548,36 +544,12 @@ fn priced_prompt_tokens_h19(tier: u8, sealed_len: usize, prompt_tokens: u32) -> 
     (read as u64).max((sealed_len as u64).div_ceil(INFERENCE_PRICE_BYTES_PER_TOKEN_H19)).max(INFERENCE_PRICE_MIN_TOKENS_H19)
 }
 
-/// `(inference_reward, priority_fee)`, in sompi, of a request to `tier` at `krx_per_usd`: nine
-/// tenths to the responder, one tenth burned.
-fn inference_price_split_h19(tier: u8, sealed_len: usize, prompt_tokens: u32, max_tokens: u32, krx_per_usd: u64) -> Option<(u64, u64)> {
-    let (_, per_kilotoken) = INFERENCE_PRICES_H19.get(tier as usize)?;
-    let units = priced_prompt_tokens_h19(tier, sealed_len, prompt_tokens) + max_tokens as u64 * INFERENCE_ANSWER_PRICE_FACTOR_H19;
-    let price = (per_kilotoken * krx_per_usd * units).div_ceil(1_000);
-    let fee = price.div_ceil(10);
-    Some((price - fee, fee))
-}
-
-fn priced_tier_h19(model_id: &[u8; 32]) -> Option<u8> {
-    INFERENCE_PRICES_H19.iter().position(|(id, _)| id == model_id).map(|t| t as u8)
-}
-
-/// `(inference_reward, priority_fee)`, in sompi, of a request to `model_id` at 1 USD per KRX.
-pub fn inference_price_h19(model_id: &[u8; 32], sealed_len: usize, prompt_tokens: u32, max_tokens: u32) -> Option<(u64, u64)> {
-    inference_price_split_h19(priced_tier_h19(model_id)?, sealed_len, prompt_tokens, max_tokens, 1)
-}
-
-/// `(inference_reward, priority_fee)` floors, in sompi, of a request to `model_id` whose prompt
-/// takes `sealed_len` bytes, that announces `prompt_tokens` (0 = none) and asks for `max_tokens`.
-pub fn inference_price_floor_h19(model_id: &[u8; 32], sealed_len: usize, prompt_tokens: u32, max_tokens: u32) -> Option<(u64, u64)> {
-    inference_price_split_h19(priced_tier_h19(model_id)?, sealed_len, prompt_tokens, max_tokens, INFERENCE_FLOOR_KRX_PER_USD_H19)
-}
-
-/// Least `inference_reward`, in sompi, that obligates the miners of `tier` to answer a request
-/// whose prompt takes `sealed_len` bytes, that announces `prompt_tokens` (0 = none) and asks for
-/// `max_tokens`.
-pub fn inference_reward_guaranteed_h19(tier: u8, sealed_len: usize, prompt_tokens: u32, max_tokens: u32) -> Option<u64> {
-    inference_price_split_h19(tier, sealed_len, prompt_tokens, max_tokens, INFERENCE_GUARANTEED_KRX_PER_USD_H19).map(|(reward, _)| reward)
+/// `(inference_reward, priority_fee)`, in sompi, a request to `model_id` must pay at `rate`: its
+/// prompt takes `sealed_len` bytes, it announces `prompt_tokens` (0 = none) and asks for `max_tokens`.
+pub fn inference_price_h19(model_id: &[u8; 32], sealed_len: usize, prompt_tokens: u32, max_tokens: u32, rate: u64) -> Option<(u64, u64)> {
+    let tier = INFERENCE_PRICES_H19.iter().position(|(id, _)| id == model_id)?;
+    let units = priced_prompt_tokens_h19(tier as u8, sealed_len, prompt_tokens) + max_tokens as u64 * INFERENCE_ANSWER_PRICE_FACTOR_H19;
+    Some(crate::krx_rate::price_at_rate(INFERENCE_PRICES_H19[tier].1, units, rate))
 }
 
 // --- Proof-of-Model possession (post-PoW). See POM_CONSENSUS_SPEC.md. ---
@@ -2995,6 +2967,7 @@ pub struct OverrideParams {
     pub toccata_activation: Option<ForkActivation>,
     pub zk_precompiles_activation: Option<ForkActivation>,
     pub service_control_key: Option<keryx_hashes::Hash>,
+    pub krx_rate_key: Option<keryx_hashes::Hash>,
 }
 
 impl From<Params> for OverrideParams {
@@ -3034,6 +3007,7 @@ impl From<Params> for OverrideParams {
             toccata_activation: Some(p.toccata_activation),
             zk_precompiles_activation: Some(p.zk_precompiles_activation),
             service_control_key: Some(p.service_control_key),
+            krx_rate_key: Some(p.krx_rate_key),
         }
     }
 }
@@ -3043,6 +3017,9 @@ pub const SERVICE_CONTROL_KEY: [u8; 32] = [
     0x1c, 0x27, 0xef, 0x9f, 0x7d, 0xbd, 0xc5, 0x94, 0xb4, 0x52, 0x7b, 0xf3, 0x9e, 0xde, 0x74, 0xf4,
     0xbe, 0xcc, 0x84, 0x03, 0x98, 0xa8, 0xb3, 0x68, 0x12, 0xe9, 0xa7, 0x7d, 0xb6, 0x2e, 0x9d, 0x24,
 ];
+
+/// Key of the address that publishes the KRX rate; zero is no key, so nobody publishes.
+pub const KRX_RATE_KEY: [u8; 32] = [0; 32];
 
 /// Consensus parameters. Contains settings and configurations which are consensus-sensitive.
 /// Changing one of these on a network node would exclude and prevent it from reaching consensus
@@ -3389,6 +3366,8 @@ pub struct Params {
     pub h19_activation: ForkActivation,
     /// Key of the address that pays for control requests.
     pub service_control_key: keryx_hashes::Hash,
+    /// Key of the address whose KRX rate publications count.
+    pub krx_rate_key: keryx_hashes::Hash,
     /// DAA window during which an escrow claim stays burnable (`collateral::SERVICE_BURNABLE_WINDOW_DAA`
     /// on mainnet; shrunk on test networks together with the depths).
     pub service_burnable_window_daa: u64,
@@ -3755,6 +3734,7 @@ impl Params {
             h18_activation: self.h18_activation,
             h19_activation: self.h19_activation,
             service_control_key: overrides.service_control_key.unwrap_or(self.service_control_key),
+            krx_rate_key: overrides.krx_rate_key.unwrap_or(self.krx_rate_key),
             service_burnable_window_daa: overrides.service_burnable_window_daa.unwrap_or(self.service_burnable_window_daa),
 
             chain_anchor: self.chain_anchor,
@@ -3998,6 +3978,7 @@ pub const MAINNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
+    krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: Some((CHAIN_ANCHOR_HASH, CHAIN_ANCHOR_DAA)),
     service_state_checkpoint: Some((SERVICE_STATE_CHECKPOINT_DAA, SERVICE_STATE_CHECKPOINT)),
@@ -4161,6 +4142,7 @@ pub const TESTNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::new(TESTNET_H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(TESTNET_H19_ACTIVATION_DAA),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
+    krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: 6_000,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -4288,6 +4270,7 @@ pub const SIMNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
+    krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -4409,6 +4392,7 @@ pub const DEVNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
+    krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     chain_anchor: None,
     service_state_checkpoint: None,
@@ -4786,39 +4770,32 @@ mod pad_table_tests {
     fn h19_prices_follow_the_tier_the_size_and_the_answer() {
         assert_eq!(INFERENCE_PRICES_H19.iter().map(|(id, _)| *id).collect::<Vec<_>>(), POM_TIERS_H19.iter().map(|t| t.model_id).collect::<Vec<_>>());
         assert!(INFERENCE_PRICES_H19.windows(2).all(|w| w[0].1 < w[1].1));
-        let floor = |model: &[u8; 32], tokens| inference_price_floor_h19(model, 0, tokens, 0);
+        const USD: u64 = crate::krx_rate::RATE_UNITS_PER_USD;
+        const FLOOR: u64 = USD / 100;
+        let floor = |model: &[u8; 32], tokens| inference_price_h19(model, 0, tokens, 0, FLOOR);
         assert_eq!(floor(&KEV_4B_MODEL_ID, 0), Some((45_000, 5_000)));
         assert_eq!(floor(&KEV_4B_MODEL_ID, 1_000), Some((45_000, 5_000)));
         assert_eq!(floor(&KEV_4B_MODEL_ID, 1_001), Some((45_045, 5_005)));
-        assert_eq!(inference_price_h19(&KEV_4B_MODEL_ID, 0, 1_001, 0), Some((450, 51)));
+        assert_eq!(inference_price_h19(&KEV_4B_MODEL_ID, 0, 1_001, 0, USD), Some((450, 51)));
         // 64 000 tokens on the top tier: 0.0016 USD.
-        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 64_000, 0), Some((144_000, 16_000)));
+        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 64_000, 0, USD), Some((144_000, 16_000)));
         // 1 000 answer tokens cost 6 000 prompt tokens.
-        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 64_000, 1_000), inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 70_000, 0));
-        assert_eq!(inference_price_floor_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 0, 32_768), Some((44_461_800, 4_940_200)));
-        assert_eq!(inference_reward_guaranteed_h19(8, 0, 0, 32_768), Some(444_618_000));
+        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 64_000, 1_000, USD), inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 70_000, 0, USD));
+        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 0, 32_768, FLOOR), Some((44_461_800, 4_940_200)));
         assert_eq!(floor(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 64_000), Some((14_400_000, 1_600_000)));
-        assert_eq!(inference_reward_guaranteed_h19(8, 0, 64_000, 0), Some(144_000_000));
         // 0.017 USD per million on the 48 GB tier.
-        assert_eq!(inference_price_h19(&QWEN4_35B_A3B_MODEL_ID, 0, 1_000_000, 0), Some((1_530_000, 170_000)));
+        assert_eq!(inference_price_h19(&QWEN4_35B_A3B_MODEL_ID, 0, 1_000_000, 0, USD), Some((1_530_000, 170_000)));
         for retired in [QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, INKLING_2_MINI_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID] {
             assert_eq!(floor(&retired, 1_000), None);
         }
-        assert_eq!(inference_reward_guaranteed_h19(H19_TIER_COUNT as u8, 0, 1_000, 0), None);
         // A compressed prompt pays for its tokens, a prompt announced too short for its size.
         let units = |sealed, tokens| priced_prompt_tokens_h19(2, sealed, tokens);
         assert_eq!((units(23_606, 62_500), units(82_263, 31_500), units(250_000, 62_500)), (62_500, 31_500, 62_500));
         assert_eq!((units(131_072, 1), units(4_001, 1), units(10, 1)), (32_768, 1_001, 1_000));
         // Without an announcement it pays for all a responder may read.
         assert_eq!((units(0, 0), units(1_000, 0), units(50_000, 0)), (1_000, 10_000, 65_536));
-        for (tier, (model, _)) in INFERENCE_PRICES_H19.iter().enumerate() {
-            for (len, tokens) in [(0, 0), (1_001, 0), (1_001, 1), (64_000, 20_000), (512 * 1024, 65_536)] {
-                for max_tokens in [0, 1, 32_768] {
-                    let floor = inference_price_floor_h19(model, len, tokens, max_tokens).unwrap().0;
-                    assert!(floor < inference_reward_guaranteed_h19(tier as u8, len, tokens, max_tokens).unwrap());
-                }
-            }
-        }
+        // At the rate of 2026-12-19: 4.21 KRX for a 62 500-token prompt on the top tier.
+        assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_MODEL_ID, 0, 62_500, 256, KRX_RATE_INITIAL), Some((379_160_526, 42_128_948)));
     }
 
     #[test]

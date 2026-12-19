@@ -259,6 +259,10 @@ impl Rpc {
                 let result = rpc.get_tier_reserve_call(None, GetTierReserveRequest::default()).await?;
                 self.println(&ctx, result);
             }
+            RpcApiOps::GetKrxRate => {
+                let result = rpc.get_krx_rate_call(None, GetKrxRateRequest::default()).await?;
+                self.println(&ctx, result);
+            }
             RpcApiOps::GetServiceProviders => {
                 let result = rpc.get_service_providers_call(None, GetServiceProvidersRequest::default()).await?;
                 self.println(&ctx, result);

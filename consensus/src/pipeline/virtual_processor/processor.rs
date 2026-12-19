@@ -35,6 +35,7 @@ use crate::{
             relations::{DbRelationsStore, RelationsStoreReader},
             selected_chain::{DbSelectedChainStore, SelectedChainStore, SelectedChainStoreReader},
             statuses::{DbStatusesStore, StatusesStore, StatusesStoreBatchExtensions, StatusesStoreReader},
+            krx_rates::{DbKrxRatesStore, KrxRatesStoreReader},
             tier_reserve::{DbTierReserveStore, TierReserveStoreReader},
             tips::{DbTipsStore, TipsStoreReader},
             utxo_diffs::{DbUtxoDiffsStore, UtxoDiffsStoreReader},
@@ -150,6 +151,7 @@ pub struct VirtualStateProcessor {
     /// Proven PoM tier per block, read to scale the tier-reward coinbase split.
     pub(super) pom_tier_store: Arc<DbPomTierStore>,
     pub(super) tier_reserve_store: Arc<DbTierReserveStore>,
+    pub(super) krx_rates_store: Arc<DbKrxRatesStore>,
     /// RAM-only service-bond ledger (H6), folded along the committed selected chain.
     pub(super) service_ledger: parking_lot::Mutex<super::service_bond::ServiceLedgerSync>,
     /// Burned escrow outpoints (finality-deep misses), persisted counterpart in `service_burn_store`.
@@ -203,6 +205,7 @@ pub struct VirtualStateProcessor {
     /// H19 rules (see `params.h19_activation`).
     pub(super) h19_activation: ForkActivation,
     pub(super) service_control_key: Hash,
+    pub(super) krx_rate_key: Hash,
     /// Verifiable-inference activation (see `params.verifiable_inference_activation`).
     pub(super) verifiable_inference_activation: ForkActivation,
     /// Trace shape rule activation (see `params.trace_shape_activation`).
@@ -458,6 +461,7 @@ impl VirtualStateProcessor {
             block_transactions_store: storage.block_transactions_store.clone(),
             pom_tier_store: storage.pom_tier_store.clone(),
             tier_reserve_store: storage.tier_reserve_store.clone(),
+            krx_rates_store: storage.krx_rates_store.clone(),
             service_ledger: Default::default(),
             service_burned: Default::default(),
             service_burn_store: storage.service_burn_store.clone(),
@@ -490,6 +494,7 @@ impl VirtualStateProcessor {
             h18_activation: params.h18_activation,
             h19_activation: params.h19_activation,
             service_control_key: params.service_control_key,
+            krx_rate_key: params.krx_rate_key,
             verifiable_inference_activation: params.verifiable_inference_activation,
             trace_shape_activation: params.trace_shape_activation,
             trace_prefix_activation: params.trace_prefix_activation,
@@ -911,6 +916,7 @@ impl VirtualStateProcessor {
                                 ctx.mergeset_acceptance_data,
                                 ctx.pruning_sample_from_pov.expect("verified"),
                                 ctx.tier_reserve_after,
+                                ctx.krx_rates_after,
                                 smt_build,
                                 header.blue_score,
                             );
@@ -940,12 +946,16 @@ impl VirtualStateProcessor {
         acceptance_data: AcceptanceData,
         pruning_sample_from_pov: Hash,
         tier_reserve_after: Option<keryx_consensus_core::coinbase::TierReserve>,
+        krx_rates_after: Option<keryx_consensus_core::krx_rate::KrxRates>,
         smt_build: Option<keryx_smt_store::processor::SmtBuild>,
         blue_score: u64,
     ) {
         let mut batch = WriteBatch::default();
         if let Some(reserve) = tier_reserve_after {
             self.tier_reserve_store.insert_batch(&mut batch, current, reserve).unwrap();
+        }
+        if let Some(rates) = krx_rates_after {
+            self.krx_rates_store.insert_batch(&mut batch, current, rates).unwrap();
         }
         self.utxo_diffs_store.insert_batch(&mut batch, current, Arc::new(mergeset_diff)).unwrap();
         self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap();
@@ -2027,7 +2037,7 @@ impl VirtualStateProcessor {
         // Local admission policy over the same rules the block check enforces, evaluated at the
         // virtual score: no gate, and no way for it to reject a block a peer would accept.
         if self.model_cap_enforcement_activation.is_active(virtual_daa_score) {
-            check_ai_request_tx_payload_rules(&mutable_tx.tx, self.ai_reward_minimums(virtual_daa_score), self.ai_request_price(virtual_daa_score), self.reward_routing_activation.is_active(virtual_daa_score))
+            check_ai_request_tx_payload_rules(&mutable_tx.tx, self.ai_reward_minimums(virtual_daa_score), self.ai_request_price(virtual_daa_score, selected_parent), self.reward_routing_activation.is_active(virtual_daa_score))
                 .map_err(|e| TxRuleError::AiRequestPayloadRule(e.to_string()))?;
         }
         // Same admission rules as the block check: signed (v2) AiResponses only after the
@@ -2071,6 +2081,12 @@ impl VirtualStateProcessor {
         check_verifiable_inference_era(&mutable_tx.tx, virtual_daa_score, self.verifiable_inference_activation, self.trace_chain_activation, self.trace_seed_bind_activation, self.attention_activation, self.h18_activation)
             .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
         self.validate_mempool_transaction_in_utxo_context(mutable_tx, virtual_utxo_view, virtual_daa_score, args, selected_parent)?;
+        if mutable_tx.tx.is_krx_rate() {
+            let entries: Vec<_> = mutable_tx.entries.iter().flatten().cloned().collect();
+            if keryx_consensus_core::krx_rate::decode_publication(&mutable_tx.tx.payload).is_none() || !self.is_paid_by_rate_key(&entries) {
+                return Err(TxRuleError::AiRequestPayloadRule("KRX rate without effect".to_string()));
+            }
+        }
         Ok(())
     }
 
@@ -2186,6 +2202,16 @@ impl VirtualStateProcessor {
             self.h18_activation,
         )
         .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
+        // The price of a request moves too.
+        if tx.is_ai_request() && self.h19_activation.is_active(virtual_state.daa_score) {
+            check_ai_request_tx_payload_rules(
+                tx,
+                self.ai_reward_minimums(virtual_state.daa_score),
+                self.ai_request_price(virtual_state.daa_score, virtual_state.ghostdag_data.selected_parent),
+                self.reward_routing_activation.is_active(virtual_state.daa_score),
+            )
+            .map_err(|e| TxRuleError::AiRequestPayloadRule(e.to_string()))?;
+        }
         // Template transaction validation uses virtual's DAA score. This score is carried into the block as its
         // DAA score, and it must also serve as the POV DAA score because this is the only available POV at template time.
         //
@@ -2514,13 +2540,19 @@ impl VirtualStateProcessor {
             );
             panic!("tier reserve missing at the sink past the H18 gate");
         }
+        if self.h19_activation.is_active(self.headers_store.get_daa_score(sink).unwrap())
+            && self.krx_rates_store.get(sink).optional().unwrap().is_none()
+        {
+            error!("KRX rates missing at the sink {sink} past the H19 gate: this database was built by an older binary, resync from scratch");
+            panic!("KRX rates missing at the sink past the H19 gate");
+        }
     }
 
     /// Initializes UTXO state of genesis and points virtual at genesis.
     /// Note that pruning point-related stores are initialized by `init`
     pub fn process_genesis(self: &Arc<Self>) {
         // Write the UTXO state of genesis
-        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH, None, None, 0);
+        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH, None, None, None, 0);
 
         // Init the virtual selected chain store
         let mut batch = WriteBatch::default();

@@ -247,6 +247,9 @@ pub enum RuleError {
     #[error("request part tx {0}: {1}")]
     BadAiRequestPart(TransactionId, String),
 
+    #[error("KRX rate tx {0} before the H19 activation")]
+    KrxRateBeforeActivation(TransactionId),
+
     #[error("block carries {0} request part transactions, at most one is allowed")]
     TooManyAiRequestParts(usize),
 

@@ -571,6 +571,13 @@ async fn sanity_test() {
                     assert!(!response.active);
                 })
             }
+            KaspadPayloadOps::GetKrxRate => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    let response = rpc_client.get_krx_rate_call(None, GetKrxRateRequest::default()).await.unwrap();
+                    assert!(!response.active);
+                })
+            }
 
             KaspadPayloadOps::GetServiceProviders => {
                 let rpc_client = client.clone();

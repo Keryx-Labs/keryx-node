@@ -1207,6 +1207,17 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         })
     }
 
+    async fn get_krx_rate_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetKrxRateRequest,
+    ) -> RpcResult<GetKrxRateResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let (block_hash, daa_score, rates) = session.get_krx_rate(request.block_hash)?;
+        let (rate, accepted_rate) = rates.unwrap_or_default();
+        Ok(GetKrxRateResponse { block_hash, daa_score, active: rates.is_some(), rate, accepted_rate })
+    }
+
     async fn get_request_prompt_call(
         &self,
         _connection: Option<&DynRpcConnection>,

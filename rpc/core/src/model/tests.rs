@@ -1255,6 +1255,22 @@ mod mockery {
 
     test!(GetTierReserveResponse);
 
+    impl Mock for GetKrxRateRequest {
+        fn mock() -> Self {
+            GetKrxRateRequest { block_hash: Some(mock()) }
+        }
+    }
+
+    test!(GetKrxRateRequest);
+
+    impl Mock for GetKrxRateResponse {
+        fn mock() -> Self {
+            GetKrxRateResponse { block_hash: mock(), daa_score: mock(), active: true, rate: mock(), accepted_rate: mock() }
+        }
+    }
+
+    test!(GetKrxRateResponse);
+
     impl Mock for GetRequestPromptRequest {
         fn mock() -> Self {
             GetRequestPromptRequest { request_hash: mock() }

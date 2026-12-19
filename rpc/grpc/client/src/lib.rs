@@ -270,6 +270,7 @@ impl RpcApi for GrpcClient {
     route!(get_service_providers_call, GetServiceProviders);
     route!(get_awaited_openings_call, GetAwaitedOpenings);
     route!(get_tier_reserve_call, GetTierReserve);
+    route!(get_krx_rate_call, GetKrxRate);
     route!(get_request_prompt_call, GetRequestPrompt);
     route!(get_balance_by_address_call, GetBalanceByAddress);
     route!(get_balances_by_addresses_call, GetBalancesByAddresses);

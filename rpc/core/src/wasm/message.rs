@@ -411,6 +411,42 @@ try_from! ( args: GetTierReserveResponse, IGetTierReserveResponse, {
 });
 
 declare! {
+    IGetKrxRateRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetKrxRateRequest {
+        blockHash?: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: IGetKrxRateRequest, GetKrxRateRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetKrxRateResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetKrxRateResponse {
+        blockHash: HexString;
+        daaScore: bigint;
+        active: boolean;
+        rate: bigint;
+        acceptedRate: bigint;
+    }
+    "#,
+}
+
+try_from! ( args: GetKrxRateResponse, IGetKrxRateResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+declare! {
     IGetCoinSupplyRequest,
     r#"
     /**
