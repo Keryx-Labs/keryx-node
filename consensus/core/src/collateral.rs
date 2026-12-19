@@ -843,6 +843,15 @@ pub fn assign_index(seed: &[u8; 32], n: usize) -> Option<usize> {
 
 /// Number of escrow claims burned at the first consecutive missed assignment.
 pub const STRIKE_1_BURN_CLAIMS: u32 = 5;
+/// From H19 the first miss burns this share of the pending escrow claims, in percent.
+pub const STRIKE_1_BURN_PERCENT_H19: usize = 25;
+/// Escrow claims the first miss burns from H19, at least.
+pub const STRIKE_1_BURN_MIN_H19: usize = 20;
+
+/// Escrow claims the first miss burns from H19 out of `pending` ones, before the cap to `pending`.
+pub fn first_strike_claims_h19(pending: usize) -> u32 {
+    (pending * STRIKE_1_BURN_PERCENT_H19).div_ceil(100).max(STRIKE_1_BURN_MIN_H19) as u32
+}
 
 /// Minimum DAA between two consecutive strikes on the same miner (~1 h). Any further miss inside
 /// this interval is a no-op: it neither escalates the strike count nor burns escrow.
@@ -2264,7 +2273,7 @@ impl ServiceLedger {
                         }
                         let count = self.consecutive_misses(&sid) + 1;
                         self.strikes.insert(sid, StrikeEntry { count, last_daa: daa });
-                        let penalty = strike_penalty_at(count, is_established(miner), self.v2_at(daa));
+                        let penalty = self.strike_penalty_of(miner, count, is_established(miner), daa);
                         let burned = self.burn(miner, penalty);
                         if penalty == ServicePenalty::Suspend {
                             // The third strike executes the full drain and the suspension; the
@@ -2704,7 +2713,7 @@ impl ServiceLedger {
                         continue;
                     }
                     let count = if tr.uniform_strikes { self.consecutive_misses(&sid) + 1 } else { (self.consecutive_misses(&sid) + 1).max(2) };
-                    let penalty = strike_penalty_at(count, is_established(miner), self.v2_at(daa));
+                    let penalty = self.strike_penalty_of(miner, count, is_established(miner), daa);
                     self.strikes.insert(sid, StrikeEntry { count, last_daa: daa });
                     let burned = self.burn(miner, penalty);
                     if penalty == ServicePenalty::Suspend {
@@ -2742,7 +2751,7 @@ impl ServiceLedger {
                 }
                 let count = self.consecutive_misses(&sid) + 1;
                 self.strikes.insert(sid, StrikeEntry { count, last_daa: daa });
-                let penalty = strike_penalty_at(count, is_established(miner), self.v2_at(daa));
+                let penalty = self.strike_penalty_of(miner, count, is_established(miner), daa);
                 let burned = self.burn(miner, penalty);
                 if penalty == ServicePenalty::Suspend {
                     self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: daa });
@@ -2769,6 +2778,16 @@ impl ServiceLedger {
             self.strike_state(identity).map(|e| e.last_daa).unwrap_or(0)
         } else {
             0
+        }
+    }
+
+    /// Penalty of the `count`-th consecutive miss of `miner` at `daa`.
+    fn strike_penalty_of(&self, miner: &Hash, count: u32, established: bool, daa: u64) -> ServicePenalty {
+        match strike_penalty_at(count, established, self.v2_at(daa)) {
+            ServicePenalty::BurnClaims(_) if lineup_from(self.lineup_gates, daa) == Lineup::H19 => {
+                ServicePenalty::BurnClaims(first_strike_claims_h19(self.vault.get(miner).map_or(0, |c| c.len())))
+            }
+            penalty => penalty,
         }
     }
 
@@ -6036,6 +6055,39 @@ mod tests {
         assert_eq!(misses[0].burned.len(), STRIKE_1_BURN_CLAIMS as usize);
         // The remaining claims stay locked instead of being drained.
         assert_eq!(ledger.vault_claims(&a).len(), 7 - STRIKE_1_BURN_CLAIMS as usize);
+    }
+
+    /// From H19 the first miss takes a quarter of the pending claims, 20 at least, the newest first;
+    /// before it, five.
+    #[test]
+    fn first_miss_burns_a_share_of_the_pending_claims_from_h19() {
+        use super::{EscrowClaim, first_strike_claims_h19};
+        use crate::tx::TransactionOutpoint;
+
+        assert_eq!([0, 1, 79, 80, 81, 84, 85, 360_000].map(first_strike_claims_h19), [20, 20, 20, 20, 21, 21, 22, 90_000]);
+
+        let (a, b) = (Hash::from_bytes([1u8; 32]), Hash::from_bytes([2u8; 32]));
+        let burned = |gate: u64, pending: u64| {
+            let mut ledger = ServiceLedger::default();
+            ledger.set_window_v2_activation(0);
+            ledger.set_h18_activation(0);
+            ledger.set_h19_activation(gate);
+            let claim = |n: u64| EscrowClaim { outpoint: TransactionOutpoint::new(n.into(), 1), value: n, daa: 10_000 };
+            let mut escrows: Vec<(Hash, EscrowClaim)> = (1..=pending).map(|n| (a, claim(n))).collect();
+            escrows.push((b, claim(1_000_000)));
+            let set = [a];
+            ledger.on_chain_block(10_000, &[([1u8; 32], 0, 256)], &[], &escrows, |_| true, cohort_of(&set));
+            ledger.on_chain_block(10_001, &[], &[], &[], |_| true, cohort_of(&set));
+            let misses = ledger.on_chain_block(10_002 + service_window_daa_at(0, 256, true), &[], &[], &[], |_| true, cohort_of(&set)).misses;
+            assert_eq!(misses.len(), 1);
+            let values: Vec<u64> = misses[0].burned.iter().map(|c| c.value).collect();
+            assert_eq!(values, (1..=pending).rev().take(values.len()).collect::<Vec<_>>(), "the newest claims burn first");
+            assert_eq!(ledger.vault_claims(&a).len() as u64, pending - values.len() as u64);
+            assert_eq!(ledger.vault_claims(&b).len(), 1, "another miner keeps his claims");
+            values.len()
+        };
+        assert_eq!([7, 20, 60, 400].map(|n| burned(0, n)), [7, 20, 20, 100]);
+        assert_eq!([7, 20, 60, 400].map(|n| burned(u64::MAX, n)), [5; 4]);
     }
 
     #[test]
