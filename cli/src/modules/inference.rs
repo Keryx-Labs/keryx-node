@@ -4,7 +4,7 @@ use keryx_consensus_core::collateral::{
 };
 use keryx_consensus_core::config::params::{
     CERNO_27B_MODEL_ID, GEMMA_4_26B_A4B_SMALL_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
-    GLM_5_3_FLASH_MODEL_ID, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
+    GLM_5_3_FLASH_MODEL_ID, INFERENCE_PRICE_MIN_TOKENS_H19, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
     inference_price_floor_h19, inference_price_h19, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
     QWEN3_5_9B_ABLITERATED_MODEL_ID, QWEN3_6_27B_MODEL_ID, QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
     safe_prompt_len, service_tiers,
@@ -22,7 +22,7 @@ use keryx_inference::{
 use keryx_rpc_core::{RpcHash, RpcTransaction};
 use keryx_txscript::pay_to_address_script;
 use keryx_verifiable_inference::decision::{
-    ANSWER_MAGIC, DecisionAnswer, DecisionOption, DecisionRequest, MAX_OPTIONS, QuestionType, probabilities,
+    ANSWER_MAGIC, CERNO_REPEAT_CHARS, DecisionAnswer, DecisionOption, DecisionRequest, MAX_OPTIONS, QuestionType, probabilities,
 };
 use keryx_wallet_core::account::{BIP32_ACCOUNT_KIND, KEYPAIR_ACCOUNT_KIND};
 use std::str::FromStr;
@@ -55,6 +55,8 @@ const MODEL_NAMES: [([u8; 32], &str); 18] = [
 const MIN_CHANGE_SOMPI: u64 = SOMPI_PER_KASPA;
 const MAX_INPUTS: usize = 32;
 const DEFAULT_MAX_TOKENS: u32 = 256;
+/// Tokens the template of a decision adds to each option, at most.
+const OPTION_TOKENS: u32 = 8;
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
 /// Window of the providers a request is sealed to beyond the current cohort (~30 min at 10 BPS),
 /// so miners that return before the request arms can read it too.
@@ -209,8 +211,19 @@ impl Inference {
     ) -> Result<()> {
         let params = Params::from(ctx.wallet().network_id()?);
         let h19 = params.h19_activation.is_active(daa);
-        let (floor_reward, floor_fee) = inference_price_floor_h19(&model_id, plain.len(), max_tokens).filter(|_| h19).unwrap_or((0, MIN_AI_REQUEST_PRIORITY_FEE));
-        let (unit_reward, unit_fee) = inference_price_h19(&model_id, plain.len(), max_tokens).filter(|_| h19).unwrap_or((0, 0));
+        let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
+        let estimate = match decision {
+            Some(request) => decision_token_estimate(request, model_id == CERNO_27B_MODEL_ID),
+            None => token_estimate(&String::from_utf8_lossy(plain)),
+        };
+        let tier = service_tiers(true, lineup).iter().position(|t| t.model_id == model_id).unwrap_or_default() as u8;
+        let room = safe_prompt_len(tier, max_tokens, lineup).unwrap_or(u32::MAX).max(1);
+        let prompt_tokens = estimate.max(INFERENCE_PRICE_MIN_TOKENS_H19 as u32).min(room);
+        if h19 && estimate > room {
+            tprintln!(ctx, "The prompt takes about {estimate} tokens and the model reads {room}: its middle may be cut.");
+        }
+        let (floor_reward, floor_fee) = inference_price_floor_h19(&model_id, plain.len(), prompt_tokens, max_tokens).filter(|_| h19).unwrap_or((0, MIN_AI_REQUEST_PRIORITY_FEE));
+        let (unit_reward, unit_fee) = inference_price_h19(&model_id, plain.len(), prompt_tokens, max_tokens).filter(|_| h19).unwrap_or((0, 0));
         let at_rate = |unit: u64, floor: u64| options.rate.map(|rate| ((unit as f64 / rate).ceil() as u64).max(floor));
         let fee = match options.fee {
             Some(fee) => fee,
@@ -277,8 +290,7 @@ impl Inference {
         // Seal the prompt: only the tier's escrow keys can open it, and only this secret opens the answers.
         let seal = if params.verifiable_inference_activation.is_active(daa) { seal_request } else { seal_request_v1 };
         let (payload, parts, secret) = if h19 {
-            // A token spans at least one byte.
-            seal_request_h19(model_id, max_tokens, reward, fee, plain, plain.len() as u32, &recipients)
+            seal_request_h19(model_id, max_tokens, reward, fee, plain, prompt_tokens, &recipients)
         } else {
             seal(model_id, max_tokens, reward, fee, plain, &recipients).map(|(payload, secret)| (payload, Vec::new(), secret))
         }
@@ -616,6 +628,70 @@ fn inflate_answer(body: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Letters and digits past which a run without a break is not read as words.
+const LONG_RUN: usize = 30;
+
+/// Tokens `text` takes with any model of the lineup, rounded up by a fifth. MUST match the web
+/// wallet's `tokenEstimate`.
+fn token_estimate(text: &str) -> u32 {
+    #[derive(PartialEq)]
+    enum Last {
+        Start,
+        Lower,
+        Upper,
+        Digit,
+        Space,
+        Line,
+        Sign,
+        Other,
+    }
+    let word = |n: usize| match n {
+        0 => 0,
+        1..=14 => 10 + n.saturating_sub(4),
+        _ => 5 * n,
+    };
+    let run = |cost: usize, len: usize| if len > LONG_RUN { cost.max(9 * len) } else { cost };
+    // in tenths of a token
+    let (mut tenths, mut letters, mut len, mut cost, mut last) = (0, 0, 0, 0, Last::Start);
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            if c.is_ascii_digit() || (c.is_ascii_uppercase() && last == Last::Lower) {
+                cost += word(letters);
+                letters = 0;
+            }
+            if c.is_ascii_digit() { cost += 10 } else { letters += 1 }
+            len += 1;
+            last = if c.is_ascii_digit() { Last::Digit } else if c.is_ascii_uppercase() { Last::Upper } else { Last::Lower };
+            continue;
+        }
+        tenths += run(cost + word(letters), len);
+        (letters, len, cost) = (0, 0, 0);
+        (tenths, last) = match c {
+            ' ' => (tenths + if matches!(last, Last::Space | Last::Line) { 2 } else { 0 }, Last::Space),
+            '\n' | '\t' | '\r' => (tenths + if last == Last::Line { 3 } else { 8 }, Last::Line),
+            '\0'..='\x7f' => (tenths + if last == Last::Sign { 6 } else { 9 }, Last::Sign),
+            '\u{80}'..='\u{24f}' | '\u{900}'..='\u{ffff}' => (tenths + 12, Last::Other),
+            '\u{250}'..='\u{58f}' => (tenths + 8, Last::Other),
+            '\u{590}'..='\u{8ff}' => (tenths + 11, Last::Other),
+            _ => (tenths + 30, Last::Other),
+        };
+    }
+    tenths += run(cost + word(letters), len);
+    (tenths * 12).div_ceil(100).min(text.len()).min(u32::MAX as usize) as u32
+}
+
+/// Tokens the prompt of a decision takes, its template left out; `repeats` when the model reads a
+/// short request twice.
+fn decision_token_estimate(request: &DecisionRequest, repeats: bool) -> u32 {
+    let chars = |s: &str| s.chars().count();
+    let (mut tokens, mut size) = (token_estimate(&request.state) + token_estimate(&request.instructions), chars(&request.state) + chars(&request.instructions));
+    for o in &request.options {
+        tokens += token_estimate(&o.key) + token_estimate(&o.description) + OPTION_TOKENS;
+        size += chars(&o.key) + chars(&o.description);
+    }
+    if repeats && size <= CERNO_REPEAT_CHARS { 2 * tokens } else { tokens }
+}
+
 /// Readable form of an answer: its text, or the options of a decision by decreasing probability.
 fn answer_text(decision: Option<&DecisionRequest>, body: &[u8]) -> String {
     let body = &inflate_answer(body)[..];
@@ -686,6 +762,25 @@ fn read_text_argument(words: &[String]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_estimates_match_the_web_wallet() {
+        for (text, tokens) in [
+            ("", 0),
+            ("Hello, world!", 5),
+            ("fn main() {\n    let parsedOptions = 42;\n}", 18),
+            ("Quelle est la capitale de la France ?", 11),
+            ("日本語のテキスト", 12),
+            (&"deadbeef".repeat(8), 64),
+        ] {
+            assert_eq!(token_estimate(text), tokens, "{text}");
+        }
+        let option = |key: &str| DecisionOption { key: key.into(), description: String::new() };
+        let request = DecisionRequest { kind: QuestionType::Choice, state: "Hello, world!".into(), instructions: String::new(), options: vec![option("a"), option("b")] };
+        assert_eq!((decision_token_estimate(&request, false), decision_token_estimate(&request, true)), (23, 46));
+        let long = DecisionRequest { state: "word ".repeat(3_000), ..request };
+        assert_eq!(decision_token_estimate(&long, false), decision_token_estimate(&long, true));
+    }
 
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()

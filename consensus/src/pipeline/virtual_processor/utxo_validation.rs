@@ -2411,13 +2411,15 @@ fn historical_anchor_override(outpoint: &TransactionOutpoint) -> Option<u64> {
 pub(super) enum RequestPrice {
     /// The base of its model plus this surcharge per 64 requested tokens, and a flat fee.
     PerStep(u64),
-    /// By its model, the size of its sealed prompt and the answer it asks for, from `h19_activation`.
+    /// By its model, the tokens and size of its sealed prompt and the answer it asks for, from `h19_activation`.
     BySize,
 }
 
-/// Bytes of the sealed prompt, the envelope around it not counted.
-fn sealed_prompt_len(prompt: &[u8]) -> usize {
-    super::service_bond::plaintext_prompt_len(prompt) as usize
+/// Bytes of the sealed prompt, the envelope around it not counted, and the tokens it announces
+/// (0 = none).
+fn sealed_prompt_size(prompt: &[u8]) -> (usize, u32) {
+    let announced = keryx_inference::PrivateRequestEnvelope::parse(prompt).ok().and_then(|e| e.prompt_tokens).unwrap_or(0);
+    (super::service_bond::plaintext_prompt_len(prompt) as usize, announced)
 }
 
 /// The `AiRequest` rules that need nothing but the transaction itself: the per-model
@@ -2431,7 +2433,12 @@ fn check_ai_request_payload_rules(
     minimums: &[([u8; 32], u64)],
     price: RequestPrice,
 ) -> BlockProcessResult<()> {
-    let sized = (price == RequestPrice::BySize).then(|| inference_price_floor_h19(&req.model_id, sealed_prompt_len(&req.prompt), req.max_tokens)).flatten();
+    let sized = (price == RequestPrice::BySize)
+        .then(|| {
+            let (sealed_len, prompt_tokens) = sealed_prompt_size(&req.prompt);
+            inference_price_floor_h19(&req.model_id, sealed_len, prompt_tokens, req.max_tokens)
+        })
+        .flatten();
     let reward_min = match (sized, price) {
         (Some((reward, _)), _) => Some(reward),
         (None, RequestPrice::PerStep(step)) => minimums
@@ -2902,28 +2909,38 @@ mod tests {
     }
 
     #[test]
-    fn from_h19_a_request_is_priced_by_its_sealed_size_and_its_answer() {
+    fn from_h19_a_request_is_priced_by_its_tokens_its_size_and_its_answer() {
         use keryx_consensus_core::config::params::{GEMMA_4_26B_A4B_SMALL_MODEL_ID, INFERENCE_REWARD_MINIMUMS_H18, INKLING_2_MINI_MODEL_ID, QWEN3_8_27B_MODEL_ID};
-        use keryx_inference::{escrow_pubkey_of, seal_request};
+        use keryx_inference::{escrow_pubkey_of, seal_request, seal_request_h19};
         let keys: Vec<[u8; 32]> = (1..=20u8).map(|b| escrow_pubkey_of(&[b; 32]).unwrap()).collect();
         let vault = ScriptPublicKey::new(0, keryx_inference::INFERENCE_VAULT_SCRIPT.to_vec().into());
-        let check_answer = |model, max_tokens, reward, fee, len: usize, recipients: usize, price| {
-            let payload = seal_request(model, max_tokens, reward, fee, &vec![b'p'; len], &keys[..recipients]).unwrap().0.serialize();
+        let check_sized = |model, max_tokens, reward, fee, (len, tokens): (usize, u32), recipients: usize, price| {
+            let prompt = vec![b'p'; len];
+            let payload = match tokens {
+                0 => seal_request(model, max_tokens, reward, fee, &prompt, &keys[..recipients]).unwrap().0,
+                t => seal_request_h19(model, max_tokens, reward, fee, &prompt, t, &keys[..recipients]).unwrap().0,
+            };
+            let payload = payload.serialize();
             let outputs = vec![TransactionOutput::new(1, ScriptPublicKey::new(0, vec![].into())), TransactionOutput::new(reward, vault.clone())];
             let tx = Transaction::new(0, vec![], outputs, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, payload);
             check_ai_request_tx_payload_rules(&tx, INFERENCE_REWARD_MINIMUMS_H18, price, true)
         };
+        let check_answer = |model, max_tokens, reward, fee, len: usize, recipients, price| check_sized(model, max_tokens, reward, fee, (len, len as u32), recipients, price);
         let check = |model, reward, fee, len, recipients, price| check_answer(model, 0, reward, fee, len, recipients, price);
         let by_size = RequestPrice::BySize;
-        let (reward, fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 0).unwrap();
+        let (reward, fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 50_000, 0).unwrap();
         assert_eq!((reward, fee), (4_500_000, 500_000));
-        let (long_reward, long_fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 10_000).unwrap();
+        let (long_reward, long_fee) = inference_price_floor_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 50_000, 10_000).unwrap();
         assert_eq!((long_reward, long_fee), (9_900_000, 1_100_000));
         assert!(check_answer(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 10_000, long_reward, long_fee, 50_000, 1, by_size).is_ok());
         assert!(matches!(
             check_answer(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 10_001, long_reward, long_fee, 50_000, 1, by_size),
             Err(AiRequestInferenceRewardBelowMinimum(..))
         ));
+        let size = |len, tokens| check_sized(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 0, reward, fee, (len, tokens), 1, by_size);
+        assert!(size(20_000, 50_000).is_ok());
+        assert!(matches!(size(20_000, 50_001), Err(AiRequestInferenceRewardBelowMinimum(..))), "a short sealed prompt pays for its tokens");
+        assert!(matches!(size(20_000, 0), Err(AiRequestInferenceRewardBelowMinimum(..))), "no announcement");
         for recipients in [1, 20] {
             assert!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward, fee, 50_000, recipients, by_size).is_ok(), "the envelope is not charged");
         }

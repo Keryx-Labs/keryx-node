@@ -1002,7 +1002,7 @@ const SERVICE_PROMPT_RATE_H19: u64 = 5;
 const SEALED_BYTE_TOKENS_H19: u32 = 10;
 
 /// Most prompt tokens the window of a request of `tier` counts for `prompt_len` sealed bytes.
-fn prompt_tokens_bound(tier: u8, prompt_len: u32, lineup: Lineup) -> u32 {
+pub(crate) fn prompt_tokens_bound(tier: u8, prompt_len: u32, lineup: Lineup) -> u32 {
     if lineup != Lineup::H19 {
         return prompt_len;
     }
@@ -1449,7 +1449,7 @@ impl PendingRequest {
     /// Whether the reward is below the one that obligates a miner to answer.
     fn is_optional(&self, lineup: Lineup) -> bool {
         lineup == Lineup::H19
-            && crate::config::params::inference_reward_guaranteed_h19(self.tier, self.prompt_len as usize, self.max_tokens)
+            && crate::config::params::inference_reward_guaranteed_h19(self.tier, self.prompt_len as usize, self.prompt_tokens, self.max_tokens)
                 .is_some_and(|guaranteed| self.reward < guaranteed)
     }
 }
@@ -7999,7 +7999,7 @@ mod tests {
                 let mut net = draw_net(2);
                 net.own_shape = true;
                 net.prompt_len = Some(1_000);
-                net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, 256).unwrap();
+                net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, 0, 256).unwrap();
                 net.ledger.set_h18_activation(0);
                 net.ledger.set_h19_activation(if h19 { 0 } else { u64::MAX });
                 net.fold(100, chain(1), &[(RH, 256)], &[]);
@@ -8016,7 +8016,7 @@ mod tests {
 
         #[test]
         fn from_h19_a_request_below_the_guaranteed_price_obligates_nobody() {
-            let guaranteed = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, 256).unwrap();
+            let guaranteed = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, 0, 256).unwrap();
             for (h19, reward, optional) in [(true, guaranteed - 1, true), (true, guaranteed, false), (false, guaranteed - 1, false)] {
                 let mut net = draw_net(2);
                 net.prompt_len = Some(1_000);
@@ -8121,7 +8121,7 @@ mod tests {
         /// of the judgement.
         fn tier_miss(net: &mut Net, at: u64, rh: [u8; 32], tier: u8) -> (Vec<ServiceMiss>, u64) {
             net.tier = tier;
-            net.reward = crate::config::params::inference_reward_guaranteed_h19(tier, 1_000, 256).unwrap();
+            net.reward = crate::config::params::inference_reward_guaranteed_h19(tier, 1_000, 0, 256).unwrap();
             net.fold(at, chain(1), &[(rh, 256)], &[]);
             for daa in at + 1..at + 400_000 {
                 let out = net.fold(daa, chain((daa % 200) as u8 + 2), &[], &[]);
@@ -8135,7 +8135,7 @@ mod tests {
         /// Asks `rh` on `tier` at `at`; the producer answers once drawn.
         fn tier_serve(net: &mut Net, at: u64, rh: [u8; 32], tier: u8) -> FoldOutcome {
             net.tier = tier;
-            net.reward = crate::config::params::inference_reward_guaranteed_h19(tier, 1_000, 256).unwrap();
+            net.reward = crate::config::params::inference_reward_guaranteed_h19(tier, 1_000, 0, 256).unwrap();
             net.fold(at, chain(1), &[(rh, 256)], &[]);
             net.fold(at + 1, chain(2), &[], &[]);
             net.fold(at + 11, chain(3), &[], &[]);
@@ -8199,7 +8199,7 @@ mod tests {
             net.own_shape = true;
             net.prompt_len = Some(1_000);
             net.prompt_tokens = if tokens > 0 { vec![(RH, tokens)] } else { Vec::new() };
-            net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, 256).unwrap();
+            net.reward = crate::config::params::inference_reward_guaranteed_h19(0, 1_000, tokens, 256).unwrap();
             net.ledger.set_h18_activation(0);
             net.ledger.set_h19_activation(0);
             net.fold(100, chain(1), &[(RH, 256)], &[]);
