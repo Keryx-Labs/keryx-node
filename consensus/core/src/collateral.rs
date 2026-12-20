@@ -951,9 +951,7 @@ pub const SERVICE_WINDOW_BASE_DAA_V2: u64 = 3_000;
 /// nonsense values.
 pub const AI_REQUEST_MAX_TOKENS_CAP: u32 = 4_096;
 /// The same from `h19_activation`, for each tier.
-pub const AI_REQUEST_MAX_TOKENS_CAPS_H19: &[u32] = &[16_384, 16_384, 16_384, 16_384, 16_384, 32_768, 32_768, 32_768, 32_768];
-
-const _: () = assert!(AI_REQUEST_MAX_TOKENS_CAPS_H19.len() == crate::config::params::H19_TIER_COUNT);
+pub const AI_REQUEST_MAX_TOKENS_CAPS_H19: &[u32] = &[AI_REQUEST_MAX_TOKENS_CAP; crate::config::params::H19_TIER_COUNT];
 
 /// Most tokens a request to `tier` may ask for.
 pub fn max_tokens_cap(tier: u8, lineup: Lineup) -> u32 {
@@ -996,7 +994,7 @@ pub const SERVICE_WINDOW_RATE_V3: [u64; 5] = [90, 180, 85, 70, 35];
 pub const SERVICE_WINDOW_RATE_H18: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35];
 
 /// The same allowance for each `POM_TIERS_H19` tier.
-pub const SERVICE_WINDOW_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35, 35];
+pub const SERVICE_WINDOW_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 70, 35, 35, 35];
 
 const _: () = assert!(
     SERVICE_WINDOW_RATE_H18.len() == crate::config::params::POM_TIERS_H18.len()
@@ -8381,18 +8379,18 @@ mod tests {
         fn from_h19_an_audit_follows_the_tokens_generated() {
             let (h18, h19) = (Lineup::H18, Lineup::H19);
             assert_eq!(first_opening_window_daa(2, 4_096, 100, true, h18), service_window_daa_at(2, 4_096, true));
-            assert_eq!(first_opening_window_daa(2, 16_384, 100, true, h19), 3_000 + 3 * 85);
+            assert_eq!(first_opening_window_daa(2, 4_096, 100, true, h19), 3_000 + 3 * 85);
             assert_eq!(first_opening_window_daa(2, 50, 100, true, h19), 3_000 + 3 * 43);
-            assert_eq!(attn_phase_window_daa(2, 16_384, 1_000, 1_100, h19), 3_000 + 100 + 2 * 85);
-            assert_eq!(service_work_daa(5, 0, u32::MAX, h19), 11_469);
+            assert_eq!(attn_phase_window_daa(2, 4_096, 1_000, 1_100, h19), 3_000 + 100 + 2 * 85);
+            assert_eq!(service_work_daa(5, 0, u32::MAX, h19), 2_868);
             assert_eq!(service_work_daa(5, 0, u32::MAX, h18), 1_434);
         }
 
         #[test]
-        fn the_answer_cap_follows_the_tier_from_h19() {
+        fn the_answer_cap_is_the_same_on_every_tier() {
             use crate::config::params::{DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID};
-            for (model, cap) in [(INKLING_2_MINI_Q6_MODEL_ID, 16_384), (QWEN4_35B_A3B_MODEL_ID, 32_768), (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 32_768), ([0xEE; 32], 4_096)] {
-                assert_eq!(model_max_tokens_cap(&model, Lineup::H19), cap);
+            for model in [INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, [0xEE; 32]] {
+                assert_eq!(model_max_tokens_cap(&model, Lineup::H19), 4_096);
                 assert_eq!(model_max_tokens_cap(&model, Lineup::H18), 4_096);
             }
         }
