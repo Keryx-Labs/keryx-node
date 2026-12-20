@@ -7,7 +7,7 @@ use keryx_consensus_core::config::params::{
     GLM_5_3_FLASH_MODEL_ID, INFERENCE_PRICE_MIN_TOKENS_H19, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
     inference_price_h19, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
     QWEN3_5_9B_ABLITERATED_MODEL_ID, QWEN3_6_27B_MODEL_ID, QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
-    safe_prompt_len, service_tiers,
+    max_split_prompt_len_h19, safe_prompt_len, service_tiers,
 };
 use keryx_consensus_core::constants::{SOMPI_PER_KASPA, TX_VERSION};
 use keryx_consensus_core::sign::{Signed, sign_with_multiple_v2};
@@ -174,12 +174,16 @@ impl Inference {
         };
         let request = parse_decision(options.kind.as_deref(), state, &options.words.join(" "))?;
         let plain = request.encode();
-        let tier = service_tiers(true, lineup).iter().position(|t| t.model_id == model_id).unwrap_or_default() as u8;
-        let limit = safe_prompt_len(tier, 0, lineup).unwrap_or_default() as usize;
-        if plain.len() > limit {
-            return Err(Error::custom(format!("the decision takes {} bytes, the model accepts {limit}", plain.len())));
+        let (body, limit) = if lineup == Lineup::H19 {
+            (deflate_if_shorter(plain), max_split_prompt_len_h19(&model_id).unwrap_or_default())
+        } else {
+            let tier = service_tiers(true, lineup).iter().position(|t| t.model_id == model_id).unwrap_or_default() as u8;
+            (plain, safe_prompt_len(tier, 0, lineup).unwrap_or_default() as usize)
+        };
+        if body.len() > limit {
+            return Err(Error::custom(format!("the decision takes {} bytes, the model accepts {limit}", body.len())));
         }
-        self.submit(ctx, &options, model_id, daa, 0, &plain, Some(&request)).await
+        self.submit(ctx, &options, model_id, daa, 0, &body, Some(&request)).await
     }
 
     /// The model named by the options at the node's DAA score, that score and its lineup.
@@ -617,6 +621,17 @@ fn parse_decision(kind: Option<&str>, state: String, line: &str) -> Result<Decis
 const COMPRESSED_MAGIC: [u8; 4] = [0x00, b'K', b'Z', 0x01];
 const MAX_INFLATED_LEN: u64 = 2 << 20;
 
+/// `plain` deflated behind the compression magic when that is shorter.
+fn deflate_if_shorter(plain: Vec<u8>) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = COMPRESSED_MAGIC.to_vec();
+    let mut encoder = flate2::write::DeflateEncoder::new(&mut out, flate2::Compression::best());
+    if encoder.write_all(&plain).is_err() || encoder.finish().is_err() || out.len() >= plain.len() {
+        return plain;
+    }
+    out
+}
+
 /// `body` inflated when it carries the compression magic, cut at the cap.
 fn inflate_answer(body: &[u8]) -> Vec<u8> {
     use std::io::Read;
@@ -823,6 +838,16 @@ mod tests {
         assert_eq!(answer_text(None, &body), "  88.1%  option 2\n  11.9%  option 1");
         assert_eq!(answer_text(None, b"plain text"), "plain text");
         assert_eq!(answer_text(None, b"KXDA is not a decision"), "KXDA is not a decision");
+    }
+
+    #[test]
+    fn long_decisions_go_deflated() {
+        let short = b"KXDQ".to_vec();
+        assert_eq!(deflate_if_shorter(short.clone()), short);
+        let long = "state of the build: every test passes\n".repeat(2_000).into_bytes();
+        let packed = deflate_if_shorter(long.clone());
+        assert!(packed.starts_with(&COMPRESSED_MAGIC) && packed.len() < long.len() / 10);
+        assert_eq!(inflate_answer(&packed), long);
     }
 
     #[test]
