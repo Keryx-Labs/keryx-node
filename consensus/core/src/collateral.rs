@@ -994,7 +994,7 @@ pub const SERVICE_WINDOW_RATE_V3: [u64; 5] = [90, 180, 85, 70, 35];
 pub const SERVICE_WINDOW_RATE_H18: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35];
 
 /// The same allowance for each `POM_TIERS_H19` tier.
-pub const SERVICE_WINDOW_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 70, 35, 35, 35];
+pub const SERVICE_WINDOW_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 70, 70, 70, 70];
 
 const _: () = assert!(
     SERVICE_WINDOW_RATE_H18.len() == crate::config::params::POM_TIERS_H18.len()
