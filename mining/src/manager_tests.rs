@@ -173,6 +173,53 @@ mod tests {
         }
     }
 
+    /// A child naming an output its mempool parent does not have is rejected, alone or in a batch.
+    #[test]
+    fn test_reject_missing_output_of_a_mempool_parent() {
+        let consensus = Arc::new(ConsensusMock::new());
+        let mining_manager = MiningManager::new(
+            TARGET_TIME_PER_BLOCK,
+            true,
+            BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS),
+            ForkActivation::never(),
+            BLOCK_LANE_LIMITS,
+            None,
+            Arc::new(MiningCounters::default()),
+        );
+        let parent = create_transaction_with_utxo_entry(0, 0);
+        let parent_id = parent.id();
+        let outputs = parent.tx.outputs.clone();
+        let insert = |tx: MutableTransaction| {
+            into_mempool_result(mining_manager.validate_and_insert_mutable_transaction(
+                consensus.as_ref(),
+                tx,
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            ))
+        };
+        insert(parent).expect("the parent is valid");
+
+        let child = |index: u32| {
+            let input = TransactionInput::new(TransactionOutpoint::new(parent_id, index), vec![], MAX_TX_IN_SEQUENCE_NUM, 1);
+            Transaction::new(TX_VERSION, vec![input], outputs.clone(), 0, SUBNETWORK_ID_NATIVE, 0, vec![])
+        };
+        for index in [outputs.len() as u32, u32::MAX] {
+            let result = insert(MutableTransaction::from_tx(child(index)));
+            assert_eq!(result.err(), Some(RuleError::RejectImpossibleOutpoint), "index {index}");
+            let batch = mining_manager.validate_and_insert_transaction_batch(
+                consensus.as_ref(),
+                vec![child(index)],
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            );
+            assert!(batch.into_iter().all(|r| r.is_err()), "index {index}");
+        }
+        let (transactions, orphans) = mining_manager.get_all_transactions(TransactionQuery::All);
+        assert_eq!((transactions.len(), orphans.len()), (1, 0));
+    }
+
     #[test]
     fn test_reject_coinbase_transaction() {
         let consensus = ConsensusMock::new();

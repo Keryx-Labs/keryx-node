@@ -56,7 +56,7 @@ impl Mempool {
         self.validate_ai_request_part(consensus, &transaction)?;
         self.validate_private_request_coverage(consensus, &transaction)?;
         let feerate_threshold = self.get_replace_by_fee_constraint(&transaction, rbf_policy, virtual_daa_score)?;
-        self.populate_mempool_entries(&mut transaction);
+        self.populate_mempool_entries(&mut transaction)?;
         Ok(TransactionPreValidation { transaction, feerate_threshold })
     }
 
