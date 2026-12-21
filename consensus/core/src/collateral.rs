@@ -844,7 +844,7 @@ pub fn assign_index(seed: &[u8; 32], n: usize) -> Option<usize> {
 /// Number of escrow claims burned at the first consecutive missed assignment.
 pub const STRIKE_1_BURN_CLAIMS: u32 = 5;
 /// From H19 the first miss burns this share of the pending escrow claims, in percent.
-pub const STRIKE_1_BURN_PERCENT_H19: usize = 25;
+pub const STRIKE_1_BURN_PERCENT_H19: usize = 10;
 /// Escrow claims the first miss burns from H19, at least.
 pub const STRIKE_1_BURN_MIN_H19: usize = 20;
 
@@ -6055,14 +6055,14 @@ mod tests {
         assert_eq!(ledger.vault_claims(&a).len(), 7 - STRIKE_1_BURN_CLAIMS as usize);
     }
 
-    /// From H19 the first miss takes a quarter of the pending claims, 20 at least, the newest first;
+    /// From H19 the first miss takes a tenth of the pending claims, 20 at least, the newest first;
     /// before it, five.
     #[test]
     fn first_miss_burns_a_share_of_the_pending_claims_from_h19() {
         use super::{EscrowClaim, first_strike_claims_h19};
         use crate::tx::TransactionOutpoint;
 
-        assert_eq!([0, 1, 79, 80, 81, 84, 85, 360_000].map(first_strike_claims_h19), [20, 20, 20, 20, 21, 21, 22, 90_000]);
+        assert_eq!([0, 1, 199, 200, 201, 210, 211, 360_000].map(first_strike_claims_h19), [20, 20, 20, 20, 21, 21, 22, 36_000]);
 
         let (a, b) = (Hash::from_bytes([1u8; 32]), Hash::from_bytes([2u8; 32]));
         let burned = |gate: u64, pending: u64| {
@@ -6084,7 +6084,7 @@ mod tests {
             assert_eq!(ledger.vault_claims(&b).len(), 1, "another miner keeps his claims");
             values.len()
         };
-        assert_eq!([7, 20, 60, 400].map(|n| burned(0, n)), [7, 20, 20, 100]);
+        assert_eq!([7, 20, 60, 400].map(|n| burned(0, n)), [7, 20, 20, 40]);
         assert_eq!([7, 20, 60, 400].map(|n| burned(u64::MAX, n)), [5; 4]);
     }
 
