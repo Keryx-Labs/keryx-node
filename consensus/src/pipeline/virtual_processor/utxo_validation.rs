@@ -39,7 +39,7 @@ use crate::model::stores::selected_chain::{DbSelectedChainStore, SelectedChainSt
 use crate::model::stores::windowed_production_prefix::WindowedProductionPrefixStoreReader;
 use keryx_consensus_core::coin_age::eff_balance_from_buckets;
 use keryx_consensus_core::krx_rate::{KrxRates, decode_publication};
-use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, inference_price_h19, KRX_RATE_INITIAL, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
+use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, inference_price_h19, KRX_RATE_INITIAL, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_reward_bps_h19, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
 use keryx_database::prelude::StoreResultExt;
 use keryx_consensus_core::{
     BlockHashMap, BlockHashSet, ChainPath, HashMapCustomHasher,
@@ -1177,7 +1177,9 @@ impl VirtualStateProcessor {
                     debug_prod.insert(*blue, (production, on_probation));
                 }
                 // Recalibrated bracket table ships bundled with H4 (one hardfork, one gate).
-                let bps = if self.ratio_reward_v3_activation.is_active(pov_daa_score) {
+                let bps = if self.h19_activation.is_active(pov_daa_score) {
+                    ratio_reward_bps_h19(balance, production)
+                } else if self.ratio_reward_v3_activation.is_active(pov_daa_score) {
                     ratio_reward_bps_v3(balance, production)
                 } else if self.coin_age_activation.is_active(pov_daa_score) {
                     ratio_reward_bps_v2(balance, production)

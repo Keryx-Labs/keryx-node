@@ -2658,6 +2658,9 @@ pub const RATIO_REWARD_BPS_V3: [u64; 13] =
 /// Bracket entry thresholds for `RATIO_REWARD_BPS_V3`, same semantics as `RATIO_REWARD_THRESHOLDS_V2`.
 pub const RATIO_REWARD_THRESHOLDS_V3: [u64; 13] = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
 
+/// H19 bracket entry thresholds for `RATIO_REWARD_BPS_V3`, gated by `h19_activation`.
+pub const RATIO_REWARD_THRESHOLDS_H19: [u64; 13] = [0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240];
+
 /// Length (in blocks) of the trailing window over which a payout address's production (coinbase
 /// earned) is summed. 24h at 10 BPS = 864_000 blocks. HARD CONSTRAINT: must stay `< pruning_depth`
 /// (~30h) so the window always falls inside retained history and is reconstructible on IBD.
@@ -2701,6 +2704,11 @@ pub fn ratio_reward_bps_v2(balance: u64, production: u64) -> u64 {
 /// Same as `ratio_reward_bps`, against the `RATIO_REWARD_BPS_V3` table.
 pub fn ratio_reward_bps_v3(balance: u64, production: u64) -> u64 {
     ratio_bracket_bps(balance, production, &RATIO_REWARD_THRESHOLDS_V3, &RATIO_REWARD_BPS_V3)
+}
+
+/// Same as `ratio_reward_bps_v3`, against the `RATIO_REWARD_THRESHOLDS_H19` thresholds.
+pub fn ratio_reward_bps_h19(balance: u64, production: u64) -> u64 {
+    ratio_bracket_bps(balance, production, &RATIO_REWARD_THRESHOLDS_H19, &RATIO_REWARD_BPS_V3)
 }
 
 /// Number of equal slices the ratio-reward window is cut into for the probation rule.
@@ -4573,6 +4581,15 @@ mod ratio_reward_bps_tests {
         assert_eq!(ratio_reward_bps_v3(u64::MAX / 2, P), 10_000);
         for (i, &t) in RATIO_REWARD_THRESHOLDS_V3.iter().enumerate().skip(1) {
             assert_eq!(t, 10 * i as u64);
+        }
+        assert_eq!(ratio_reward_bps_h19(20 * P - 1, P), 500);
+        assert_eq!(ratio_reward_bps_h19(20 * P, P), 1_000);
+        assert_eq!(ratio_reward_bps_h19(120 * P, P), 6_000);
+        assert_eq!(ratio_reward_bps_h19(180 * P, P), 8_500);
+        assert_eq!(ratio_reward_bps_h19(240 * P - 1, P), 9_500);
+        assert_eq!(ratio_reward_bps_h19(240 * P, P), 10_000);
+        for (i, &t) in RATIO_REWARD_THRESHOLDS_H19.iter().enumerate().skip(1) {
+            assert_eq!(t, 20 * i as u64);
         }
     }
 }
