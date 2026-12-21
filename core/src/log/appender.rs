@@ -68,7 +68,7 @@ impl AppenderSpec {
 }
 
 pub const FORK_KEYWORD: &str = "toccata";
-const FORK_LOG_LINE_PATTERN_COLORED: &str = "{d(%Y-%m-%d %H:%M:%S%.3f%:z)} [{h({(TOCC):5.5})}] {m}{n}";
+const FORK_LOG_LINE_PATTERN_COLORED: &str = "{d(%Y-%m-%d %H:%M:%S%.3f%:z)} [{h({(FC):5.5})}] {m}{n}";
 
 // TODO (post HF): remove or hide the custom encoder
 #[derive(Debug)]
@@ -92,7 +92,7 @@ impl Encode for ForkEncoder {
     fn encode(&self, w: &mut dyn Write, record: &log::Record) -> anyhow::Result<()> {
         if record.target() == self.keyword {
             // Hack: override log level to debug so that inner encoder does not reset the style
-            // (note that we use the custom pattern with TOCC so this change isn't visible)
+            // (note that we use the custom pattern with FC so this change isn't visible)
             let record = record.to_builder().level(log::Level::Debug).build();
             w.set_style(Style::new().text(Color::Cyan))?;
             self.fork_encoder.encode(w, &record)?;

@@ -15,7 +15,7 @@ pub(crate) struct ForkLogger {
 
 impl ForkLogger {
     pub fn new(module_name: &'static str, show_ascii_art: bool) -> Self {
-        Self::new_with_fork("Toccata", "TOCCATA", module_name, show_ascii_art)
+        Self::new_with_fork("First Contact", "FIRST CONTACT", module_name, show_ascii_art)
     }
 
     pub fn new_with_fork(
@@ -34,12 +34,12 @@ impl ForkLogger {
             if self.show_ascii_art {
                 info!(target: FORK_KEYWORD,
                     r#"
- _____                  ___
-|_   _|__   ___ ___ __ _| |_ __ _
-  | |/ _ \ / __/ __/ _` | __/ _` |
-  | | (_) | (_| (_| (_| | || (_| |
-  |_|\___/ \___\___\__,_|\__\__,_|
-                    {}
+ _____ _          _      ____            _             _
+|  ___(_)_ __ ___| |_   / ___|___  _ __ | |_ __ _  ___| |_
+| |_  | | '__/ __| __| | |   / _ \| '_ \| __/ _` |/ __| __|
+|  _| | | |  \__ \ |_  | |__| (_) | | | | || (_| | (__| |_
+|_|   |_|_|  |___/\__|  \____\___/|_| |_|\__\__,_|\___|\__|
+                       {}
 "#,
                     self.banner_label
                 );
