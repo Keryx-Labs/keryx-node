@@ -6,7 +6,6 @@ use crate::{
         },
         storage::ConsensusStorage,
     },
-    constants::BLOCK_VERSION,
     errors::RuleError,
     model::{
         services::{
@@ -36,6 +35,7 @@ use crate::{
             relations::{DbRelationsStore, RelationsStoreReader},
             selected_chain::{DbSelectedChainStore, SelectedChainStore, SelectedChainStoreReader},
             statuses::{DbStatusesStore, StatusesStore, StatusesStoreBatchExtensions, StatusesStoreReader},
+            krx_rates::{DbKrxRatesStore, KrxRatesStoreReader},
             tier_reserve::{DbTierReserveStore, TierReserveStoreReader},
             tips::{DbTipsStore, TipsStoreReader},
             utxo_diffs::{DbUtxoDiffsStore, UtxoDiffsStoreReader},
@@ -45,8 +45,10 @@ use crate::{
     },
     params::Params,
     pipeline::{
-        ProcessingCounters, deps_manager::VirtualStateProcessingMessage, pruning_processor::processor::PruningProcessingMessage,
-        virtual_processor::utxo_validation::UtxoProcessingContext,
+        ProcessingCounters,
+        deps_manager::VirtualStateProcessingMessage,
+        pruning_processor::processor::PruningProcessingMessage,
+        virtual_processor::{fork_logger::ForkLogger, utxo_validation::UtxoProcessingContext},
     },
     processes::{
         coinbase::CoinbaseManager,
@@ -87,14 +89,17 @@ use keryx_database::prelude::{StoreError, StoreResultExt, StoreResultUnitExt};
 use keryx_hashes::{Hash, ZERO_HASH};
 use keryx_muhash::MuHash;
 use keryx_notify::{events::EventType, notifier::Notify};
+use keryx_smt_store::processor::SmtReadBounds;
 use once_cell::unsync::Lazy;
 
+use super::bounds::SeqCommitBounds;
 use super::utxo_validation::check_ai_request_tx_payload_rules;
 use crate::processes::private_inference::{PrivateEraViolation, check_private_inference_era};
 use crate::processes::verifiable_inference::check_verifiable_inference_era;
 use super::errors::{PruningImportError, PruningImportResult};
 use crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender};
 use itertools::Itertools;
+use keryx_consensus_core::config::params::ForkedParam;
 use keryx_consensus_core::tx::ValidatedTransaction;
 use keryx_utils::binary_heap::BinaryHeapExtensions;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
@@ -133,6 +138,9 @@ pub struct VirtualStateProcessor {
     pub(super) genesis: GenesisBlock,
     pub(super) max_block_parents: u8,
     pub(super) mergeset_size_limit: u64,
+    pub(super) finality_depth: u64,
+    pub(super) mempool_mass_cofactors: keryx_consensus_core::config::params::ForkedParam<keryx_consensus_core::mass::MassCofactors>,
+    pub(super) block_version: ForkedParam<u16>,
 
     // Stores
     pub(super) statuses_store: Arc<RwLock<DbStatusesStore>>,
@@ -143,6 +151,7 @@ pub struct VirtualStateProcessor {
     /// Proven PoM tier per block, read to scale the tier-reward coinbase split.
     pub(super) pom_tier_store: Arc<DbPomTierStore>,
     pub(super) tier_reserve_store: Arc<DbTierReserveStore>,
+    pub(super) krx_rates_store: Arc<DbKrxRatesStore>,
     /// RAM-only service-bond ledger (H6), folded along the committed selected chain.
     pub(super) service_ledger: parking_lot::Mutex<super::service_bond::ServiceLedgerSync>,
     /// Burned escrow outpoints (finality-deep misses), persisted counterpart in `service_burn_store`.
@@ -182,6 +191,9 @@ pub struct VirtualStateProcessor {
     pub(super) uniform_strike_activation: ForkActivation,
     pub(super) audit_queue_activation: ForkActivation,
     pub(super) service_burnable_window_daa: u64,
+    pub(super) service_strike_interval_daa: u64,
+    pub(super) service_suspension_daa: u64,
+    pub(super) service_standing_lag_daa: u64,
     /// Finality-flushed reward wins by event daa — the coinbase mint expectation source.
     #[allow(clippy::type_complexity)]
     pub(super) service_reward_recent: parking_lot::RwLock<
@@ -193,6 +205,10 @@ pub struct VirtualStateProcessor {
     pub(super) private_inference_activation: ForkActivation,
     /// H18 lineup activation (see `params.h18_activation`).
     pub(super) h18_activation: ForkActivation,
+    /// H19 rules (see `params.h19_activation`).
+    pub(super) h19_activation: ForkActivation,
+    pub(super) service_control_key: Hash,
+    pub(super) krx_rate_key: Hash,
     /// Verifiable-inference activation (see `params.verifiable_inference_activation`).
     pub(super) verifiable_inference_activation: ForkActivation,
     /// Trace shape rule activation (see `params.trace_shape_activation`).
@@ -221,7 +237,6 @@ pub struct VirtualStateProcessor {
     pub(super) ratio_probation_activation: ForkActivation,
     /// Stage-2 trace rule activation (see `params.trace_chain_activation`).
     pub(super) trace_chain_activation: ForkActivation,
-    pub(super) finality_depth: u64,
     pub(super) pruning_point_store: Arc<RwLock<DbPruningStore>>,
     pub(super) past_pruning_points_store: Arc<DbPastPruningPointsStore>,
     pub(super) body_tips_store: Arc<RwLock<DbTipsStore>>,
@@ -299,6 +314,14 @@ pub struct VirtualStateProcessor {
 
     // Counters
     pub(super) counters: Arc<ProcessingCounters>,
+
+    // Toccata activation
+    pub(crate) toccata_activation: ForkActivation,
+    pub(crate) toccata_logger: ForkLogger,
+
+    // SMT stores
+    pub(super) smt_stores: Arc<keryx_smt_store::processor::SmtStores>,
+    pub(super) smt_metadata_store: Arc<crate::model::stores::smt_metadata::DbSmtMetadataStore>,
 
     // Mining Rule
     _mining_rules: Arc<MiningRules>,
@@ -430,6 +453,8 @@ impl VirtualStateProcessor {
             genesis: params.genesis.clone(),
             max_block_parents: params.max_block_parents(),
             mergeset_size_limit: params.mergeset_size_limit(),
+            mempool_mass_cofactors: params.mempool_block_mass_cofactors(),
+            block_version: params.block_version(),
 
             db,
             statuses_store: storage.statuses_store.clone(),
@@ -439,6 +464,7 @@ impl VirtualStateProcessor {
             block_transactions_store: storage.block_transactions_store.clone(),
             pom_tier_store: storage.pom_tier_store.clone(),
             tier_reserve_store: storage.tier_reserve_store.clone(),
+            krx_rates_store: storage.krx_rates_store.clone(),
             service_ledger: Default::default(),
             service_burned: Default::default(),
             service_burn_store: storage.service_burn_store.clone(),
@@ -465,10 +491,16 @@ impl VirtualStateProcessor {
             uniform_strike_activation: params.uniform_strike_activation,
             audit_queue_activation: params.audit_queue_activation,
             service_burnable_window_daa: params.service_burnable_window_daa,
+            service_strike_interval_daa: params.service_strike_interval_daa,
+            service_suspension_daa: params.service_suspension_daa,
+            service_standing_lag_daa: params.service_standing_lag_daa,
             service_reward_recent: Default::default(),
             reward_routing_activation: params.reward_routing_activation,
             private_inference_activation: params.private_inference_activation,
             h18_activation: params.h18_activation,
+            h19_activation: params.h19_activation,
+            service_control_key: params.service_control_key,
+            krx_rate_key: params.krx_rate_key,
             verifiable_inference_activation: params.verifiable_inference_activation,
             trace_shape_activation: params.trace_shape_activation,
             trace_prefix_activation: params.trace_prefix_activation,
@@ -528,6 +560,10 @@ impl VirtualStateProcessor {
             pruning_lock,
             notification_root,
             counters,
+            toccata_activation: params.toccata_activation,
+            toccata_logger: ForkLogger::new("virtual state processing rules", true),
+            smt_stores: storage.smt_stores.clone(),
+            smt_metadata_store: storage.smt_metadata_store.clone(),
             _mining_rules: mining_rules,
             ai_response_store: storage.ai_response_store.clone(),
 
@@ -807,8 +843,9 @@ impl VirtualStateProcessor {
         let mut diff_point = split_point;
 
         // Walk back up to the new virtual selected parent candidate
-        let mut chain_block_counter = 0;
-        let mut chain_disqualified_counter = 0;
+        let mut chain_block_counter = 0u64;
+        let mut chain_disqualified_counter = 0u64;
+        let mut lane_update_counter = 0u64;
         // A long walk (recovery re-validation, deep reorg) is otherwise silent at INFO level;
         // surface progress at a low rate so a grind is distinguishable from a hang.
         let mut last_progress_log = std::time::Instant::now();
@@ -860,28 +897,38 @@ impl VirtualStateProcessor {
                     // `ratio_bps_by_block`): balance index (at virtual) + this diff + current's mergeset diff.
                     let res = self.verify_expected_utxo_state(&mut ctx, &selected_parent_utxo_view, &header, &*diff);
 
-                    if let Err(rule_error) = res {
-                        info!("Block {} is disqualified from virtual chain: {}", current, rule_error);
-                        self.statuses_store.write().set(current, StatusDisqualifiedFromChain).unwrap();
-                        chain_disqualified_counter += 1;
-                    } else {
-                        debug!("VIRTUAL PROCESSOR, UTXO validated for {current}");
+                    match res {
+                        Err(rule_error) => {
+                            info!("Block {} is disqualified from virtual chain: {}", current, rule_error);
+                            self.statuses_store.write().set(current, StatusDisqualifiedFromChain).unwrap();
+                            chain_disqualified_counter += 1;
+                        }
+                        Ok(smt_build) => {
+                            debug!("VIRTUAL PROCESSOR, UTXO validated for {current}");
 
-                        // Accumulate the diff
-                        diff.with_diff_in_place(&ctx.mergeset_diff).unwrap();
-                        // Update the diff point
-                        diff_point = current;
-                        // Commit UTXO data for current chain block
-                        self.commit_utxo_state(
-                            current,
-                            ctx.mergeset_diff,
-                            ctx.multiset_hash,
-                            ctx.mergeset_acceptance_data,
-                            ctx.pruning_sample_from_pov.expect("verified"),
-                            ctx.tier_reserve_after,
-                        );
-                        // Count the number of UTXO-processed chain blocks
-                        chain_block_counter += 1;
+                            // Accumulate the diff
+                            diff.with_diff_in_place(&ctx.mergeset_diff).unwrap();
+                            // Update the diff point
+                            diff_point = current;
+                            // Count lane updates from verified chain blocks
+                            if let Some(ref build) = smt_build {
+                                lane_update_counter += build.lane_update_count() as u64;
+                            }
+                            // Commit UTXO + SMT data for current chain block
+                            self.commit_utxo_state(
+                                current,
+                                ctx.mergeset_diff,
+                                ctx.multiset_hash,
+                                ctx.mergeset_acceptance_data,
+                                ctx.pruning_sample_from_pov.expect("verified"),
+                                ctx.tier_reserve_after,
+                                ctx.krx_rates_after,
+                                smt_build,
+                                header.blue_score,
+                            );
+                            // Count the number of UTXO-processed chain blocks
+                            chain_block_counter += 1;
+                        }
                     }
                 }
                 Err(err) => panic!("unexpected error {err}"),
@@ -889,6 +936,7 @@ impl VirtualStateProcessor {
         }
         // Report counters
         self.counters.chain_block_counts.fetch_add(chain_block_counter, Ordering::Relaxed);
+        self.counters.lane_update_counts.fetch_add(lane_update_counter, Ordering::Relaxed);
         if chain_disqualified_counter > 0 {
             self.counters.chain_disqualified_counts.fetch_add(chain_disqualified_counter, Ordering::Relaxed);
         }
@@ -904,16 +952,31 @@ impl VirtualStateProcessor {
         acceptance_data: AcceptanceData,
         pruning_sample_from_pov: Hash,
         tier_reserve_after: Option<keryx_consensus_core::coinbase::TierReserve>,
+        krx_rates_after: Option<keryx_consensus_core::krx_rate::KrxRates>,
+        smt_build: Option<keryx_smt_store::processor::SmtBuild>,
+        blue_score: u64,
     ) {
         let mut batch = WriteBatch::default();
         if let Some(reserve) = tier_reserve_after {
             self.tier_reserve_store.insert_batch(&mut batch, current, reserve).unwrap();
+        }
+        if let Some(rates) = krx_rates_after {
+            self.krx_rates_store.insert_batch(&mut batch, current, rates).unwrap();
         }
         self.utxo_diffs_store.insert_batch(&mut batch, current, Arc::new(mergeset_diff)).unwrap();
         self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap();
         self.acceptance_data_store.insert_batch(&mut batch, current, Arc::new(acceptance_data)).unwrap();
         // Note we call idempotent since this field can be populated during IBD with headers proof
         self.pruning_samples_store.insert_batch(&mut batch, current, pruning_sample_from_pov).idempotent().unwrap();
+        // Flush SMT branch/lane/score-index changes (KIP-21) alongside UTXO data
+        if let Some(build) = smt_build {
+            let pd = build.payload_and_ctx_digest;
+            let alc = build.active_lanes_count;
+            let shortcut_block = build.inactivity_shortcut_block;
+            build.flush(&self.smt_stores, &mut batch, blue_score, current).unwrap();
+            use crate::model::stores::smt_metadata::SmtBlockMetadata;
+            self.smt_metadata_store.insert_batch(&mut batch, current, SmtBlockMetadata::new(pd, shortcut_block, alc)).unwrap();
+        }
         let write_guard = self.statuses_store.set_batch(&mut batch, current, StatusUTXOValid).unwrap();
         self.db.write(batch).unwrap();
         // Calling the drops explicitly after the batch is written in order to avoid possible errors.
@@ -962,19 +1025,368 @@ impl VirtualStateProcessor {
         // Update the accumulated diff
         accumulated_diff.with_diff_in_place(&ctx.mergeset_diff).unwrap();
 
+        if self.toccata_activation.is_within_range_from_activation(virtual_daa_window.daa_score, 10_000) {
+            self.toccata_logger.report_activation();
+        }
+
+        // Compute accepted_id_digests
+        let accepted_id_digests = if self.toccata_activation.is_active(virtual_daa_window.daa_score) {
+            let commit = self.compute_seq_commit(&ctx, &virtual_ghostdag_data, virtual_daa_window.daa_score);
+            // Post-KIP21: single-element vec containing the seq_commit.
+            // The virtual's SmtBuild is ephemeral - only chain blocks persist SMT state.
+            vec![commit]
+        } else {
+            ctx.accepted_tx_ids.clone()
+        };
+
         // Build the new virtual state
-        Ok(Arc::new(VirtualState::new(
+        let virtual_state = Arc::new(VirtualState::new(
             virtual_parents,
             virtual_daa_window.daa_score,
             virtual_bits,
             virtual_past_median_time,
             ctx.multiset_hash,
             ctx.mergeset_diff,
-            ctx.accepted_tx_ids,
+            accepted_id_digests,
             ctx.mergeset_rewards,
             virtual_daa_window.mergeset_non_daa,
             virtual_ghostdag_data,
-        )))
+        ));
+        Ok(virtual_state)
+    }
+
+    /// KIP-21: Compute the sequencing commitment for the virtual block.
+    fn compute_seq_commit(&self, ctx: &UtxoProcessingContext, virtual_ghostdag_data: &GhostdagData, daa_score: u64) -> Hash {
+        use keryx_seq_commit::hashing::mergeset_context_hash;
+        use keryx_seq_commit::types::MergesetContext;
+
+        let selected_parent = ctx.selected_parent();
+        let parent_header = self.headers_store.get_header(selected_parent).unwrap();
+        let current_blue_score = virtual_ghostdag_data.blue_score;
+
+        let inactivity_shortcut_block = self.compute_inactivity_shortcut_block(virtual_ghostdag_data);
+        let context_hash =
+            mergeset_context_hash(&MergesetContext { timestamp: parent_header.timestamp, daa_score, blue_score: current_blue_score });
+        let inactivity_shortcut = self.inactivity_shortcut(inactivity_shortcut_block);
+
+        let parent_seq_commit = parent_header.accepted_id_merkle_root;
+        let data = self.collect_mergeset_seq_data(ctx);
+        let lane_updates = self.resolve_lane_updates(
+            &data,
+            &context_hash,
+            current_blue_score,
+            parent_header.blue_score,
+            selected_parent,
+            parent_seq_commit,
+        );
+        let (parent_lanes_root, parent_active_lanes) = self.get_parent_lanes_root_and_count(selected_parent, parent_header.blue_score);
+        let parent_state = crate::pipeline::virtual_processor::utxo_validation::ParentBlockSeqState {
+            seq_commit: parent_seq_commit,
+            blue_score: parent_header.blue_score,
+            lanes_root: parent_lanes_root,
+            active_lanes_count: parent_active_lanes,
+        };
+
+        let (commit, _build) = self.build_seq_commit(
+            &parent_state,
+            context_hash,
+            current_blue_score,
+            &lane_updates,
+            data.miner_payload_leaves,
+            selected_parent,
+            inactivity_shortcut_block,
+            inactivity_shortcut,
+        );
+        commit
+    }
+
+    /// Build the `accepted_id_digests` for the genesis block.
+    ///
+    /// Pre-KIP21: Vec of genesis tx ids.
+    /// Post-KIP21: single-element vec with the genesis `seq_commit`.
+    pub(super) fn compute_genesis_accepted_id_digests(&self, ghostdag_data: &GhostdagData) -> Vec<Hash> {
+        let txs = self.genesis.build_genesis_transactions();
+        if !self.toccata_activation.is_active(self.genesis.daa_score) {
+            return txs.iter().map(|tx| tx.id()).collect();
+        }
+
+        use keryx_consensus_core::BlueWorkType;
+        use keryx_hashes::SeqCommitActiveNode;
+        use keryx_seq_commit::hashing::{
+            activity_digest_lane, activity_leaf, activity_root_hash, lane_key, lane_tip_next, mergeset_context_hash,
+            miner_payload_leaf, miner_payload_root, payload_and_context_digest, seq_commit, seq_state_root, smt_leaf_hash,
+        };
+        use keryx_seq_commit::types::{LaneTipInput, MergesetContext, MinerPayloadLeafInput, SeqCommitInput, SeqState, SmtLeafInput};
+        use keryx_smt::SmtHasher;
+
+        let blue_score = ghostdag_data.blue_score;
+        let context_hash = mergeset_context_hash(&MergesetContext {
+            timestamp: self.genesis.timestamp,
+            daa_score: self.genesis.daa_score,
+            blue_score,
+        });
+
+        // Collect per-lane activity leaves from genesis transactions.
+        let mut lane_activities: std::collections::BTreeMap<[u8; 20], Vec<Hash>> = std::collections::BTreeMap::new();
+        for (idx, tx) in txs.iter().enumerate() {
+            lane_activities.entry(*tx.subnetwork_id.as_bytes()).or_default().push(activity_leaf(&tx.id(), tx.version, idx as u32));
+        }
+
+        // Miner payload root for the single genesis block.
+        let mpl = miner_payload_leaf(MinerPayloadLeafInput {
+            block_hash: &self.genesis.hash,
+            blue_work_be_bytes: &BlueWorkType::ZERO.to_be_bytes(),
+            payload: self.genesis.coinbase_payload,
+        });
+        let payload_root = miner_payload_root(std::iter::once(mpl));
+
+        // Build SMT over an in-memory store - new lanes anchor at ZERO_HASH.
+        let parent_seq_commit = ZERO_HASH;
+        let leaf_updates = keryx_smt::store::SortedLeafUpdates::from_unsorted(lane_activities.iter().map(|(lane_id, leaves)| {
+            let lk = lane_key(lane_id);
+            let ad = activity_digest_lane(leaves.iter().copied());
+            let tip = lane_tip_next(&LaneTipInput {
+                parent_ref: &parent_seq_commit,
+                lane_key: &lk,
+                activity_digest: &ad,
+                context_hash: &context_hash,
+            });
+            keryx_smt::store::LeafUpdate { key: lk, leaf_hash: smt_leaf_hash(&SmtLeafInput { lane_tip: &tip, blue_score }) }
+        }));
+        let empty_store = keryx_smt::store::BTreeSmtStore::new();
+        let (lanes_root, _) = keryx_smt::tree::compute_root_update::<SeqCommitActiveNode, _>(
+            &empty_store,
+            SeqCommitActiveNode::empty_root(),
+            leaf_updates,
+        )
+        .unwrap();
+
+        // Genesis has no shortcut target, so Toccata commits ZERO_HASH at the activity-root level.
+        let activity_root = activity_root_hash(&ZERO_HASH, &lanes_root);
+        let pd = payload_and_context_digest(&context_hash, &payload_root);
+        let state_root = seq_state_root(&SeqState { activity_root: &activity_root, payload_and_ctx_digest: &pd });
+        let commit = seq_commit(&SeqCommitInput { parent_seq_commit: &parent_seq_commit, state_root: &state_root });
+        vec![commit]
+    }
+
+    /// Read stored SMT metadata for the pruning point.
+    ///
+    /// The receiver derives `inactivity_shortcut_block` from chain headers, so it
+    /// is not transmitted on the wire.
+    pub fn get_pruning_point_smt_metadata(
+        &self,
+        expected_pruning_point: Hash,
+    ) -> keryx_consensus_core::errors::consensus::ConsensusResult<keryx_consensus_core::api::SmtExportMetadata> {
+        use keryx_consensus_core::api::SmtExportMetadata;
+        use keryx_consensus_core::errors::consensus::ConsensusError;
+
+        let pp = self.pruning_point_store.read().pruning_point().unwrap();
+        if pp != expected_pruning_point {
+            return Err(ConsensusError::UnexpectedPruningPoint);
+        }
+        // Genesis has no SMT metadata row and no parent to index.
+        if pp == self.genesis.hash {
+            return Err(ConsensusError::GeneralOwned("cannot export SMT metadata: pruning point is genesis".to_string()));
+        }
+
+        let meta = self
+            .smt_metadata_store
+            .get(pp)
+            .map_err(|_| ConsensusError::GeneralOwned(format!("SMT metadata not found for pruning point {pp}")))?;
+
+        let pp_header = self.headers_store.get_header(pp).unwrap();
+        let parent = pp_header.direct_parents()[0];
+        let parent_header = self.headers_store.get_header(parent).unwrap();
+        let parent_seq_commit = parent_header.accepted_id_merkle_root;
+        let lanes_root = self
+            .smt_stores
+            .get_lanes_root(SmtReadBounds::for_pov(pp_header.blue_score, self.finality_depth), |bh| self.is_smt_canonical(bh, pp));
+
+        Ok(SmtExportMetadata {
+            lanes_root,
+            payload_and_ctx_digest: meta.payload_and_ctx_digest(),
+            parent_seq_commit,
+            active_lanes_count: meta.active_lanes_count(),
+        })
+    }
+
+    /// Check if `block_hash` is canonical for SMT lookups.
+    /// ZERO_HASH is treated as always canonical - it marks IBD-imported entries.
+    ///
+    /// After reachability pruning, blocks that were on the selected chain before
+    /// a reorg may have their reachability data deleted - their SMT lane entries
+    /// remain but they are no longer canonical. `Err(KeyNotFound)` from
+    /// `try_is_chain_ancestor_of` means the block's reachability was pruned,
+    /// so it is definitively outside `future(retention_root)` and non-canonical.
+    pub fn is_smt_canonical(&self, block_hash: Hash, selected_parent: Hash) -> bool {
+        block_hash == ZERO_HASH || matches!(self.reachability_service.try_is_chain_ancestor_of(block_hash, selected_parent), Ok(true))
+    }
+
+    /// KIP-21: block hash of the highest chain block at
+    /// `bs <= ghostdag_data.blue_score - finality_depth - 1`. The committed
+    /// `inactivity_shortcut` value is this block's seq_commit (see
+    /// [`Self::inactivity_shortcut`]).
+    ///
+    /// Never returns `ZERO_HASH`. Before a real seqcommit-bearing shortcut block
+    /// is reachable, the returned block can be genesis or another pre-Toccata
+    /// ancestor and [`Self::inactivity_shortcut`] folds it to `ZERO_HASH`.
+    pub(super) fn compute_inactivity_shortcut_block(&self, ghostdag_data: &GhostdagData) -> Hash {
+        let selected_parent = ghostdag_data.selected_parent;
+
+        if ghostdag_data.blue_score < self.finality_depth + 1 {
+            return self.genesis.hash;
+        }
+
+        let target_bs = ghostdag_data.blue_score - self.finality_depth - 1;
+
+        let bounds = SmtReadBounds::new(target_bs, 0);
+
+        match self
+            .smt_stores
+            .get_lane(keryx_seq_commit::hashing::COINBASE_LANE_KEY, bounds, |bh| self.is_smt_canonical(bh, selected_parent))
+            .map(|l| l.block_hash())
+        {
+            // Live: the latest canonical coinbase touch already pins the highest
+            // chain block at `bs <= target_bs` since every chain block touches the
+            // coinbase lane. Return it directly.
+            Some(v) if v != ZERO_HASH => return v,
+            // Post-IBD boundary, "exact at pp": target_bs == pp.bs
+            Some(_zero) => {}
+            // Post-IBD boundary, "below pp": target_bs < pp.bs and no coinbase
+            // entry exists at that depth in our SMT. Fall through to seed the
+            // forward walk from the selected parent's recorded shortcut.
+            None => {}
+        };
+
+        // Reaching this point implies `target_bs <= pp.bs`. The coinbase lane is touched by every
+        // chain block, so for any `target_bs > pp.bs` we would have returned in the `Some(v) if
+        // v != ZERO_HASH` arm above. That gives us `current.bs <= pp.bs + finality_depth + 1`:
+        // we are in the narrow post-IBD window of at most `finality_depth + 1` blocks past pp.
+        //
+        // Inside that window, `selected_parent` is either pp itself, a post-IBD local
+        // descendant of pp, or a pre-Toccata selected parent right after activation:
+        //   - pp: inserted by `Consensus::import_pruning_point_smt` via `SmtBlockMetadata::new(...)`.
+        //   - local descendant: committed by `commit_virtual_state` via `SmtBlockMetadata::new(...)`.
+        //   - pre-Toccata sp: has no metadata row, so it is used directly and
+        //     folded to ZERO_HASH by `inactivity_shortcut` until a later chain
+        //     child is deep enough for the coinbase-lane fast path.
+        let search_from = self
+            .smt_metadata_store
+            .get(selected_parent)
+            .optional()
+            .unwrap()
+            .map(|md| md.inactivity_shortcut_block())
+            .unwrap_or(selected_parent);
+
+        let mut current = search_from;
+        for chain_block in self.reachability_service.forward_chain_iterator(current, selected_parent, true).skip(1) {
+            if self.headers_store.get_blue_score(chain_block).unwrap() > target_bs {
+                break;
+            }
+            current = chain_block;
+        }
+        current
+    }
+
+    /// Derive the `inactivity_shortcut` value folded into `activity_root` from
+    /// its block hash. Folds to `ZERO_HASH` for pre-Toccata blocks, whose
+    /// headers do not encode a seqcommit. Otherwise returns the block's seqcommit.
+    ///
+    /// Panics on `ZERO_HASH` input — callers must pass a real block hash.
+    pub fn inactivity_shortcut(&self, inactivity_shortcut_block: Hash) -> Hash {
+        assert_ne!(inactivity_shortcut_block, ZERO_HASH, "inactivity_shortcut block must be a real block hash");
+        let header = self.headers_store.get_header(inactivity_shortcut_block).unwrap();
+        if !self.toccata_activation.is_active(header.daa_score) {
+            return ZERO_HASH;
+        }
+        header.accepted_id_merkle_root
+    }
+
+    /// Resolve the `inactivity_shortcut_block` from the POV of an arbitrary chain
+    /// block, using only headers + reachability (no SMT). Used by the IBD receiver
+    /// at the PP boundary before the SMT is imported, and by `import_pruning_point_smt`
+    /// to populate the pruning point metadata row.
+    ///
+    /// Algorithm: walks `pov_block`'s selected-chain ancestors backward by blue_score
+    /// until `bs <= pov.bs - finality_depth - 1`. Folds to genesis on shallow chains,
+    /// matching [`Self::compute_inactivity_shortcut_block`]'s shallow-chain rule.
+    pub fn inactivity_shortcut_block_for_pov(
+        &self,
+        pov_block: Hash,
+    ) -> keryx_consensus_core::errors::consensus::ConsensusResult<Hash> {
+        use keryx_consensus_core::errors::consensus::ConsensusError;
+
+        let pov_header = self
+            .headers_store
+            .get_header(pov_block)
+            .map_err(|_| ConsensusError::GeneralOwned(format!("header not found for {pov_block}")))?;
+
+        if pov_header.blue_score < self.finality_depth + 1 {
+            return Ok(self.genesis.hash);
+        }
+        let target_bs = pov_header.blue_score - self.finality_depth - 1;
+        self.reachability_service
+            .default_backward_chain_iterator(pov_block)
+            .find(|&h| {
+                h == self.genesis.hash
+                    || self.headers_store.get_blue_score(h).unwrap() <= target_bs
+                    // Mirror `compute_inactivity_shortcut_block`: before a real
+                    // seqcommit-bearing shortcut is reachable, a pre-Toccata
+                    // ancestor is a valid shortcut block and folds to ZERO_HASH.
+                    || !self.toccata_activation.is_active(self.headers_store.get_daa_score(h).unwrap())
+            })
+            .ok_or_else(|| {
+                ConsensusError::GeneralOwned(format!(
+                    "selected chain exhausted before shortcut anchor for {pov_block} (target_bs={target_bs})"
+                ))
+            })
+    }
+
+    /// Get the parent's lanes_root, active_lanes_count.
+    /// lanes_root comes from the branch version store; the other two from metadata.
+    /// When the parent has no stored metadata (e.g. pre-toccata or origin predecessor),
+    /// returns `(empty_root, 0)`.
+    pub(super) fn get_parent_lanes_root_and_count(&self, selected_parent: Hash, parent_blue_score: u64) -> (Hash, u64) {
+        let active_lanes_count = self.smt_metadata_store.get(selected_parent).map(|meta| meta.active_lanes_count()).unwrap_or(0);
+        let lanes_root = self.smt_stores.get_lanes_root(SmtReadBounds::for_pov(parent_blue_score, self.finality_depth), |bh| {
+            self.is_smt_canonical(bh, selected_parent)
+        });
+        (lanes_root, active_lanes_count)
+    }
+
+    /// Expire lanes that fall out of the active window between parent and current blue score.
+    /// Returns the number of lanes expired.
+    pub(super) fn expire_stale_lanes(
+        &self,
+        proc: &mut keryx_smt_store::processor::SmtProcessor,
+        bounds: SeqCommitBounds,
+        selected_parent: Hash,
+    ) -> u64 {
+        let read_bounds = bounds.selected_parent_read_bounds();
+        let Some(expired_range) = bounds.newly_expired_range() else {
+            return 0;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut expired = 0u64;
+        // Iterate score_index entries in [prev_min, curr_min) to find lanes that might expire
+        for entry in self.smt_stores.score_index.get_leaf_updates(expired_range) {
+            let entry = entry.unwrap();
+            // Only process canonical entries
+            if !self.is_smt_canonical(entry.block_hash(), selected_parent) {
+                continue;
+            }
+            for lk in entry.data().iter().filter(|lk| seen.insert(**lk)) {
+                // Check if this lane has a newer canonical version within [curr_min, parent].
+                // target=parent filters anticone entries at (parent, current] at the seek level.
+                let is_expired = self.smt_stores.get_lane(*lk, read_bounds, |bh| self.is_smt_canonical(bh, selected_parent)).is_none();
+
+                if is_expired {
+                    proc.expire_lane(*lk);
+                    expired += 1;
+                }
+            }
+        }
+        expired
     }
 
     fn commit_virtual_state(
@@ -1014,7 +1426,7 @@ impl VirtualStateProcessor {
         self.advance_production_prefix(&mut batch, chain_path, &*selected_chain_write);
 
         // Update virtual state
-        virtual_write.state.set_batch(&mut batch, new_virtual_state).unwrap();
+        virtual_write.state.set_batch(&mut batch, new_virtual_state.clone()).unwrap();
 
         // Update the virtual selected chain
         selected_chain_write.apply_changes(&mut batch, chain_path).unwrap();
@@ -1617,6 +2029,7 @@ impl VirtualStateProcessor {
         virtual_daa_score: u64,
         virtual_past_median_time: u64,
         args: &TransactionValidationArgs,
+        selected_parent: Hash,
     ) -> TxResult<()> {
         self.transaction_validator.validate_tx_in_isolation(&mutable_tx.tx)?;
         self.transaction_validator.validate_tx_in_header_context_with_args(
@@ -1630,7 +2043,12 @@ impl VirtualStateProcessor {
         // Local admission policy over the same rules the block check enforces, evaluated at the
         // virtual score: no gate, and no way for it to reject a block a peer would accept.
         if self.model_cap_enforcement_activation.is_active(virtual_daa_score) {
-            check_ai_request_tx_payload_rules(&mutable_tx.tx, self.ai_reward_minimums(virtual_daa_score), self.ai_reward_token_step(virtual_daa_score), self.reward_routing_activation.is_active(virtual_daa_score))
+            let price = match self.ai_request_price_if_known(virtual_daa_score, selected_parent) {
+                Some(price) => price,
+                None if mutable_tx.tx.is_ai_request() => return Err(TxRuleError::AiRequestPayloadRule("the KRX rate is not known yet".into())),
+                None => super::utxo_validation::RequestPrice::PerStep(0),
+            };
+            check_ai_request_tx_payload_rules(&mutable_tx.tx, self.ai_reward_minimums(virtual_daa_score), price, self.reward_routing_activation.is_active(virtual_daa_score))
                 .map_err(|e| TxRuleError::AiRequestPayloadRule(e.to_string()))?;
         }
         // Same admission rules as the block check: signed (v2) AiResponses only after the
@@ -1642,7 +2060,8 @@ impl VirtualStateProcessor {
         } else if mutable_tx.tx.is_ai_request()
             && let Some(req) = keryx_inference::AiRequestPayload::deserialize(&mutable_tx.tx.payload)
         {
-            let cap = keryx_consensus_core::collateral::AI_REQUEST_MAX_TOKENS_CAP;
+            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score);
+            let cap = keryx_consensus_core::collateral::model_max_tokens_cap(&req.model_id, lineup);
             if req.max_tokens > cap {
                 return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} exceeds the cap {}", req.max_tokens, cap)));
             }
@@ -1650,14 +2069,20 @@ impl VirtualStateProcessor {
         if mutable_tx.tx.is_ai_request()
             && let Some(req) = keryx_inference::AiRequestPayload::deserialize(&mutable_tx.tx.payload)
             && req.max_tokens != 0
-            && keryx_consensus_core::config::params::is_decision_model(&req.model_id)
+            && keryx_consensus_core::config::params::is_decision_model(
+                &req.model_id,
+                keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score),
+            )
         {
             return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} on a decision model", req.max_tokens)));
         }
         // Private inference: the block rule, evaluated at the virtual score.
-        check_private_inference_era(&mutable_tx.tx, virtual_daa_score, self.private_inference_activation).map_err(|v| match v {
+        check_private_inference_era(&mutable_tx.tx, virtual_daa_score, self.private_inference_activation, self.h19_activation).map_err(|v| match v {
             PrivateEraViolation::RequestTooLongBeforeActivation(len) => {
                 TxRuleError::AiPayloadTooLong(len, keryx_inference::MAX_AI_REQUEST_PAYLOAD_LEN)
+            }
+            PrivateEraViolation::RequestTooLongBeforeH19(len) => {
+                TxRuleError::AiPayloadTooLong(len, keryx_inference::MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN)
             }
             PrivateEraViolation::ResponseBodyBeforeActivation(len) => {
                 TxRuleError::AiPayloadTooLong(len, keryx_inference::AI_RESPONSE_PAYLOAD_V2_LEN)
@@ -1666,7 +2091,13 @@ impl VirtualStateProcessor {
         })?;
         check_verifiable_inference_era(&mutable_tx.tx, virtual_daa_score, self.verifiable_inference_activation, self.trace_chain_activation, self.trace_seed_bind_activation, self.attention_activation, self.h18_activation)
             .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
-        self.validate_mempool_transaction_in_utxo_context(mutable_tx, virtual_utxo_view, virtual_daa_score, args)?;
+        self.validate_mempool_transaction_in_utxo_context(mutable_tx, virtual_utxo_view, virtual_daa_score, args, selected_parent)?;
+        if mutable_tx.tx.is_krx_rate() {
+            let entries: Vec<_> = mutable_tx.entries.iter().flatten().cloned().collect();
+            if keryx_consensus_core::krx_rate::decode_publication(&mutable_tx.tx.payload).is_none() || !self.is_paid_by_rate_key(&entries) {
+                return Err(TxRuleError::AiRequestPayloadRule("KRX rate without effect".to_string()));
+            }
+        }
         Ok(())
     }
 
@@ -1676,9 +2107,18 @@ impl VirtualStateProcessor {
         let virtual_utxo_view = &virtual_read.utxo_set;
         let virtual_daa_score = virtual_state.daa_score;
         let virtual_past_median_time = virtual_state.past_median_time;
+
+        let sp = virtual_state.ghostdag_data.selected_parent;
         // Run within the thread pool since par_iter might be internally applied to inputs
         self.thread_pool.install(|| {
-            self.validate_mempool_transaction_impl(mutable_tx, virtual_utxo_view, virtual_daa_score, virtual_past_median_time, args)
+            self.validate_mempool_transaction_impl(
+                mutable_tx,
+                virtual_utxo_view,
+                virtual_daa_score,
+                virtual_past_median_time,
+                args,
+                sp,
+            )
         })
     }
 
@@ -1692,7 +2132,7 @@ impl VirtualStateProcessor {
         let virtual_utxo_view = &virtual_read.utxo_set;
         let virtual_daa_score = virtual_state.daa_score;
         let virtual_past_median_time = virtual_state.past_median_time;
-
+        let virtual_sp = virtual_state.ghostdag_data.selected_parent;
         self.thread_pool.install(|| {
             mutable_txs
                 .par_iter_mut()
@@ -1703,6 +2143,7 @@ impl VirtualStateProcessor {
                         virtual_daa_score,
                         virtual_past_median_time,
                         args.get(&mtx.id()),
+                        virtual_sp,
                     )
                 })
                 .collect::<Vec<TxResult<()>>>()
@@ -1760,7 +2201,7 @@ impl VirtualStateProcessor {
             virtual_state.past_median_time,
         )?;
         // The block era rules move with the score, past the admission of the transaction.
-        check_private_inference_era(tx, virtual_state.daa_score, self.private_inference_activation)
+        check_private_inference_era(tx, virtual_state.daa_score, self.private_inference_activation, self.h19_activation)
             .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
         check_verifiable_inference_era(
             tx,
@@ -1772,8 +2213,31 @@ impl VirtualStateProcessor {
             self.h18_activation,
         )
         .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
-        let ValidatedTransaction { calculated_fee, .. } =
-            self.validate_transaction_in_utxo_context(tx, utxo_view, virtual_state.daa_score, TxValidationFlags::Full)?;
+        // The price of a request moves too.
+        if tx.is_ai_request() && self.h19_activation.is_active(virtual_state.daa_score) {
+            check_ai_request_tx_payload_rules(
+                tx,
+                self.ai_reward_minimums(virtual_state.daa_score),
+                self.ai_request_price_if_known(virtual_state.daa_score, virtual_state.ghostdag_data.selected_parent)
+                    .ok_or_else(|| TxRuleError::AiRequestPayloadRule("the KRX rate is not known yet".into()))?,
+                self.reward_routing_activation.is_active(virtual_state.daa_score),
+            )
+            .map_err(|e| TxRuleError::AiRequestPayloadRule(e.to_string()))?;
+        }
+        // Template transaction validation uses virtual's DAA score. This score is carried into the block as its
+        // DAA score, and it must also serve as the POV DAA score because this is the only available POV at template time.
+        //
+        // For seqcommit, the template itself cannot be used as context: its hash is not available yet, and transactions
+        // cannot meaningfully depend on the seqcommit context of the block that is still being built. We therefore use
+        // the selected parent as the seqcommit context.
+        let ValidatedTransaction { calculated_fee, .. } = self.validate_transaction_in_utxo_context(
+            tx,
+            utxo_view,
+            virtual_state.daa_score,
+            virtual_state.daa_score,
+            TxValidationFlags::Full,
+            virtual_state.ghostdag_data.selected_parent,
+        )?;
         Ok(calculated_fee)
     }
 
@@ -1812,6 +2276,7 @@ impl VirtualStateProcessor {
         let mut invalid_transactions = HashMap::new();
         let mut deferred = std::collections::HashSet::new();
         let mut has_opening = false;
+        let mut has_part = false;
         let results = self.validate_block_template_transactions_in_parallel(&txs, &virtual_state, &virtual_utxo_view);
         for (tx, res) in txs.iter().zip(results) {
             match res {
@@ -1827,6 +2292,14 @@ impl VirtualStateProcessor {
                             continue;
                         }
                         has_opening = true;
+                    }
+                    if tx.is_ai_request_part() {
+                        if has_part || !self.request_part_awaited(tx) {
+                            deferred.insert(tx.id());
+                            tx_selector.reject_selection(tx.id());
+                            continue;
+                        }
+                        has_part = true;
                     }
                     calculated_fees.push(fee);
                 }
@@ -1858,6 +2331,14 @@ impl VirtualStateProcessor {
                                 continue;
                             }
                             has_opening = true;
+                        }
+                        if tx.is_ai_request_part() {
+                            if has_part || !self.request_part_awaited(&tx) {
+                                tx_selector.reject_selection(tx.id());
+                                has_rejections = true;
+                                continue;
+                            }
+                            has_part = true;
                         }
                         txs.push(tx);
                         calculated_fees.push(fee);
@@ -1941,15 +2422,25 @@ impl VirtualStateProcessor {
             )
             .unwrap();
         txs.insert(0, coinbase.tx);
-        let version = BLOCK_VERSION;
+        let version = self.block_version.get(virtual_state.daa_score);
+        assert_eq!(virtual_state.ghostdag_data.selected_parent, virtual_state.parents[0]);
         let parents_by_level = self.parents_manager.calc_block_parents(pruning_point, &virtual_state.parents);
+        assert_eq!(virtual_state.ghostdag_data.selected_parent, parents_by_level.get(0).unwrap()[0]);
         let hash_merkle_root = calc_hash_merkle_root(txs.iter());
 
-        let accepted_id_merkle_root = self
-            .calc_accepted_id_merkle_root(virtual_state.accepted_tx_ids.iter().copied(), virtual_state.ghostdag_data.selected_parent);
         let utxo_commitment = virtual_state.multiset.clone().finalize();
         // Past median time is the exclusive lower bound for valid block time, so we increase by 1 to get the valid min
         let min_block_time = virtual_state.past_median_time + 1;
+        let accepted_id_merkle_root = if self.toccata_activation.is_active(virtual_state.daa_score) {
+            // Post-KIP21: accepted_id_digests[0] = seq_commit
+            virtual_state.accepted_id_digests.first().copied().unwrap_or_default()
+        } else {
+            self.calc_accepted_id_merkle_root(
+                virtual_state.accepted_id_digests.iter().copied(),
+                virtual_state.ghostdag_data.selected_parent,
+            )
+        };
+
         // Difficulty-reset hardfork: the persisted virtual `bits` is only refreshed when a new block
         // is processed, but on a frozen chain none can be found at the inherited (too-high) difficulty.
         // While the reset window is active we override the template to genesis so the first block is
@@ -2061,13 +2552,19 @@ impl VirtualStateProcessor {
             );
             panic!("tier reserve missing at the sink past the H18 gate");
         }
+        if self.h19_activation.is_active(self.headers_store.get_daa_score(sink).unwrap())
+            && self.krx_rates_store.get(sink).optional().unwrap().is_none()
+        {
+            error!("KRX rates missing at the sink {sink} past the H19 gate: this database was built by an older binary, resync from scratch");
+            panic!("KRX rates missing at the sink past the H19 gate");
+        }
     }
 
     /// Initializes UTXO state of genesis and points virtual at genesis.
     /// Note that pruning point-related stores are initialized by `init`
     pub fn process_genesis(self: &Arc<Self>) {
         // Write the UTXO state of genesis
-        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH, None);
+        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH, None, None, None, 0);
 
         // Init the virtual selected chain store
         let mut batch = WriteBatch::default();
@@ -2076,10 +2573,13 @@ impl VirtualStateProcessor {
         self.db.write(batch).unwrap();
         drop(selected_chain_write);
 
-        // Init virtual state
+        // Init virtual state - pre-compute accepted_id_digests here so
+        // VirtualState::from_genesis stays a plain data constructor.
+        let ghostdag_data = self.ghostdag_manager.ghostdag(&[self.genesis.hash]);
+        let accepted_id_digests = self.compute_genesis_accepted_id_digests(&ghostdag_data);
         self.commit_virtual_state(
             self.virtual_stores.upgradable_read(),
-            Arc::new(VirtualState::from_genesis(&self.genesis, self.ghostdag_manager.ghostdag(&[self.genesis.hash]))),
+            Arc::new(VirtualState::from_genesis(&self.genesis, ghostdag_data, accepted_id_digests)),
             &Default::default(),
             &Default::default(),
         );
@@ -2092,6 +2592,10 @@ impl VirtualStateProcessor {
         mut imported_utxo_multiset: MuHash,
     ) -> PruningImportResult<()> {
         info!("Importing the UTXO set of the pruning point {}", new_pruning_point);
+        let consensus_pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
+        if new_pruning_point != consensus_pruning_point {
+            return Err(PruningImportError::UnexpectedPruningPoint { expected: consensus_pruning_point, actual: new_pruning_point });
+        }
         let new_pruning_point_header = self.headers_store.get_header(new_pruning_point).unwrap();
         let imported_utxo_multiset_hash = imported_utxo_multiset.finalize();
         if imported_utxo_multiset_hash != new_pruning_point_header.utxo_commitment {
@@ -2176,17 +2680,28 @@ impl VirtualStateProcessor {
         }
 
         let virtual_read = self.virtual_stores.upgradable_read();
-
-        // Validate transactions of the pruning point itself
+        // Seqcommit validation uses the pruning point's selected parent as context. Post-Toccata chain
+        // qualification enforces first parent = selected parent; for genesis imports, use genesis itself.
+        let sp = new_pruning_point_header.direct_parents().first().copied().unwrap_or(new_pruning_point);
+        // Validate transactions of the pruning point itself.
+        // Mirrors the same contextual info used by validate_block_template_transaction and verify_expected_utxo_state.
         let new_pruning_point_transactions = self.block_transactions_store.get(new_pruning_point).unwrap();
         let validated_transactions = self.validate_transactions_in_parallel(
             &new_pruning_point_transactions,
             &virtual_read.utxo_set,
             new_pruning_point_header.daa_score,
+            new_pruning_point_header.daa_score,
             TxValidationFlags::Full,
+            sp,
         );
         if validated_transactions.len() < new_pruning_point_transactions.len() - 1 {
-            // Some non-coinbase transactions are invalid
+            // TODO: handle this failure together with pruning point body merkle validation, not as a
+            // plain UTXO-set validation failure. No alternate UTXO set can satisfy this pruning point
+            // commitment, so the node likely needs a DB reset.
+            warn!(
+                "Imported pruning point {} has transactions invalid under its imported UTXO set; node likely needs a DB reset",
+                new_pruning_point
+            );
             return Err(PruningImportError::NewPruningPointTxErrors);
         }
 

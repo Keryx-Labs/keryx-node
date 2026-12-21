@@ -115,6 +115,27 @@ pub fn h18_active(daa_score: u64) -> bool {
     daa_score >= H18_ACTIVATION_DAA.load(Ordering::Relaxed)
 }
 
+/// DAA score at which the H19 tier lineup applies; u64::MAX = never. Initialised at startup from
+/// `Params::h19_activation`, for the paths that only hold a header.
+static H19_ACTIVATION_DAA: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Called once at startup with the value from `Params::h19_activation`.
+pub fn init_h19_activation(daa_score: u64) {
+    H19_ACTIVATION_DAA.store(daa_score, Ordering::Relaxed);
+}
+
+/// Tier lineup of a block at `daa_score`.
+pub fn lineup_at(daa_score: u64) -> crate::config::params::Lineup {
+    use crate::config::params::Lineup;
+    if daa_score >= H19_ACTIVATION_DAA.load(Ordering::Relaxed) {
+        Lineup::H19
+    } else if h18_active(daa_score) {
+        Lineup::H18
+    } else {
+        Lineup::H14
+    }
+}
+
 /// A PoM tier binding: the model whose possession this tier proves, plus its canonical
 /// 32 B-chunk Merkle root `R_T` and chunk count `N` (from the offline `pom-rt-builder`).
 /// Pinned per network in `config::params` (`POM_TIERS`); the tier index is the slice
@@ -510,7 +531,8 @@ pub enum PomVerifyError {
 }
 
 #[inline]
-pub(crate) fn blake(bytes: &[u8]) -> [u8; 32] {
+/// Canonical leaf hash of the weight tree.
+pub fn blake(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
 
@@ -741,7 +763,8 @@ fn trace_leaf(state: u64) -> [u8; 32] {
     blake(&state.to_le_bytes())
 }
 
-pub(crate) fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+/// Parent of two nodes of the weight tree.
+pub fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut buf = [0u8; 64];
     buf[..32].copy_from_slice(left);
     buf[32..].copy_from_slice(right);
@@ -761,7 +784,8 @@ pub(crate) fn le_leq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     true
 }
 
-pub(crate) fn verify_merkle(leaf: [u8; 32], index: u64, path: &[[u8; 32]], root: &[u8; 32]) -> bool {
+/// Whether `path` links `leaf` at `index` to `root`.
+pub fn verify_merkle(leaf: [u8; 32], index: u64, path: &[[u8; 32]], root: &[u8; 32]) -> bool {
     // Paths longer than 64 levels are rejected.
     if path.len() > 64 {
         return false;

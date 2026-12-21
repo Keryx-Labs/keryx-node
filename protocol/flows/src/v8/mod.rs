@@ -4,7 +4,7 @@ use crate::v7::{
     ping::{ReceivePingsFlow, SendPingsFlow},
     request_antipast::HandleAntipastRequests,
     request_block_locator::RequestBlockLocatorFlow,
-    request_headers::RequestHeadersFlow,
+    request_headers::{IBD_CHUNKS_PROTOCOL_VERSION, RequestHeadersFlow},
     request_ibd_blocks::HandleIbdBlockRequests,
     request_ibd_chain_block_locator::RequestIbdChainBlockLocatorFlow,
     request_pp_proof::RequestPruningPointProofFlow,
@@ -14,6 +14,7 @@ use crate::v7::{
     txrelay::flow::{RelayTransactionsFlow, RequestTransactionsFlow},
 };
 pub(crate) mod request_block_bodies;
+use crate::v10::request_pruning_point_smt_state::{RequestPruningPointSmtStateFlow, SMT_STATE_PROTOCOL_VERSION};
 use crate::{flow_context::FlowContext, flow_trait::Flow};
 
 use crate::ibd::IbdFlow;
@@ -33,15 +34,11 @@ pub fn register(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) ->
     let header_format = HeaderFormat::from(protocol_version);
     // Compact multiproof proof encoding from v11 on; older peers keep the full-path form.
     let pom_format = PomWireFormat::from(protocol_version);
-    let mut flows: Vec<Box<dyn Flow>> = vec![
-        Box::new(IbdFlow::new(
-            ctx.clone(),
-            router.clone(),
-            router.subscribe(vec![
+    let serve_smt_state = protocol_version >= SMT_STATE_PROTOCOL_VERSION;
+    let use_ibd_chunks = protocol_version >= IBD_CHUNKS_PROTOCOL_VERSION;
+    let mut ibd_payloads = vec![
                 KaspadMessagePayloadType::BlockHeaders,
                 KaspadMessagePayloadType::DoneHeaders,
-                KaspadMessagePayloadType::IbdBlockLocatorHighestHash,
-                KaspadMessagePayloadType::IbdBlockLocatorHighestHashNotFound,
                 KaspadMessagePayloadType::BlockWithTrustedDataV4,
                 KaspadMessagePayloadType::DoneBlocksWithTrustedData,
                 KaspadMessagePayloadType::IbdChainBlockLocator,
@@ -59,7 +56,23 @@ pub fn register(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) ->
                 KaspadMessagePayloadType::DoneServiceLedgerSnapshotChunks,
                 KaspadMessagePayloadType::ProductionIndexSnapshotChunk,
                 KaspadMessagePayloadType::DoneProductionIndexSnapshotChunks,
-            ]),
+    ];
+    if serve_smt_state {
+        ibd_payloads.extend([KaspadMessagePayloadType::SmtMetadata, KaspadMessagePayloadType::SmtLaneChunk]);
+    }
+    if use_ibd_chunks {
+        ibd_payloads.extend([
+            KaspadMessagePayloadType::PruningPointProofChunk,
+            KaspadMessagePayloadType::PruningPointProofChunksEnd,
+            KaspadMessagePayloadType::TrustedDataChunk,
+            KaspadMessagePayloadType::TrustedDataChunksEnd,
+        ]);
+    }
+    let mut flows: Vec<Box<dyn Flow>> = vec![
+        Box::new(IbdFlow::new(
+            ctx.clone(),
+            router.clone(),
+            router.subscribe(ibd_payloads),
             relay_receiver,
             body_only_ibd_permitted,
             header_format,
@@ -71,6 +84,7 @@ pub fn register(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) ->
             router.subscribe(vec![KaspadMessagePayloadType::RequestRelayBlocks]),
             header_format,
             pom_format,
+            protocol_version,
         )),
         Box::new(ReceivePingsFlow::new(ctx.clone(), router.clone(), router.subscribe(vec![KaspadMessagePayloadType::Ping]))),
         Box::new(SendPingsFlow::new(ctx.clone(), router.clone(), router.subscribe(vec![KaspadMessagePayloadType::Pong]))),
@@ -85,6 +99,7 @@ pub fn register(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) ->
             router.clone(),
             router.subscribe(vec![KaspadMessagePayloadType::RequestPruningPointProof]),
             header_format,
+            use_ibd_chunks,
         )),
         Box::new(RequestIbdChainBlockLocatorFlow::new(
             ctx.clone(),
@@ -100,6 +115,7 @@ pub fn register(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) ->
             ]),
             header_format,
             pom_format,
+            use_ibd_chunks,
         )),
         Box::new(RequestPruningPointUtxoSetFlow::new(
             ctx.clone(),
@@ -161,6 +177,17 @@ pub fn register(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) ->
             router.subscribe(vec![KaspadMessagePayloadType::RequestBlockLocator]),
         )),
     ];
+
+    if serve_smt_state {
+        flows.push(Box::new(RequestPruningPointSmtStateFlow::new(
+            ctx.clone(),
+            router.clone(),
+            router.subscribe(vec![
+                KaspadMessagePayloadType::RequestPruningPointSmtState,
+                KaspadMessagePayloadType::RequestNextPruningPointSmtChunk,
+            ]),
+        )));
+    }
 
     flows.push(Box::new(PomReproofFlow::new(ctx.clone(), router.clone(), header_format)));
 

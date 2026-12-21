@@ -18,7 +18,7 @@ keryx-addresses.workspace=true
 keryx-consensus-core.workspace = true
 keryx-consensus-notify.workspace = true
 keryx-core.workspace = true
-keryx-utils.workspace = true
+keryx-utils = { workspace = true, features = ["sync"] }
 log.workspace = true
 parking_lot.workspace = true
 rand.workspace = true

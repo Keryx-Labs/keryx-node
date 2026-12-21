@@ -58,6 +58,9 @@ impl Mempool {
             {
                 self.ai_opening_index.remove(&key);
             }
+            if tx.mtx.tx.is_ai_request_part() {
+                self.ai_request_parts.remove(tx_id);
+            }
             // Update/remove descendent orphan txs (depending on `remove_redeemers`)
             let txs = self.orphan_pool.update_orphans_after_transaction_removed(&tx, remove_redeemers)?;
             removed_orphans.extend(txs.into_iter().map(|x| x.id()));

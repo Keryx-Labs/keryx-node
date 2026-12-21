@@ -1,4 +1,5 @@
-use super::VirtualStateProcessor;
+use super::{VirtualStateProcessor, bounds::SeqCommitBounds};
+use crate::model::stores::krx_rates::KrxRatesStoreReader;
 use crate::model::stores::tier_reserve::TierReserveStoreReader;
 use crate::processes::coinbase::tier_reserve_bounds;
 use keryx_consensus_core::coinbase::TierReserve;
@@ -11,7 +12,7 @@ use crate::{
             AiRequestMissingEscrowOutput, AiRequestPriorityFeeBelowMinimum,
             AiRequestDecisionMaxTokens, AiRequestMaxTokensExceeded, AiResponseModelCapMissing, AiResponseV2BeforeActivation, BadAcceptedIDMerkleRoot,
             BadCoinbaseTransaction, BadServiceStateCommitment, BadUTXOCommitment, InvalidTransactionsInUtxoContext, MissingProductionIndexSnapshot, MissingServiceLedgerSnapshot,
-            UnknownHeaderPruningPoint, WrongHeaderPruningPoint,
+            UnknownHeaderPruningPoint, WrongHeaderPruningPoint, WrongSelectedParentOrder,
         },
     },
     model::stores::{
@@ -37,7 +38,8 @@ use crate::model::stores::pruning::PruningStoreReader;
 use crate::model::stores::selected_chain::{DbSelectedChainStore, SelectedChainStoreReader};
 use crate::model::stores::windowed_production_prefix::WindowedProductionPrefixStoreReader;
 use keryx_consensus_core::coin_age::eff_balance_from_buckets;
-use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
+use keryx_consensus_core::krx_rate::{KrxRates, decode_publication};
+use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, inference_price_h19, KRX_RATE_INITIAL, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_reward_bps_h19, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
 use keryx_database::prelude::StoreResultExt;
 use keryx_consensus_core::{
     BlockHashMap, BlockHashSet, ChainPath, HashMapCustomHasher,
@@ -58,12 +60,13 @@ use keryx_consensus_core::{
 };
 use keryx_core::{debug, info, trace, warn};
 use keryx_hashes::Hash;
-use keryx_consensus_core::collateral::AI_REQUEST_MAX_TOKENS_CAP;
+use keryx_consensus_core::collateral::model_max_tokens_cap;
 use keryx_inference::{AiRequestPayload, AiResponsePayload, INFERENCE_REWARD_TOKEN_STEP, parse_ai_caps};
 use keryx_muhash::MuHash;
 use keryx_txscript::script_class::ScriptClass;
 use keryx_utils::refs::Refs;
 
+use crate::model::services::seq_commit_accessor::SeqCommitAccessor;
 use rayon::prelude::*;
 use smallvec::{SmallVec, smallvec};
 use std::{
@@ -127,34 +130,30 @@ pub(super) enum ProductionWindowCtx {
     SideChain { common: u64, lo: u64, side_by_spk: std::collections::HashMap<ScriptPublicKey, u64> },
 }
 
-pub(crate) mod crescendo {
-    use keryx_core::{info, log::CRESCENDO_KEYWORD};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    };
+/// Per-lane activity and miner payload data extracted from a mergeset.
+pub(super) struct MergesetSeqData {
+    /// Per-lane activity leaves: lane_id → [activity_leaf hashes].
+    /// BTreeMap gives sorted iteration over lanes.
+    pub lane_activities: std::collections::BTreeMap<[u8; 20], Vec<Hash>>,
+    /// One payload leaf hash per merged block, in mergeset order.
+    pub miner_payload_leaves: Vec<Hash>,
+}
 
-    #[derive(Clone)]
-    pub(crate) struct _CrescendoLogger {
-        steps: Arc<AtomicU8>,
-    }
+/// A resolved lane update ready for SMT processing.
+pub(super) struct ResolvedLaneUpdate {
+    pub lane_key: keryx_smt_store::LaneKey,
+    pub new_tip: Hash,
+    /// True if this lane had no active canonical version (new or reactivated).
+    pub is_new: bool,
+}
 
-    impl _CrescendoLogger {
-        pub fn _new() -> Self {
-            Self { steps: Arc::new(AtomicU8::new(Self::_ACTIVATE)) }
-        }
-
-        const _ACTIVATE: u8 = 0;
-
-        pub fn _report_activation(&self) -> bool {
-            if self.steps.compare_exchange(Self::_ACTIVATE, Self::_ACTIVATE + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                info!(target: CRESCENDO_KEYWORD, "[Crescendo] [--------- Crescendo activated for UTXO state processing rules ---------]");
-                true
-            } else {
-                false
-            }
-        }
-    }
+/// Selected-parent state the current block inherits when building its seq_commit.
+pub(super) struct ParentBlockSeqState {
+    /// `accepted_id_merkle_root` of the selected parent.
+    pub seq_commit: Hash,
+    pub blue_score: u64,
+    pub lanes_root: Hash,
+    pub active_lanes_count: u64,
 }
 
 /// A context for processing the UTXO state of a block with respect to its selected parent.
@@ -164,11 +163,14 @@ pub(super) struct UtxoProcessingContext<'a> {
     pub multiset_hash: MuHash,
     pub mergeset_diff: UtxoDiff,
     pub accepted_tx_ids: Vec<TransactionId>,
+    pub accepted_tx_versions: Vec<u16>,
     pub mergeset_acceptance_data: Vec<MergesetBlockAcceptanceData>,
     pub mergeset_rewards: BlockHashMap<BlockRewardData>,
     pub pruning_sample_from_pov: Option<Hash>,
     /// Tier reserve after this chain block, under the reserve rule.
     pub tier_reserve_after: Option<TierReserve>,
+    /// KRX rates published up to this block, from H19.
+    pub krx_rates_after: Option<KrxRates>,
 }
 
 impl<'a> UtxoProcessingContext<'a> {
@@ -179,10 +181,13 @@ impl<'a> UtxoProcessingContext<'a> {
             multiset_hash: selected_parent_multiset_hash,
             mergeset_diff: UtxoDiff::default(),
             accepted_tx_ids: Vec::with_capacity(1), // We expect at least the selected parent coinbase tx
+            accepted_tx_versions: Vec::with_capacity(1), // We expect at least the selected parent coinbase tx
+
             mergeset_rewards: BlockHashMap::with_capacity(mergeset_size),
             mergeset_acceptance_data: Vec::with_capacity(mergeset_size),
             pruning_sample_from_pov: Default::default(),
             tier_reserve_after: None,
+            krx_rates_after: None,
         }
     }
 
@@ -210,6 +215,10 @@ impl VirtualStateProcessor {
         ctx.multiset_hash.add_transaction(&validated_coinbase, pov_daa_score, self.coin_age_activation);
         let validated_coinbase_id = validated_coinbase.id();
         ctx.accepted_tx_ids.push(validated_coinbase_id);
+        ctx.accepted_tx_versions.push(validated_coinbase.version());
+
+        let mut krx_rates = self.krx_rates_before(ctx.selected_parent(), pov_daa_score);
+        let price = self.ai_request_price_at(pov_daa_score, krx_rates.as_ref());
 
         for (i, (merged_block, txs)) in once((ctx.selected_parent(), selected_parent_transactions))
             .chain(
@@ -225,11 +234,27 @@ impl VirtualStateProcessor {
             // The first block in the mergeset is always the selected parent
             let is_selected_parent = i == 0;
 
-            // No need to fully validate selected parent transactions since selected parent txs were already validated
-            // as part of selected parent UTXO state verification with the exact same UTXO context.
+            // No need to fully validate selected parent transactions: they were already fully validated when
+            // the selected parent passed verify_expected_utxo_state, using its own DAA score for both POV and
+            // block DAA score, and its selected parent as the seqcommit context.
+            //
+            // Here we only replay them while building the child's UTXO state. The child's POV DAA score is
+            // safe for non-script checks because maturity and sequence-lock checks are monotonic. Seqcommit
+            // context is not monotonic (the threshold can be crossed), but it is only used by script checks,
+            // which we skip for selected-parent transactions.
             let validation_flags = if is_selected_parent { TxValidationFlags::SkipScriptChecks } else { TxValidationFlags::Full };
-            let (validated_transactions, inner_multiset) =
-                self.validate_transactions_with_muhash_in_parallel(&txs, &composed_view, pov_daa_score, validation_flags);
+            let merged_daa_score = self.headers_store.get_daa_score(merged_block).unwrap();
+            // The requests of the selected parent were checked with it, as a chain block.
+            let check_requests = !is_selected_parent && self.h19_activation.is_active(merged_daa_score);
+            let (validated_transactions, inner_multiset) = self.validate_transactions_with_muhash_in_parallel(
+                &txs,
+                &composed_view,
+                pov_daa_score,
+                merged_daa_score,
+                validation_flags,
+                ctx.selected_parent(),
+                |tx| !check_requests || self.merged_request_accepted(tx, pov_daa_score, price),
+            );
 
             ctx.multiset_hash.combine(&inner_multiset);
 
@@ -237,7 +262,15 @@ impl VirtualStateProcessor {
             for (validated_tx, _) in validated_transactions.iter() {
                 ctx.mergeset_diff.add_transaction(validated_tx, pov_daa_score, coin_age_active).unwrap();
                 ctx.accepted_tx_ids.push(validated_tx.id());
+                ctx.accepted_tx_versions.push(validated_tx.version());
                 block_fee += validated_tx.calculated_fee;
+                if let Some(rates) = krx_rates.as_mut()
+                    && validated_tx.tx.is_krx_rate()
+                    && let Some(rate) = decode_publication(&validated_tx.tx.payload)
+                    && self.is_paid_by_rate_key(&validated_tx.entries)
+                {
+                    rates.record(pov_daa_score, rate);
+                }
             }
 
             ctx.mergeset_acceptance_data.push(MergesetBlockAcceptanceData {
@@ -273,6 +306,46 @@ impl VirtualStateProcessor {
             let coinbase_tx_id = txs[0].id();
             self.process_ai_txs_for_slash(&txs, pov_daa_score, coinbase_tx_id);
         }
+        ctx.krx_rates_after = krx_rates;
+    }
+
+    /// Whether `entries` hold an output of the address that publishes the KRX rate.
+    pub(super) fn is_paid_by_rate_key(&self, entries: &[keryx_consensus_core::tx::UtxoEntry]) -> bool {
+        use keryx_addresses::{Address, Prefix, Version};
+        let script = keryx_txscript::pay_to_address_script(&Address::new(Prefix::Mainnet, Version::PubKey, self.krx_rate_key.as_bytes().as_slice()));
+        entries.iter().any(|e| e.script_public_key == script)
+    }
+
+    /// Whether a transaction of a merged block meets the rules a chain block checks on its own
+    /// AiRequests; any other transaction does.
+    fn merged_request_accepted(&self, tx: &ValidatedTransaction, pov_daa_score: u64, price: RequestPrice) -> bool {
+        if !tx.tx.is_ai_request() {
+            return true;
+        }
+        let Some(req) = AiRequestPayload::deserialize(&tx.tx.payload) else { return false };
+        let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, pov_daa_score);
+        let decision = keryx_consensus_core::config::params::is_decision_model(&req.model_id, lineup);
+        req.max_tokens <= model_max_tokens_cap(&req.model_id, lineup)
+            && (req.max_tokens == 0 || !decision)
+            && tx.calculated_fee >= req.priority_fee
+            && check_ai_request_tx_payload_rules(tx.tx, self.ai_reward_minimums(pov_daa_score), price, self.reward_routing_activation.is_active(pov_daa_score)).is_ok()
+    }
+
+    /// KRX rates a block at `daa_score` starts from: its selected parent's, `None` before H19. A
+    /// selected parent below the gate starts them empty.
+    pub(super) fn krx_rates_before(&self, selected_parent: Hash, daa_score: u64) -> Option<KrxRates> {
+        if !self.h19_activation.is_active(daa_score) {
+            return None;
+        }
+        if selected_parent == self.genesis.hash
+            || !self.h19_activation.is_active(self.headers_store.get_daa_score(selected_parent).unwrap())
+        {
+            return Some(KrxRates::default());
+        }
+        match self.krx_rates_store.get(selected_parent) {
+            Ok(rates) => Some(rates),
+            Err(e) => panic!("KRX rates of chain block {selected_parent} are missing ({e}): resync this node from scratch"),
+        }
     }
 
     /// Verify that the current block fully respects its own UTXO view. We define a block as
@@ -289,7 +362,7 @@ impl VirtualStateProcessor {
         header: &Header,
         // Diff from the committed virtual to this block's selected parent (for ratio-reward balances).
         sp_diff: &UtxoDiff,
-    ) -> BlockProcessResult<()> {
+    ) -> BlockProcessResult<Option<keryx_smt_store::processor::SmtBuild>> {
         // Verify header UTXO commitment
         let expected_commitment = ctx.multiset_hash.finalize();
         if expected_commitment != header.utxo_commitment {
@@ -297,10 +370,15 @@ impl VirtualStateProcessor {
         }
         trace!("correct commitment: {}, {}", header.hash, expected_commitment);
 
-        // Verify header accepted_id_merkle_root
-        let expected_accepted_id_merkle_root =
-            self.calc_accepted_id_merkle_root(ctx.accepted_tx_ids.iter().copied(), ctx.selected_parent());
+        let (expected_accepted_id_merkle_root, smt_build) = if self.toccata_activation.is_active(header.daa_score) {
+            // KIP-21: compute seq_commit from SMT lane processing
+            let (hash, build) = self.recompute_seq_commit(ctx, header)?;
+            (hash, Some(build))
+        } else {
+            (self.calc_accepted_id_merkle_root(ctx.accepted_tx_ids.iter().copied(), ctx.selected_parent()), None)
+        };
 
+        // Verify header accepted_id_merkle_root
         if expected_accepted_id_merkle_root != header.accepted_id_merkle_root {
             return Err(BadAcceptedIDMerkleRoot(header.hash, header.accepted_id_merkle_root, expected_accepted_id_merkle_root));
         }
@@ -558,7 +636,7 @@ impl VirtualStateProcessor {
             info!("    Trace chain   — openings are chained layer to layer, from the request-bound prompt prefix to the generated tokens");
             info!("    Attention     — openings also prove the attention of a drawn layer over the whole context");
             info!("    Sanctions     — a missing or failed opening is struck");
-            info!("    Answers       — sealed answer bodies capped at {} KiB", keryx_inference::ai_payload::MAX_AI_RESPONSE_PRIVATE_BODY_LEN / 1024);
+            info!("    Answers       — sealed answer bodies capped at {} KiB", keryx_inference::ai_payload::MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H15 / 1024);
             info!("    Service       — answer deadlines follow the measured work of each request and the queue of each miner");
             info!("    Context       — a silent miner is not struck on a prompt beyond its tier context unless another proved it fit");
             info!("    Reward        — the inference reward is drawn among the miners credited on the request");
@@ -672,21 +750,25 @@ impl VirtualStateProcessor {
                 }
             }
         } else {
+            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score);
             for tx in txs.iter().skip(1) {
                 if tx.is_ai_request()
                     && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
-                    && req.max_tokens > AI_REQUEST_MAX_TOKENS_CAP
                 {
-                    return Err(AiRequestMaxTokensExceeded(tx.id(), req.max_tokens, AI_REQUEST_MAX_TOKENS_CAP));
+                    let cap = model_max_tokens_cap(&req.model_id, lineup);
+                    if req.max_tokens > cap {
+                        return Err(AiRequestMaxTokensExceeded(tx.id(), req.max_tokens, cap));
+                    }
                 }
             }
         }
         if self.h18_activation.is_active(header.daa_score) {
+            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score);
             for tx in txs.iter().skip(1) {
                 if tx.is_ai_request()
                     && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
                     && req.max_tokens != 0
-                    && keryx_consensus_core::config::params::is_decision_model(&req.model_id)
+                    && keryx_consensus_core::config::params::is_decision_model(&req.model_id, lineup)
                 {
                     return Err(AiRequestDecisionMaxTokens(tx.id(), req.max_tokens));
                 }
@@ -712,13 +794,43 @@ impl VirtualStateProcessor {
             // disqualification, are unchanged, so patched and unpatched nodes agree and no gate
             // is needed. (The complementary fix is upstream — keeping such a tx out of the
             // mempool so honest miners never include it and lose their block.)
-            check_ai_request_payload_rules_all(&txs, self.ai_reward_minimums(header.daa_score), self.ai_reward_token_step(header.daa_score), self.reward_routing_activation.is_active(header.daa_score))?;
+            check_ai_request_payload_rules_all(&txs, self.ai_reward_minimums(header.daa_score), self.ai_request_price(header.daa_score, ctx.selected_parent()), self.reward_routing_activation.is_active(header.daa_score))?;
         }
 
-        // Verify all transactions are valid in context
+        // Verify the first parent is the selected parent
+        //
+        // Purpose: Enables seqcommit opcode verification for syncees. By enforcing this rule,
+        // a node can trustlessly verify the selected chain segment below the pruning point
+        // (PP) simply by walking back through first-parents, avoiding a full GHOSTDAG
+        // computation over the historical DAG.
+        //
+        // Design Note: This is enforced as a chain-qualification rule rather than
+        // header-validity. This maintains compatibility with protocols like DAGKNIGHT,
+        // which may not compute selected parents for every block, while still securing
+        // the pruning point (which is a qualified chain block by definition).
+        if self.toccata_activation.is_active(header.daa_score) {
+            let selected_parent = ctx.ghostdag_data.selected_parent;
+            let first_parent = header.direct_parents()[0];
+            if first_parent != selected_parent {
+                return Err(WrongSelectedParentOrder(header.hash, selected_parent, first_parent));
+            }
+        }
+
+        // Final chain qualification condition: verify all transactions are valid in context.
+        //
+        // We verify this chain block's transactions in the same way they were built and checked by
+        // build_block_template -> validate_block_template_transaction: use the block DAA score as the
+        // POV DAA score, and use the selected parent as the seqcommit context. Later, calculate_utxo_state
+        // relies on this check when replaying this block as a selected parent.
         let current_utxo_view = selected_parent_utxo_view.compose(&ctx.mergeset_diff);
-        let validated_transactions =
-            self.validate_transactions_in_parallel(&txs, &current_utxo_view, header.daa_score, TxValidationFlags::Full);
+        let validated_transactions = self.validate_transactions_in_parallel(
+            &txs,
+            &current_utxo_view,
+            header.daa_score,
+            header.daa_score,
+            TxValidationFlags::Full,
+            ctx.selected_parent(),
+        );
         if validated_transactions.len() < txs.len() - 1 {
             // Some non-coinbase transactions are invalid
             return Err(InvalidTransactionsInUtxoContext(txs.len() - 1 - validated_transactions.len(), txs.len() - 1));
@@ -726,10 +838,10 @@ impl VirtualStateProcessor {
 
         // Enforce AiRequest inference_reward minimums and fee coverage after activation.
         if self.model_cap_enforcement_activation.is_active(header.daa_score) {
-            check_ai_request_inference_rewards(&txs, &validated_transactions, self.ai_reward_minimums(header.daa_score), self.ai_reward_token_step(header.daa_score), self.reward_routing_activation.is_active(header.daa_score))?;
+            check_ai_request_inference_rewards(&txs, &validated_transactions, self.ai_reward_minimums(header.daa_score), self.ai_request_price(header.daa_score, ctx.selected_parent()), self.reward_routing_activation.is_active(header.daa_score))?;
         }
 
-        Ok(())
+        Ok(smt_build)
     }
 
     /// The `AiRequest` reward-minimum table in force at `daa_score`. DAA-gated so IBD re-validates
@@ -755,9 +867,29 @@ impl VirtualStateProcessor {
         }
     }
 
-    /// Per-64-token `inference_reward` surcharge in force at `daa_score`: none from H14 on.
-    pub(super) fn ai_reward_token_step(&self, daa_score: u64) -> u64 {
-        if self.private_inference_activation.is_active(daa_score) { 0 } else { INFERENCE_REWARD_TOKEN_STEP }
+    /// How the `inference_reward` and `priority_fee` floors of a request follow it in a block at
+    /// `daa_score` over `selected_parent`.
+    pub(super) fn ai_request_price(&self, daa_score: u64, selected_parent: Hash) -> RequestPrice {
+        self.ai_request_price_at(daa_score, self.krx_rates_before(selected_parent, daa_score).as_ref())
+    }
+
+    /// [`Self::ai_request_price`], or `None` while the KRX rates of `selected_parent` are not known yet.
+    pub(super) fn ai_request_price_if_known(&self, daa_score: u64, selected_parent: Hash) -> Option<RequestPrice> {
+        let pending = self.h19_activation.is_active(daa_score)
+            && selected_parent != self.genesis.hash
+            && self.h19_activation.is_active(self.headers_store.get_daa_score(selected_parent).unwrap())
+            && self.krx_rates_store.get(selected_parent).is_err();
+        (!pending).then(|| self.ai_request_price(daa_score, selected_parent))
+    }
+
+    fn ai_request_price_at(&self, daa_score: u64, rates: Option<&KrxRates>) -> RequestPrice {
+        if let Some(rates) = rates {
+            RequestPrice::AtRate(rates.accepted(daa_score, KRX_RATE_INITIAL))
+        } else if self.private_inference_activation.is_active(daa_score) {
+            RequestPrice::PerStep(0)
+        } else {
+            RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP)
+        }
     }
 
     fn verify_header_pruning_point(
@@ -864,7 +996,9 @@ impl VirtualStateProcessor {
             // Identity is the payout SPK key: rotating the hot escrow key does not shed a
             // suspension.
             let identity = keryx_consensus_core::collateral::miner_key(&coinbase.miner_data.script_public_key);
-            if self.is_producer_suspended(&identity, judged_at, at_parent) {
+            // A suspension from the per-tier strike rule covers the blocks of its tier only.
+            let tier_key = keryx_consensus_core::collateral::strike_key(&identity, self.headers_store.get_header(*blue).unwrap().pom_tier);
+            if self.is_producer_suspended(&identity, judged_at, at_parent) || self.is_producer_suspended(&tier_key, judged_at, at_parent) {
                 set.insert(*blue);
             }
         }
@@ -931,11 +1065,15 @@ impl VirtualStateProcessor {
         }
         // Reward schedule gated per block by daa_score (5-tier H6 once pom_v3 is live, else 5-tier H2,
         // else legacy 4-tier), keyed on this block's own daa_score to match `pom_tiers` under IBD.
-        let schedule = tier_reward_bps(
-            self.very_light_activation.is_active(pov_daa_score),
-            self.pom_v3_activation.is_active(pov_daa_score),
-            self.h18_activation.is_active(pov_daa_score),
-        );
+        // A blue from before the H19 gate keeps the H18 schedule its tier number belongs to.
+        let schedule_of = |blue_daa_score: u64| {
+            tier_reward_bps(
+                self.very_light_activation.is_active(pov_daa_score),
+                self.pom_v3_activation.is_active(pov_daa_score),
+                self.h18_activation.is_active(pov_daa_score),
+                self.h19_activation.is_active(pov_daa_score) && self.h19_activation.is_active(blue_daa_score),
+            )
+        };
         // H6: the tier bonus is gated on standing — an identity in probation earns the floor
         // rate whatever tier it proves, so rotating identities forfeits the bonus for the whole
         // probation. Before service_bond_v2 a strike as of the lagged anchor also demotes.
@@ -950,6 +1088,7 @@ impl VirtualStateProcessor {
                 self.pom_tier_store.get(*blue).optional().unwrap()
             };
             let Some(tier) = tier else { continue };
+            let schedule = schedule_of(header.daa_score);
             let mut bps = schedule.get(tier as usize).copied().unwrap_or(TIER_REWARD_BPS_DIVISOR);
             if standing_gate {
                 let txs = self.block_transactions_store.get(*blue).unwrap();
@@ -1038,7 +1177,9 @@ impl VirtualStateProcessor {
                     debug_prod.insert(*blue, (production, on_probation));
                 }
                 // Recalibrated bracket table ships bundled with H4 (one hardfork, one gate).
-                let bps = if self.ratio_reward_v3_activation.is_active(pov_daa_score) {
+                let bps = if self.h19_activation.is_active(pov_daa_score) {
+                    ratio_reward_bps_h19(balance, production)
+                } else if self.ratio_reward_v3_activation.is_active(pov_daa_score) {
                     ratio_reward_bps_v3(balance, production)
                 } else if self.coin_age_activation.is_active(pov_daa_score) {
                     ratio_reward_bps_v2(balance, production)
@@ -1832,7 +1973,9 @@ impl VirtualStateProcessor {
         txs: &'a Vec<Transaction>,
         utxo_view: &V,
         pov_daa_score: u64,
+        block_daa_score: u64,
         flags: TxValidationFlags,
+        selected_parent: Hash,
     ) -> Vec<(ValidatedTransaction<'a>, u32)> {
         self.thread_pool.install(|| {
             txs
@@ -1840,7 +1983,7 @@ impl VirtualStateProcessor {
                             // that all txs within each block are independent
                 .enumerate()
                 .skip(1) // Skip the coinbase tx.
-                .filter_map(|(i, tx)| self.validate_transaction_in_utxo_context(tx, &utxo_view, pov_daa_score, flags).ok().map(|vtx| (vtx, i as u32)))
+                .filter_map(|(i, tx)| self.validate_transaction_in_utxo_context(tx, &utxo_view, pov_daa_score,block_daa_score, flags, selected_parent).ok().map(|vtx| (vtx, i as u32)))
                 .collect()
         })
     }
@@ -1852,7 +1995,10 @@ impl VirtualStateProcessor {
         txs: &'a Vec<Transaction>,
         utxo_view: &V,
         pov_daa_score: u64,
+        block_daa_score: u64,
         flags: TxValidationFlags,
+        selected_parent: Hash,
+        accepted: impl Fn(&ValidatedTransaction) -> bool + Sync,
     ) -> (SmallVec<[(ValidatedTransaction<'a>, u32); 2]>, MuHash) {
         self.thread_pool.install(|| {
             txs
@@ -1860,7 +2006,7 @@ impl VirtualStateProcessor {
                             // that all txs within each block are independent
                 .enumerate()
                 .skip(1) // Skip the coinbase tx.
-                .filter_map(|(i, tx)| self.validate_transaction_in_utxo_context(tx, &utxo_view, pov_daa_score, flags).ok().map(|vtx| {
+                .filter_map(|(i, tx)| self.validate_transaction_in_utxo_context(tx, &utxo_view, pov_daa_score, block_daa_score, flags, selected_parent).ok().filter(&accepted).map(|vtx| {
                     let mh = MuHash::from_transaction(&vtx, pov_daa_score, self.coin_age_activation);
                     (smallvec![(vtx, i as u32)], mh)
                 }
@@ -1910,7 +2056,9 @@ impl VirtualStateProcessor {
         transaction: &'a Transaction,
         utxo_view: &impl UtxoView,
         pov_daa_score: u64,
+        block_daa_score: u64,
         flags: TxValidationFlags,
+        selected_parent: Hash,
     ) -> TxResult<ValidatedTransaction<'a>> {
         // OPoI slashing removed (v1.2.3): the slashed-escrow enforcement was non-deterministic
         // under a multi-challenger flood — the recorded challenger_spk is last-writer-wins, so
@@ -1943,8 +2091,28 @@ impl VirtualStateProcessor {
                 return Err(TxRuleError::MissingTxOutpoints);
             }
         }
+
         let populated_tx = PopulatedTransaction::new(transaction, entries);
-        let res = self.transaction_validator.validate_populated_transaction_and_get_fee(&populated_tx, pov_daa_score, flags, None);
+
+        let seq_commit_accessor = if self.toccata_activation.is_active(pov_daa_score) {
+            Some(SeqCommitAccessor::new(
+                selected_parent,
+                &self.reachability_service,
+                &self.headers_store,
+                self.toccata_activation,
+                self.finality_depth,
+            ))
+        } else {
+            None
+        };
+        let res = self.transaction_validator.validate_populated_transaction_and_get_fee(
+            &populated_tx,
+            pov_daa_score,
+            block_daa_score,
+            flags,
+            None,
+            seq_commit_accessor.as_ref().map(|v| v as _),
+        );
         match res {
             Ok(calculated_fee) => Ok(ValidatedTransaction::new(populated_tx, calculated_fee)),
             Err(tx_rule_error) => {
@@ -1987,6 +2155,7 @@ impl VirtualStateProcessor {
         utxo_view: &impl UtxoView,
         pov_daa_score: u64,
         args: &TransactionValidationArgs,
+        selected_parent: Hash,
     ) -> TxResult<()> {
         self.populate_mempool_transaction_in_utxo_context(mutable_tx, utxo_view)?;
         if let Some(msg) = self.burned_outpoints_msg(mutable_tx.tx.inputs.iter().map(|i| &i.previous_outpoint), pov_daa_score) {
@@ -1996,22 +2165,37 @@ impl VirtualStateProcessor {
         // Calc the contextual storage mass
         let contextual_mass = self
             .transaction_validator
-            .mass_calculator
-            .calc_contextual_masses(&mutable_tx.as_verifiable())
+            .contextual_masses(&mutable_tx.as_verifiable(), pov_daa_score)
             .ok_or(TxRuleError::MassIncomputable)?;
 
         // Set the inner mass field
-        mutable_tx.tx.set_mass(contextual_mass.storage_mass);
+        mutable_tx.tx.set_storage_mass(contextual_mass.storage_mass);
 
         // At this point we know all UTXO entries are populated, so we can safely pass the tx as verifiable
-        let mass_and_feerate_threshold = args
-            .feerate_threshold
-            .map(|threshold| (contextual_mass.max(mutable_tx.calculated_non_contextual_masses.unwrap()), threshold));
+        let mass_and_feerate_threshold = args.feerate_threshold.map(|threshold| {
+            let mass = keryx_consensus_core::mass::Mass::new(mutable_tx.calculated_non_contextual_masses.unwrap(), contextual_mass);
+            (mass.normalized_max(&self.mempool_mass_cofactors.get(pov_daa_score)), threshold)
+        });
+
+        let seq_commit_accessor = if self.toccata_activation.is_active(pov_daa_score) {
+            Some(SeqCommitAccessor::new(
+                selected_parent,
+                &self.reachability_service,
+                &self.headers_store,
+                self.toccata_activation,
+                self.finality_depth,
+            ))
+        } else {
+            None
+        };
+
         let calculated_fee = self.transaction_validator.validate_populated_transaction_and_get_fee(
             &mutable_tx.as_verifiable(),
             pov_daa_score,
+            pov_daa_score,
             TxValidationFlags::SkipMassCheck, // we can skip the mass check since we just set it
             mass_and_feerate_threshold,
+            seq_commit_accessor.as_ref().map(|v| v as _),
         )?;
         mutable_tx.calculated_fee = Some(calculated_fee);
         Ok(())
@@ -2068,16 +2252,210 @@ impl VirtualStateProcessor {
         // AiResponses are still registered above for record-keeping only (no longer consensus-read).
     }
 
+    // =========================================================================
+    // KIP-21: Sequencing commitment — shared helpers
+    // =========================================================================
+
+    /// Collect per-lane activity leaves and miner payload leaves from the mergeset.
+    pub(super) fn collect_mergeset_seq_data(&self, ctx: &UtxoProcessingContext) -> MergesetSeqData {
+        use keryx_seq_commit::hashing::{activity_leaf, miner_payload_leaf};
+        use keryx_seq_commit::types::MinerPayloadLeafInput;
+
+        let mut lane_activities: std::collections::BTreeMap<[u8; 20], Vec<Hash>> = std::collections::BTreeMap::new();
+        let mut miner_payload_leaves = Vec::new();
+        let mut global_merge_idx: u32 = 0;
+
+        for block_acceptance in ctx.mergeset_acceptance_data.iter() {
+            let merged_block = block_acceptance.block_hash;
+            let merged_header = self.headers_store.get_header(merged_block).unwrap();
+            let block_txs = self.block_transactions_store.get(merged_block).unwrap();
+
+            let coinbase_payload = &block_txs[0].payload;
+            let mpl = miner_payload_leaf(MinerPayloadLeafInput {
+                block_hash: &merged_block,
+                blue_work_be_bytes: &merged_header.blue_work.to_be_bytes(),
+                payload: coinbase_payload,
+            });
+            miner_payload_leaves.push(mpl);
+
+            for accepted_tx in block_acceptance.accepted_transactions.iter() {
+                let tx = &block_txs[accepted_tx.index_within_block as usize];
+                let lane_id: [u8; 20] = *tx.subnetwork_id.as_bytes();
+                let al = activity_leaf(&accepted_tx.transaction_id, tx.version, global_merge_idx);
+                lane_activities.entry(lane_id).or_default().push(al);
+                global_merge_idx += 1;
+            }
+        }
+
+        MergesetSeqData { lane_activities, miner_payload_leaves }
+    }
+
+    /// Resolve lane activities into concrete lane updates: look up existing tips
+    /// from DB at the current block's POV, compute new tips via `lane_tip_next`.
+    pub(super) fn resolve_lane_updates(
+        &self,
+        data: &MergesetSeqData,
+        context_hash: &Hash,
+        current_blue_score: u64,
+        parent_blue_score: u64,
+        selected_parent: Hash,
+        parent_seq_commit: Hash,
+    ) -> Vec<ResolvedLaneUpdate> {
+        use keryx_seq_commit::hashing::{activity_digest_lane, lane_key, lane_tip_next};
+        use keryx_seq_commit::types::LaneTipInput;
+        let mut updates = Vec::with_capacity(data.lane_activities.len());
+        let bounds = SeqCommitBounds::new(parent_blue_score, current_blue_score, self.finality_depth);
+        let read_bounds = bounds.selected_parent_read_bounds(); // -> [current - F, parent]
+
+        for (lane_id, activity_leaves) in &data.lane_activities {
+            let lk = lane_key(lane_id);
+            let ad = activity_digest_lane(activity_leaves.iter().copied());
+
+            // Look up an existing canonical lane tip in [current - F, parent]:
+            // the current block supplies the lower cutoff, while target=parent filters
+            // anticone entries at (parent, current] at the seek level.
+            let existing = self.smt_stores.get_lane(lk, read_bounds, |bh| self.is_smt_canonical(bh, selected_parent));
+            // A lane at the window boundary (bs = current - F - 1) is invisible here
+            // even though it was active in the parent's window. This is correct: from
+            // the current block's POV the lane expired, so a re-touch is a re-activation
+            // anchored on parent_seq_commit. The matching expire in `expire_stale_lanes`
+            // and this is_new=true cancel in the active_lanes_count arithmetic.
+            let is_new = existing.is_none();
+            let parent_ref = existing.map(|v| *v.data()).unwrap_or(parent_seq_commit);
+
+            let new_tip = lane_tip_next(&LaneTipInput { parent_ref: &parent_ref, lane_key: &lk, activity_digest: &ad, context_hash });
+
+            updates.push(ResolvedLaneUpdate { lane_key: lk, new_tip, is_new });
+        }
+
+        updates
+    }
+
+    /// Build the SMT from lane updates + expirations, compute the final seq_commit hash.
+    ///
+    /// Works with an immutable view of DB state. Returns the commit hash and an `SmtBuild`
+    /// containing the diff (updated branches, lane versions, score index) for later persistence.
+    ///
+    /// `inactivity_shortcut` is folded into `activity_root` next to the active-lanes root.
+    pub(super) fn build_seq_commit(
+        &self,
+        parent: &ParentBlockSeqState,
+        context_hash: Hash,
+        current_blue_score: u64,
+        lane_updates: &[ResolvedLaneUpdate],
+        miner_payload_leaves: Vec<Hash>,
+        selected_parent: Hash,
+        inactivity_shortcut_block: Hash,
+        inactivity_shortcut: Hash,
+    ) -> (Hash, keryx_smt_store::processor::SmtBuild) {
+        use keryx_seq_commit::hashing::{activity_root_hash, miner_payload_root, seq_commit, seq_state_root};
+        use keryx_seq_commit::types::{SeqCommitInput, SeqState};
+        use keryx_smt_store::processor::SmtProcessor;
+
+        let bounds = SeqCommitBounds::new(parent.blue_score, current_blue_score, self.finality_depth);
+        // 1. Create processor starting from the parent's lanes root
+        let mut proc =
+            SmtProcessor::new(&self.smt_stores, current_blue_score, bounds.selected_parent_read_bounds(), parent.lanes_root);
+
+        // 2. Expire stale lanes (scans [parent-F, current-F) for lanes with no newer version)
+        let expired_count = self.expire_stale_lanes(&mut proc, bounds, selected_parent);
+
+        // 3. Apply lane updates.
+        // A lane at the boundary (bs = current-F-1) gets both expired (step 2) and re-added
+        // here as is_new=true. This is not wasteful: BlockLaneChanges uses a BTreeMap keyed
+        // by lane_key, so update_lane overwrites the expire_lane entry: the walk sees only
+        // the final leaf. The two count operations cancel: expired+1, new+1 net zero.
+        let mut new_lane_count = 0;
+        for lu in lane_updates {
+            if lu.is_new {
+                new_lane_count += 1;
+            }
+            proc.update_lane(lu.lane_key, lu.new_tip);
+        }
+
+        // 4. Build SMT (skips entirely when no pending leaves: no expirations, no touches)
+        let mut build = proc.build(|bh| self.is_smt_canonical(bh, selected_parent)).unwrap();
+
+        // 5. Compute final hash: activity_root -> state_root -> seq_commit.
+        let payload_root = miner_payload_root(miner_payload_leaves.into_iter());
+        let pd = keryx_seq_commit::hashing::payload_and_context_digest(&context_hash, &payload_root);
+        let activity_root = activity_root_hash(&inactivity_shortcut, &build.root);
+        let state_root = seq_state_root(&SeqState { activity_root: &activity_root, payload_and_ctx_digest: &pd });
+        let commit = seq_commit(&SeqCommitInput { parent_seq_commit: &parent.seq_commit, state_root: &state_root });
+
+        // 6. Store metadata on the build for persistence
+        build.payload_and_ctx_digest = pd;
+        build.active_lanes_count = parent.active_lanes_count + new_lane_count - expired_count;
+        build.inactivity_shortcut_block = inactivity_shortcut_block;
+
+        (commit, build)
+    }
+
+    /// KIP-21: Recompute the seq_commit for a chain block from its mergeset acceptance
+    /// data and SMT state. The caller compares the result against the header to verify
+    /// correctness. Returns the SmtBuild to flush so subsequent blocks can read updated state.
+    fn recompute_seq_commit(
+        &self,
+        ctx: &UtxoProcessingContext,
+        header: &Header,
+    ) -> BlockProcessResult<(Hash, keryx_smt_store::processor::SmtBuild)> {
+        use keryx_seq_commit::hashing::mergeset_context_hash;
+        use keryx_seq_commit::types::MergesetContext;
+
+        let selected_parent = ctx.selected_parent();
+        let parent_header = self.headers_store.get_header(selected_parent).unwrap();
+        let current_blue_score = ctx.ghostdag_data.blue_score;
+
+        let inactivity_shortcut_block = self.compute_inactivity_shortcut_block(&ctx.ghostdag_data);
+        let context_hash = mergeset_context_hash(&MergesetContext {
+            timestamp: parent_header.timestamp,
+            daa_score: header.daa_score,
+            blue_score: current_blue_score,
+        });
+        let inactivity_shortcut = self.inactivity_shortcut(inactivity_shortcut_block);
+
+        let parent_seq_commit = parent_header.accepted_id_merkle_root;
+        let data = self.collect_mergeset_seq_data(ctx);
+        let lane_updates = self.resolve_lane_updates(
+            &data,
+            &context_hash,
+            current_blue_score,
+            parent_header.blue_score,
+            selected_parent,
+            parent_seq_commit,
+        );
+        let (parent_lanes_root, parent_active_lanes) = self.get_parent_lanes_root_and_count(selected_parent, parent_header.blue_score);
+        let parent_state = ParentBlockSeqState {
+            seq_commit: parent_seq_commit,
+            blue_score: parent_header.blue_score,
+            lanes_root: parent_lanes_root,
+            active_lanes_count: parent_active_lanes,
+        };
+
+        let (hash, build) = self.build_seq_commit(
+            &parent_state,
+            context_hash,
+            current_blue_score,
+            &lane_updates,
+            data.miner_payload_leaves,
+            selected_parent,
+            inactivity_shortcut_block,
+            inactivity_shortcut,
+        );
+
+        Ok((hash, build))
+    }
+
     /// Calculates the accepted_id_merkle_root based on the current DAA score and the accepted tx ids
     /// refer KIP-15 for more details
     pub(super) fn calc_accepted_id_merkle_root(
         &self,
-        accepted_tx_ids: impl ExactSizeIterator<Item = Hash>,
+        accepted_tx_digests: impl ExactSizeIterator<Item = Hash>,
         selected_parent: Hash,
     ) -> Hash {
         keryx_merkle::merkle_hash(
             self.headers_store.get_header(selected_parent).unwrap().accepted_id_merkle_root,
-            keryx_merkle::calc_merkle_root(accepted_tx_ids),
+            keryx_merkle::calc_merkle_root(accepted_tx_digests),
         )
     }
 }
@@ -2104,6 +2482,23 @@ fn historical_anchor_override(outpoint: &TransactionOutpoint) -> Option<u64> {
         .map(|&(_, _, anchor)| anchor)
 }
 
+/// How the floors of a request follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RequestPrice {
+    /// The base of its model plus this surcharge per 64 requested tokens, and a flat fee.
+    PerStep(u64),
+    /// By its model, the tokens and size of its sealed prompt and the answer it asks for, at this
+    /// KRX rate, from `h19_activation`.
+    AtRate(u64),
+}
+
+/// Bytes of the sealed prompt, the envelope around it not counted, and the tokens it announces
+/// (0 = none).
+fn sealed_prompt_size(prompt: &[u8]) -> (usize, u32) {
+    let announced = keryx_inference::PrivateRequestEnvelope::parse(prompt).ok().and_then(|e| e.prompt_tokens).unwrap_or(0);
+    (super::service_bond::plaintext_prompt_len(prompt) as usize, announced)
+}
+
 /// The `AiRequest` rules that need nothing but the transaction itself: the per-model
 /// `inference_reward` floor (`base[model] + ceil(max_tokens / 64) * TOKEN_STEP`) and the
 /// `priority_fee` floor. Defined once and called from both the pre-UTXO fast path
@@ -2113,17 +2508,32 @@ fn check_ai_request_payload_rules(
     tx: &Transaction,
     req: &AiRequestPayload,
     minimums: &[([u8; 32], u64)],
-    token_step: u64,
+    price: RequestPrice,
 ) -> BlockProcessResult<()> {
-    if let Some(&(_, base_reward)) = minimums.iter().find(|(id, _)| *id == req.model_id) {
-        let token_surcharge = (req.max_tokens as u64).div_ceil(64) * token_step;
-        let effective_min = base_reward + token_surcharge;
+    let sized = match price {
+        RequestPrice::AtRate(rate) => {
+            let (sealed_len, prompt_tokens) = sealed_prompt_size(&req.prompt);
+            inference_price_h19(&req.model_id, sealed_len, prompt_tokens, req.max_tokens, rate)
+        }
+        RequestPrice::PerStep(_) => None,
+    };
+    let reward_min = match (sized, price) {
+        (Some((reward, _)), _) => Some(reward),
+        (None, RequestPrice::PerStep(step)) => minimums
+            .iter()
+            .find(|(id, _)| *id == req.model_id)
+            .map(|(_, base)| base + (req.max_tokens as u64).div_ceil(64) * step),
+        // A known model without a price left the lineup.
+        (None, RequestPrice::AtRate(_)) => minimums.iter().any(|(id, _)| *id == req.model_id).then_some(u64::MAX),
+    };
+    if let Some(effective_min) = reward_min {
         if req.inference_reward < effective_min {
             return Err(AiRequestInferenceRewardBelowMinimum(tx.id(), req.inference_reward, effective_min, hex::encode(req.model_id)));
         }
     }
-    if req.priority_fee < keryx_inference::MIN_AI_REQUEST_PRIORITY_FEE {
-        return Err(AiRequestPriorityFeeBelowMinimum(tx.id(), req.priority_fee, keryx_inference::MIN_AI_REQUEST_PRIORITY_FEE));
+    let fee_min = sized.map_or(keryx_inference::MIN_AI_REQUEST_PRIORITY_FEE, |(_, fee)| fee);
+    if req.priority_fee < fee_min {
+        return Err(AiRequestPriorityFeeBelowMinimum(tx.id(), req.priority_fee, fee_min));
     }
     Ok(())
 }
@@ -2166,11 +2576,11 @@ fn check_ai_request_escrow_output(tx: &Transaction, req: &AiRequestPayload, rout
 fn check_ai_request_payload_rules_all(
     txs: &[Transaction],
     minimums: &[([u8; 32], u64)],
-    token_step: u64,
+    price: RequestPrice,
     routed: bool,
 ) -> BlockProcessResult<()> {
     for tx in txs.iter().skip(1) {
-        check_ai_request_tx_payload_rules(tx, minimums, token_step, routed)?;
+        check_ai_request_tx_payload_rules(tx, minimums, price, routed)?;
     }
     Ok(())
 }
@@ -2181,14 +2591,14 @@ fn check_ai_request_payload_rules_all(
 pub(super) fn check_ai_request_tx_payload_rules(
     tx: &Transaction,
     minimums: &[([u8; 32], u64)],
-    token_step: u64,
+    price: RequestPrice,
     routed: bool,
 ) -> BlockProcessResult<()> {
     if !tx.is_ai_request() {
         return Ok(());
     }
     if let Some(req) = AiRequestPayload::deserialize(&tx.payload) {
-        check_ai_request_payload_rules(tx, &req, minimums, token_step)?;
+        check_ai_request_payload_rules(tx, &req, minimums, price)?;
         check_ai_request_escrow_output(tx, &req, routed)?;
     }
     Ok(())
@@ -2207,7 +2617,7 @@ fn check_ai_request_inference_rewards(
     txs: &[Transaction],
     validated: &[(keryx_consensus_core::tx::ValidatedTransaction<'_>, u32)],
     minimums: &[([u8; 32], u64)],
-    token_step: u64,
+    price: RequestPrice,
     routed: bool,
 ) -> BlockProcessResult<()> {
     let fee_map: std::collections::HashMap<TransactionId, u64> =
@@ -2219,7 +2629,7 @@ fn check_ai_request_inference_rewards(
         }
         if let Some(req) = AiRequestPayload::deserialize(&tx.payload) {
             // inference_reward and priority_fee minimums (shared with the pre-UTXO fast path).
-            check_ai_request_payload_rules(tx, &req, minimums, token_step)?;
+            check_ai_request_payload_rules(tx, &req, minimums, price)?;
             // The one rule that genuinely needs UTXO validation: the fee covers priority_fee
             // (inference_reward itself goes to the output[1] escrow, not to the fee).
             if let Some(&calculated_fee) = fee_map.get(&tx.id())
@@ -2459,7 +2869,7 @@ mod tests {
         let base = 400_000_000u64;
         let reward = routed_reward(base);
         let txs = vec![make_coinbase_no_caps(), ai_request_with_escrow(model_id, reward, reward, vault_script())];
-        assert!(check_ai_request_payload_rules_all(&txs, &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, true).is_ok());
+        assert!(check_ai_request_payload_rules_all(&txs, &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), true).is_ok());
     }
 
     /// The cutover is sharp in both directions: a client that keeps naming a miner past the gate
@@ -2471,7 +2881,7 @@ mod tests {
         let reward = routed_reward(base);
         let txs = vec![make_coinbase_no_caps(), ai_request_with_escrow(model_id, reward, reward, csv_p2pk_script())];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, true),
+            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), true),
             Err(AiRequestInvalidEscrowScript(_))
         ));
     }
@@ -2483,7 +2893,7 @@ mod tests {
         let reward = routed_reward(base);
         let txs = vec![make_coinbase_no_caps(), ai_request_with_escrow(model_id, reward, reward, vault_script())];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestInvalidEscrowScript(_))
         ));
     }
@@ -2498,7 +2908,7 @@ mod tests {
         let odd_version = ScriptPublicKey::new(1, keryx_inference::INFERENCE_VAULT_SCRIPT.to_vec().into());
         let txs = vec![make_coinbase_no_caps(), ai_request_with_escrow(model_id, reward, reward, odd_version)];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, true),
+            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), true),
             Err(AiRequestInvalidEscrowScript(_))
         ));
     }
@@ -2512,7 +2922,7 @@ mod tests {
         let reward = routed_reward(base);
         let txs = vec![make_coinbase_no_caps(), ai_request_with_escrow(model_id, reward, reward - 1, vault_script())];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, true),
+            check_ai_request_payload_rules_all(&txs, &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), true),
             Err(AiRequestEscrowBelowInferenceReward(_, _, _))
         ));
     }
@@ -2525,7 +2935,7 @@ mod tests {
         let outputs = vec![TransactionOutput::new(1, ScriptPublicKey::new(0, vec![].into()))];
         let tx = Transaction::new(0, vec![], outputs, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, req.serialize());
         assert!(matches!(
-            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &[(model_id, base)], INFERENCE_REWARD_TOKEN_STEP, true),
+            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &[(model_id, base)], RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), true),
             Err(AiRequestMissingEscrowOutput(_))
         ));
     }
@@ -2537,7 +2947,7 @@ mod tests {
         let minimums = [(model_id, base)];
         let effective_min = base + 2 * INFERENCE_REWARD_TOKEN_STEP;
         let txs = vec![make_coinbase_no_caps(), ai_request_with_reward(model_id, effective_min)];
-        assert!(check_ai_request_payload_rules_all(&txs, &minimums, INFERENCE_REWARD_TOKEN_STEP, false).is_ok());
+        assert!(check_ai_request_payload_rules_all(&txs, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false).is_ok());
     }
 
     #[test]
@@ -2548,7 +2958,7 @@ mod tests {
         let effective_min = base + 2 * INFERENCE_REWARD_TOKEN_STEP;
         let txs = vec![make_coinbase_no_caps(), ai_request_with_reward(model_id, effective_min - 1)];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&txs, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))
         ));
     }
@@ -2562,7 +2972,7 @@ mod tests {
         let minimums = [(model_id, base)];
         let txs = vec![make_coinbase_no_caps(), ai_request_with_reward(model_id, base)];
         assert!(matches!(
-            check_ai_request_payload_rules_all(&txs, &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&txs, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))
         ));
     }
@@ -2573,7 +2983,52 @@ mod tests {
     fn unknown_model_id_has_no_minimum() {
         let minimums = [([0x55u8; 32], 400_000_000u64)];
         let txs = vec![make_coinbase_no_caps(), ai_request_with_reward([0x66u8; 32], 1)];
-        assert!(check_ai_request_payload_rules_all(&txs, &minimums, INFERENCE_REWARD_TOKEN_STEP, false).is_ok());
+        assert!(check_ai_request_payload_rules_all(&txs, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false).is_ok());
+    }
+
+    #[test]
+    fn from_h19_a_request_is_priced_by_its_tokens_its_size_and_its_answer() {
+        use keryx_consensus_core::config::params::{GEMMA_4_26B_A4B_SMALL_MODEL_ID, INFERENCE_REWARD_MINIMUMS_H18, INKLING_2_MINI_MODEL_ID, QWEN3_8_27B_MODEL_ID};
+        use keryx_inference::{escrow_pubkey_of, seal_request, seal_request_h19};
+        let keys: Vec<[u8; 32]> = (1..=20u8).map(|b| escrow_pubkey_of(&[b; 32]).unwrap()).collect();
+        let vault = ScriptPublicKey::new(0, keryx_inference::INFERENCE_VAULT_SCRIPT.to_vec().into());
+        let check_sized = |model, max_tokens, reward, fee, (len, tokens): (usize, u32), recipients: usize, price| {
+            let prompt = vec![b'p'; len];
+            let payload = match tokens {
+                0 => seal_request(model, max_tokens, reward, fee, &prompt, &keys[..recipients]).unwrap().0,
+                t => seal_request_h19(model, max_tokens, reward, fee, &prompt, t, &keys[..recipients]).unwrap().0,
+            };
+            let payload = payload.serialize();
+            let outputs = vec![TransactionOutput::new(1, ScriptPublicKey::new(0, vec![].into())), TransactionOutput::new(reward, vault.clone())];
+            let tx = Transaction::new(0, vec![], outputs, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, payload);
+            check_ai_request_tx_payload_rules(&tx, INFERENCE_REWARD_MINIMUMS_H18, price, true)
+        };
+        let check_answer = |model, max_tokens, reward, fee, len: usize, recipients, price| check_sized(model, max_tokens, reward, fee, (len, len as u32), recipients, price);
+        let check = |model, reward, fee, len, recipients, price| check_answer(model, 0, reward, fee, len, recipients, price);
+        const RATE: u64 = keryx_consensus_core::krx_rate::RATE_UNITS_PER_USD / 100;
+        let by_size = RequestPrice::AtRate(RATE);
+        let (reward, fee) = inference_price_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 50_000, 0, RATE).unwrap();
+        assert_eq!((reward, fee), (4_500_000, 500_000));
+        let (long_reward, long_fee) = inference_price_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, 50_000, 50_000, 10_000, RATE).unwrap();
+        assert_eq!((long_reward, long_fee), (9_900_000, 1_100_000));
+        assert!(check_answer(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 10_000, long_reward, long_fee, 50_000, 1, by_size).is_ok());
+        assert!(matches!(
+            check_answer(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 10_001, long_reward, long_fee, 50_000, 1, by_size),
+            Err(AiRequestInferenceRewardBelowMinimum(..))
+        ));
+        let size = |len, tokens| check_sized(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 0, reward, fee, (len, tokens), 1, by_size);
+        assert!(size(20_000, 50_000).is_ok());
+        assert!(matches!(size(20_000, 50_001), Err(AiRequestInferenceRewardBelowMinimum(..))), "a short sealed prompt pays for its tokens");
+        assert!(matches!(size(20_000, 0), Err(AiRequestInferenceRewardBelowMinimum(..))), "no announcement");
+        for recipients in [1, 20] {
+            assert!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward, fee, 50_000, recipients, by_size).is_ok(), "the envelope is not charged");
+        }
+        assert!(matches!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward - 1, fee, 50_000, 1, by_size), Err(AiRequestInferenceRewardBelowMinimum(..))));
+        assert!(matches!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward, fee - 1, 50_000, 1, by_size), Err(AiRequestPriorityFeeBelowMinimum(..))));
+        assert!(check(INKLING_2_MINI_MODEL_ID, reward, fee, 50_000, 1, RequestPrice::PerStep(0)).is_err(), "before the gate");
+        for retired in [QWEN3_8_27B_MODEL_ID, INKLING_2_MINI_MODEL_ID] {
+            assert!(check(retired, 1 << 50, 1 << 30, 10, 1, by_size).is_err(), "a retired model is refused");
+        }
     }
 
     /// Rule moved forward on nectopower's review: a below-minimum `priority_fee` needs no UTXO
@@ -2588,7 +3043,7 @@ mod tests {
             vec![TransactionOutput::new(1, ScriptPublicKey::new(0, vec![].into())), TransactionOutput::new(reward, csv_p2pk_script())];
         let tx = Transaction::new(0, vec![], outputs, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, req.serialize());
         assert!(matches!(
-            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestPriorityFeeBelowMinimum(_, _, _))
         ));
     }
@@ -2608,13 +3063,13 @@ mod tests {
         ];
         let tx = Transaction::new(0, vec![], underfunded, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, req.serialize());
         assert!(matches!(
-            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestEscrowBelowInferenceReward(_, _, _))
         ));
 
         let tx = Transaction::new(0, vec![], vec![], 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, req.serialize());
         assert!(matches!(
-            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_payload_rules_all(&[make_coinbase_no_caps(), tx], &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestMissingEscrowOutput(_))
         ));
     }
@@ -2628,16 +3083,16 @@ mod tests {
         let minimums = [(model_id, 400_000_000u64)];
         let underpaid = ai_request_with_reward(model_id, 400_000_000);
         assert!(matches!(
-            check_ai_request_tx_payload_rules(&underpaid, &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_tx_payload_rules(&underpaid, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))
         ));
 
         let ok = ai_request_with_reward(model_id, 400_000_000 + 2 * INFERENCE_REWARD_TOKEN_STEP);
-        assert!(check_ai_request_tx_payload_rules(&ok, &minimums, INFERENCE_REWARD_TOKEN_STEP, false).is_ok());
+        assert!(check_ai_request_tx_payload_rules(&ok, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false).is_ok());
 
         // A plain transaction carries no AiRequest payload and is none of this rule's business.
         let plain = Transaction::new(0, vec![], vec![], 0, subnets::SUBNETWORK_ID_NATIVE, 0, vec![]);
-        assert!(check_ai_request_tx_payload_rules(&plain, &minimums, INFERENCE_REWARD_TOKEN_STEP, false).is_ok());
+        assert!(check_ai_request_tx_payload_rules(&plain, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false).is_ok());
     }
 
     /// The fast path and the full check must reach the same verdict — that equivalence is the
@@ -2649,8 +3104,8 @@ mod tests {
         let minimums = [(model_id, base)];
         let bad = ai_request_with_reward(model_id, base);
         let txs = vec![make_coinbase_no_caps(), bad];
-        let fast = check_ai_request_payload_rules_all(&txs, &minimums, INFERENCE_REWARD_TOKEN_STEP, false);
-        let full = check_ai_request_inference_rewards(&txs, &[], &minimums, INFERENCE_REWARD_TOKEN_STEP, false);
+        let fast = check_ai_request_payload_rules_all(&txs, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false);
+        let full = check_ai_request_inference_rewards(&txs, &[], &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false);
         assert!(matches!(fast, Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))));
         assert!(matches!(full, Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))));
     }
@@ -2668,14 +3123,14 @@ mod tests {
             TransactionOutput::new(FLOOR, csv_p2pk_script()),
         ];
         let tx = Transaction::new(0, vec![], outputs, 0, subnets::SUBNETWORK_ID_AI_REQUEST, 0, capped.serialize());
-        assert!(check_ai_request_tx_payload_rules(&tx, &minimums, 0, false).is_ok());
+        assert!(check_ai_request_tx_payload_rules(&tx, &minimums, RequestPrice::PerStep(0), false).is_ok());
         assert!(matches!(
-            check_ai_request_tx_payload_rules(&tx, &minimums, INFERENCE_REWARD_TOKEN_STEP, false),
+            check_ai_request_tx_payload_rules(&tx, &minimums, RequestPrice::PerStep(INFERENCE_REWARD_TOKEN_STEP), false),
             Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))
         ));
         let under = ai_request_with_reward(model_id, FLOOR - 1);
         assert!(matches!(
-            check_ai_request_tx_payload_rules(&under, &minimums, 0, false),
+            check_ai_request_tx_payload_rules(&under, &minimums, RequestPrice::PerStep(0), false),
             Err(AiRequestInferenceRewardBelowMinimum(_, _, _, _))
         ));
     }

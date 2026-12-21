@@ -130,29 +130,6 @@ pub const TESTNET_GENESIS: GenesisBlock = GenesisBlock {
     ],
 };
 
-pub const TESTNET11_GENESIS: GenesisBlock = GenesisBlock {
-    hash: Hash::from_bytes([
-        0xb2, 0x13, 0xf0, 0x34, 0x89, 0xa6, 0xd6, 0x90, 0xca, 0x0f, 0x47, 0xf3, 0xcf, 0xdb, 0x7a, 0xe6,
-        0x1e, 0x63, 0xb0, 0x1d, 0x3e, 0xc0, 0x79, 0xef, 0xd2, 0xbe, 0x7a, 0xdd, 0x59, 0x33, 0xa3, 0xdf,
-    ]),
-    hash_merkle_root: Hash::from_bytes([
-        0xcb, 0xda, 0xab, 0xaf, 0x3a, 0x9b, 0x27, 0x4a, 0x25, 0xbe, 0x0f, 0x74, 0x40, 0xd3, 0x53, 0x62,
-        0x1c, 0xaa, 0x83, 0x70, 0xff, 0x28, 0x63, 0x04, 0xa9, 0xe5, 0xc3, 0x05, 0x65, 0x17, 0x75, 0x51,
-    ]),
-    bits: 504155340, // see `gen_testnet11_genesis`
-    #[rustfmt::skip]
-    coinbase_payload: &[
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Blue score
-        0x00, 0xE1, 0xF5, 0x05, 0x00, 0x00, 0x00, 0x00, // Subsidy
-        0x00, 0x00, // Script version
-        0x01,       // Varint
-        0x00,       // OP-FALSE
-        0x6b, 0x65, 0x72, 0x79, 0x78, 0x2d, 0x74, 0x65, 0x73, 0x74, 0x6e, 0x65, 0x74, // keryx-testnet
-        11, 4       // TN11, Relaunch 4
-    ],
-    ..TESTNET_GENESIS
-};
-
 pub const SIMNET_GENESIS: GenesisBlock = GenesisBlock {
     hash: Hash::from_bytes([
         0xc9, 0xd5, 0xbb, 0x17, 0x58, 0x3d, 0xde, 0xd2, 0x6b, 0x1a, 0x4f, 0xb4, 0xe8, 0x29, 0x76, 0x74,
@@ -208,14 +185,14 @@ pub const DEVNET_GENESIS: GenesisBlock = GenesisBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::bps::TenBps, merkle::calc_hash_merkle_root};
+    use crate::merkle::calc_hash_merkle_root;
 
     #[test]
     fn test_genesis_hashes() {
-        [GENESIS, TESTNET_GENESIS, TESTNET11_GENESIS, SIMNET_GENESIS, DEVNET_GENESIS].into_iter().for_each(|genesis| {
+        [GENESIS, TESTNET_GENESIS, SIMNET_GENESIS, DEVNET_GENESIS].into_iter().for_each(|genesis| {
             let block: Block = (&genesis).into();
-            assert_hashes_eq(calc_hash_merkle_root(block.transactions.iter()), block.header.hash_merkle_root);
-            assert_hashes_eq(block.hash(), genesis.hash);
+            assert_hashes_eq(calc_hash_merkle_root(block.transactions.iter()), block.header.hash_merkle_root, "hash_merkle_root");
+            assert_hashes_eq(block.hash(), genesis.hash, "genesis hash");
         });
     }
 
@@ -230,7 +207,6 @@ mod tests {
         for (name, genesis) in [
             ("GENESIS", GENESIS),
             ("TESTNET_GENESIS", TESTNET_GENESIS),
-            ("TESTNET11_GENESIS", TESTNET11_GENESIS),
             ("SIMNET_GENESIS", SIMNET_GENESIS),
             ("DEVNET_GENESIS", DEVNET_GENESIS),
         ] {
@@ -262,22 +238,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gen_testnet11_genesis() {
-        let bps = TenBps::bps();
-        let mut genesis = TESTNET_GENESIS;
-        let target = keryx_math::Uint256::from_compact_target_bits(genesis.bits);
-        let scaled_target = target * bps / 100;
-        let scaled_bits = scaled_target.compact_target_bits();
-        genesis.bits = scaled_bits;
-        if genesis.bits != TESTNET11_GENESIS.bits {
-            panic!("Testnet 11: new bits: {}\nnew hash: {:#04x?}", scaled_bits, Block::from(&genesis).hash().as_bytes());
-        }
-    }
-
-    fn assert_hashes_eq(got: Hash, expected: Hash) {
+    fn assert_hashes_eq(got: Hash, expected: Hash, field: &str) {
         if got != expected {
-            panic!("Got hash {:#04x?} while expecting {:#04x?}", got.as_bytes(), expected.as_bytes());
+            // Special hex print to ease changing the genesis hash according to the print if needed
+            panic!("Invalid field '{}': Got hash {:#04x?} while expecting {:#04x?}", field, got.as_bytes(), expected.as_bytes());
         }
     }
 }

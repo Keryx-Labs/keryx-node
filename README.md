@@ -6,15 +6,20 @@ Keryx is the first **BlockDAG** ecosystem purpose-built for decentralized AI inf
 
 By combining high-throughput GHOSTDAG architecture with optimistic verifiability, we are building a sovereign, censorship-resistant intelligence infrastructure.
 
-## KeryxHash: Unique Proof-of-Work
+## Proof of Model
 
-Keryx utilizes KeryxHash, a specialized PoW algorithm evolved from kHeavyHash, specifically optimized for GPU efficiency and network security:
+Keryx is secured by **PoM — Proof of Model**: every nonce walks the weights of the AI model the miner's GPU holds, so a block can only be found by a machine that actually holds that model. The same model answers the inference requests sent to the network, and the tier a miner proves scales its share of the block reward.
 
-ASIC Isolation: Implementation of KERYX_MATRIX_SALT, a 32-byte domain-specific salt that isolates the network from existing Kaspa ASICs.
+## First Contact
 
-WaveMix Technology: A 4-round ARX (Add-Rotate-Xor) post-processing step designed to increase GPU register pressure, favoring consumer hardware.
+Version 1.7.0 brings the **First Contact** upgrade:
 
-Security Mutation: Re-engineered consensus validation layers to ensure unique block signing.
+* Nine model tiers, from 8 GB cards (Kev-4B) to 141 GB cards (DeepSeek-V4.1-Flash).
+* A 64k-token context on every tier, and answers of up to 4 096 tokens.
+* Private inference: the prompt is sealed to the miners that answer it, and the answer is sealed back to the requester.
+* Request prices set in USD and paid in KRX at a rate published on chain.
+
+Once First Contact is active, nodes older than 1.7.0 are disconnected. Update before the activation.
 
 ---
 

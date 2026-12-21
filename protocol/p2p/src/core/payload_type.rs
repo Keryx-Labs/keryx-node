@@ -22,12 +22,8 @@ pub enum KaspadMessagePayloadType {
     PruningPointUtxoSetChunk,
     RequestIbdBlocks,
     UnexpectedPruningPoint,
-    IbdBlockLocator,
-    IbdBlockLocatorHighestHash,
     RequestNextPruningPointUtxoSetChunk,
     DonePruningPointUtxoSetChunks,
-    IbdBlockLocatorHighestHashNotFound,
-    BlockWithTrustedData,
     DoneBlocksWithTrustedData,
     RequestPruningPointAndItsAnticone,
     BlockHeaders,
@@ -55,6 +51,15 @@ pub enum KaspadMessagePayloadType {
     DoneServiceLedgerSnapshotChunks,
     ProductionIndexSnapshotChunk,
     DoneProductionIndexSnapshotChunks,
+    RequestPruningPointSmtState,
+    SmtMetadata,
+    SmtLaneChunk,
+    RequestNextPruningPointSmtChunk,
+    PruningPointProofChunk,
+    PruningPointProofChunksEnd,
+    TrustedDataChunk,
+    TrustedDataChunksEnd,
+    BlockNotFound,
 }
 
 impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
@@ -79,16 +84,10 @@ impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
             KaspadMessagePayload::PruningPointUtxoSetChunk(_) => KaspadMessagePayloadType::PruningPointUtxoSetChunk,
             KaspadMessagePayload::RequestIbdBlocks(_) => KaspadMessagePayloadType::RequestIbdBlocks,
             KaspadMessagePayload::UnexpectedPruningPoint(_) => KaspadMessagePayloadType::UnexpectedPruningPoint,
-            KaspadMessagePayload::IbdBlockLocator(_) => KaspadMessagePayloadType::IbdBlockLocator,
-            KaspadMessagePayload::IbdBlockLocatorHighestHash(_) => KaspadMessagePayloadType::IbdBlockLocatorHighestHash,
             KaspadMessagePayload::RequestNextPruningPointUtxoSetChunk(_) => {
                 KaspadMessagePayloadType::RequestNextPruningPointUtxoSetChunk
             }
             KaspadMessagePayload::DonePruningPointUtxoSetChunks(_) => KaspadMessagePayloadType::DonePruningPointUtxoSetChunks,
-            KaspadMessagePayload::IbdBlockLocatorHighestHashNotFound(_) => {
-                KaspadMessagePayloadType::IbdBlockLocatorHighestHashNotFound
-            }
-            KaspadMessagePayload::BlockWithTrustedData(_) => KaspadMessagePayloadType::BlockWithTrustedData,
             KaspadMessagePayload::DoneBlocksWithTrustedData(_) => KaspadMessagePayloadType::DoneBlocksWithTrustedData,
             KaspadMessagePayload::RequestPruningPointAndItsAnticone(_) => KaspadMessagePayloadType::RequestPruningPointAndItsAnticone,
             KaspadMessagePayload::BlockHeaders(_) => KaspadMessagePayloadType::BlockHeaders,
@@ -118,6 +117,15 @@ impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
             KaspadMessagePayload::DoneServiceLedgerSnapshotChunks(_) => KaspadMessagePayloadType::DoneServiceLedgerSnapshotChunks,
             KaspadMessagePayload::ProductionIndexSnapshotChunk(_) => KaspadMessagePayloadType::ProductionIndexSnapshotChunk,
             KaspadMessagePayload::DoneProductionIndexSnapshotChunks(_) => KaspadMessagePayloadType::DoneProductionIndexSnapshotChunks,
+            KaspadMessagePayload::RequestPruningPointSmtState(_) => KaspadMessagePayloadType::RequestPruningPointSmtState,
+            KaspadMessagePayload::SmtMetadata(_) => KaspadMessagePayloadType::SmtMetadata,
+            KaspadMessagePayload::SmtLaneChunk(_) => KaspadMessagePayloadType::SmtLaneChunk,
+            KaspadMessagePayload::RequestNextPruningPointSmtChunk(_) => KaspadMessagePayloadType::RequestNextPruningPointSmtChunk,
+            KaspadMessagePayload::PruningPointProofChunk(_) => KaspadMessagePayloadType::PruningPointProofChunk,
+            KaspadMessagePayload::PruningPointProofChunksEnd(_) => KaspadMessagePayloadType::PruningPointProofChunksEnd,
+            KaspadMessagePayload::TrustedDataChunk(_) => KaspadMessagePayloadType::TrustedDataChunk,
+            KaspadMessagePayload::TrustedDataChunksEnd(_) => KaspadMessagePayloadType::TrustedDataChunksEnd,
+            KaspadMessagePayload::BlockNotFound(_) => KaspadMessagePayloadType::BlockNotFound,
         }
     }
 }

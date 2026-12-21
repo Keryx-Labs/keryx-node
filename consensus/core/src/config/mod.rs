@@ -38,6 +38,12 @@ pub struct Config {
     /// Keep PoM proofs in a ring file next to the database instead of memory
     pub pom_proof_ring_file: bool,
 
+    /// Directory of model GGUF files whose proofs are rebuilt locally and compared with the received ones
+    pub pom_models_dir: Option<std::path::PathBuf>,
+
+    /// Ask peers for relay blocks without the proofs the local models can rebuild
+    pub pom_proofless_relay: bool,
+
     /// Enable various sanity checks which might be compute-intensive (mostly performed during pruning)
     pub enable_sanity_checks: bool,
 
@@ -56,6 +62,9 @@ pub struct Config {
     pub enable_mainnet_mining: bool,
 
     pub user_agent_comments: Vec<String>,
+
+    /// User agent admission rules.
+    pub user_agent_rules: Vec<String>,
 
     /// If undefined, sets it to 0.0.0.0
     pub p2p_listen_address: ContextualNetAddress,
@@ -88,12 +97,15 @@ impl Config {
             process_genesis: true,
             is_archival: false,
             pom_proof_ring_file: false,
+            pom_models_dir: None,
+            pom_proofless_relay: false,
             enable_sanity_checks: false,
             utxoindex: false,
             unsafe_rpc: false,
             enable_unsynced_mining: false,
             enable_mainnet_mining: false,
             user_agent_comments: Default::default(),
+            user_agent_rules: Default::default(),
             externalip: None,
             p2p_listen_address: ContextualNetAddress::unspecified(),
             block_template_cache_lifetime: None,

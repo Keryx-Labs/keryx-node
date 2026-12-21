@@ -947,6 +947,10 @@ build_wrpc_wasm_bindgen_interface!(
         GetAwaitedOpenings,
         /// Retrieves the tier reserve after a chain block (the sink by default).
         GetTierReserve,
+        /// Retrieves the KRX rate the requests are priced at.
+        GetKrxRate,
+        /// Retrieves the sealed prompt of a pending request sent in parts.
+        GetRequestPrompt,
         /// Retrieves information about the peers connected to the Kaspa node.
         /// Returned information: Peer ID, IP address and port, connection
         /// status, protocol version.
@@ -1024,6 +1028,9 @@ build_wrpc_wasm_bindgen_interface!(
         /// Checks if block is blue or not.
         /// Returned information: Block blueness.
         GetCurrentBlockColor,
+        /// Retrieves reward information for a block.
+        /// Returned information: block color, confirmation count, reward, merging chain block, and header.
+        GetBlockRewardInfo,
         /// Retrieves the estimated DAA (Difficulty Adjustment Algorithm)
         /// score timestamp estimate.
         /// Returned information: DAA score timestamp estimate.

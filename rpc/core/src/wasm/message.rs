@@ -317,6 +317,7 @@ declare! {
         awaitedRequests: { requestHash: HexString; windowEndDaa: bigint }[];
         closedRequests: HexString[];
         requestsChecked: boolean;
+        undrawnRequests: HexString[];
     }
 
     /**
@@ -336,6 +337,40 @@ declare! {
 }
 
 try_from! ( args: GetAwaitedOpeningsResponse, IGetAwaitedOpeningsResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+declare! {
+    IGetRequestPromptRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRequestPromptRequest {
+        requestHash: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: IGetRequestPromptRequest, GetRequestPromptRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetRequestPromptResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRequestPromptResponse {
+        partsTotal: number;
+        partsAccepted: number;
+        sealedPrompt: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: GetRequestPromptResponse, IGetRequestPromptResponse, {
     Ok(to_value(&args)?.into())
 });
 
@@ -372,6 +407,42 @@ declare! {
 }
 
 try_from! ( args: GetTierReserveResponse, IGetTierReserveResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+declare! {
+    IGetKrxRateRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetKrxRateRequest {
+        blockHash?: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: IGetKrxRateRequest, GetKrxRateRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetKrxRateResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetKrxRateResponse {
+        blockHash: HexString;
+        daaScore: bigint;
+        active: boolean;
+        rate: bigint;
+        acceptedRate: bigint;
+    }
+    "#,
+}
+
+try_from! ( args: GetKrxRateResponse, IGetKrxRateResponse, {
     Ok(to_value(&args)?.into())
 });
 
@@ -1123,6 +1194,44 @@ try_from! ( args: GetCurrentBlockColorResponse, IGetCurrentBlockColorResponse, {
 // ---
 
 declare! {
+    IGetBlockRewardInfoRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetBlockRewardInfoRequest {
+        hash: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: IGetBlockRewardInfoRequest, GetBlockRewardInfoRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetBlockRewardInfoResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetBlockRewardInfoResponse {
+        header: IHeader;
+        blockColor: BlockColor;
+        confirmationCount?: bigint;
+        mergingChainBlockHash?: HexString;
+        rewardAmount?: bigint;
+    }
+    "#,
+}
+
+try_from! ( args: GetBlockRewardInfoResponse, IGetBlockRewardInfoResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+// ---
+
+declare! {
     IGetDaaScoreTimestampEstimateRequest,
     r#"
     /**
@@ -1240,13 +1349,13 @@ declare! {
     IGetMempoolEntriesRequest,
     r#"
     /**
-     *
-     *
      * @category Node RPC
      */
     export interface IGetMempoolEntriesRequest {
-        includeOrphanPool? : boolean;
-        filterTransactionPool? : boolean;
+        /** Whether or not to include the orphan pool (transactions which inputs are not known at this time) */
+        includeOrphanPool: boolean;
+        /** Whether or not to filter out the transaction pool */
+        filterTransactionPool: boolean;
     }
     "#,
 }
@@ -1285,8 +1394,10 @@ declare! {
      */
     export interface IGetMempoolEntriesByAddressesRequest {
         addresses : Address[] | string[];
-        includeOrphanPool? : boolean;
-        filterTransactionPool? : boolean;
+        /** Whether or not to include the orphan pool (transactions which inputs are not known at this time) */
+        includeOrphanPool: boolean;
+        /** Whether or not to filter out the transaction pool */
+        filterTransactionPool: boolean;
     }
     "#,
 }

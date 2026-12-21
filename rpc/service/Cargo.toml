@@ -10,6 +10,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+parking_lot.workspace = true
 keryx-addresses.workspace = true
 keryx-consensus-core.workspace = true
 keryx-consensus-notify.workspace = true
@@ -25,8 +26,9 @@ keryx-p2p-lib.workspace = true
 keryx-p2p-mining.workspace = true
 keryx-perf-monitor.workspace = true
 keryx-rpc-core.workspace = true
+keryx-system-info.workspace = true
 keryx-txscript.workspace = true
-keryx-utils.workspace = true
+keryx-utils = { workspace = true, features = ["expiring-cache", "triggers"] }
 keryx-utils-tower.workspace = true
 keryx-utxoindex.workspace = true
 

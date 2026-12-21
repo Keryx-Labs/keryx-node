@@ -152,6 +152,14 @@ pub enum RpcApiOps {
     GetAwaitedOpenings = 157,
     /// Tier reserve after a chain block
     GetTierReserve = 158,
+    /// Get block reward information
+    GetBlockRewardInfo = 159,
+    /// Get Seq-Commit Lane Proof
+    GetSeqCommitLaneProof = 160,
+    /// Sealed prompt of a pending request sent in parts
+    GetRequestPrompt = 161,
+    /// Get the KRX rate the requests are priced at
+    GetKrxRate = 162,
 }
 
 impl RpcApiOps {

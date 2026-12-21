@@ -15,6 +15,7 @@ futures.workspace = true
 keryx-rpc-core.workspace = true
 keryx-wrpc-client.workspace = true
 keryx-addresses.workspace = true
+keryx-consensus-core.workspace = true
 tokio.workspace = true
 
 

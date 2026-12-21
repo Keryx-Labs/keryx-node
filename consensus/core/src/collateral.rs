@@ -47,6 +47,15 @@ pub fn miner_key(spk: &ScriptPublicKey) -> Hash {
     TransactionHash::hash(data)
 }
 
+/// Key of the strike record of `identity` on `tier`, from the per-tier strike rule.
+pub fn strike_key(identity: &Hash, tier: u8) -> Hash {
+    let mut data = Vec::with_capacity(6 + 32 + 1);
+    data.extend_from_slice(b"strike");
+    data.extend_from_slice(&identity.as_bytes());
+    data.push(tier);
+    TransactionHash::hash(data)
+}
+
 /// Store key of an announced escrow pubkey, verbatim. The escrow key is the HOT key: it signs
 /// V2 AiResponses and spends the CSV escrow outputs. The service-ledger identity that takes the
 /// penalties is [`miner_key`] of the payout SPK — the escrow key is only bound to it through a
@@ -82,6 +91,11 @@ fn parse_hex_after_marker<const N: usize>(extra_data: &[u8], marker: &[u8]) -> O
 /// The announced escrow pubkey in a coinbase extra_data, if any.
 pub fn parse_escrow_pubkey(extra_data: &[u8]) -> Option<[u8; 32]> {
     parse_hex_after_marker::<32>(extra_data, ESCROW_MARKER)
+}
+
+/// Whether an announced escrow key is a valid x-only public key.
+pub fn is_valid_escrow_pubkey(escrow_pubkey: &[u8; 32]) -> bool {
+    secp256k1::XOnlyPublicKey::from_slice(escrow_pubkey).is_ok()
 }
 
 /// The escrow delegation signature in a coinbase extra_data, if any.
@@ -151,20 +165,39 @@ pub const TRACE_SEED_DELAY_DAA: u64 = 100;
 pub const TRACE_DRAW_DOMAIN: &[u8] = b"KeryxTraceDrawV1";
 /// Base of the window to open the next phase of an attention opening.
 pub const ATTN_PHASE_BASE_DAA: u64 = 3_000;
-/// Prompt positions counted in the window of an attention phase, at most: the largest context a
-/// responder runs.
+/// Prompt positions counted in the window of an attention phase, at most.
 pub const ATTN_PHASE_MAX_PROMPT: u32 = 131_072;
+
+/// Generations of a response its first opening takes to replay, at most, from `h19_activation`.
+const FIRST_OPENING_GENERATIONS: u64 = 3;
+/// The same for each attention phase.
+const PHASE_GENERATIONS: u64 = 2;
 
 /// Window to open the next phase of an attention opening once its child is drawn: a base plus
 /// the replay of the response, its prompt at a floor of 100 positions per second and each
 /// generated position at the generation floor of its tier.
-pub fn attn_phase_window_daa(tier: u8, max_tokens: u32, n_prompt: u32, n_pos: u32) -> u64 {
-    let per_token: u64 = match tier {
-        0..=2 => 2,
-        3 => 3,
-        _ => 4,
+pub fn attn_phase_window_daa(tier: u8, max_tokens: u32, n_prompt: u32, n_pos: u32, lineup: Lineup) -> u64 {
+    let generated = n_pos.saturating_sub(n_prompt).min(max_tokens);
+    let replay = if lineup == Lineup::H19 {
+        PHASE_GENERATIONS * generation_daa(tier, generated, lineup)
+    } else {
+        let per_token: u64 = match tier {
+            0..=2 => 2,
+            3 => 3,
+            _ => 4,
+        };
+        generated.min(max_tokens_cap(tier, lineup)) as u64 * per_token
     };
-    ATTN_PHASE_BASE_DAA + n_prompt.min(ATTN_PHASE_MAX_PROMPT) as u64 / 10 + n_pos.saturating_sub(n_prompt).min(max_tokens.min(AI_REQUEST_MAX_TOKENS_CAP)) as u64 * per_token
+    ATTN_PHASE_BASE_DAA + n_prompt.min(ATTN_PHASE_MAX_PROMPT) as u64 / 10 + replay
+}
+
+/// Window of the first opening of a response, its prompt not counted.
+fn first_opening_window_daa(tier: u8, max_tokens: u32, generated: u32, v2: bool, lineup: Lineup) -> u64 {
+    if lineup == Lineup::H19 {
+        SERVICE_WINDOW_BASE_DAA_V2 + FIRST_OPENING_GENERATIONS * generation_daa(tier, generated.min(max_tokens), lineup)
+    } else {
+        service_window_daa_at(tier, max_tokens, v2)
+    }
 }
 /// Replays of the prompt the first opening of an attention audit takes, at most.
 pub const ATTN_FIRST_PROMPT_REPLAYS: u64 = 3;
@@ -206,6 +239,26 @@ pub struct AwaitedOpening {
     pub accepted_daa: u64,
     pub pieces: u8,
     pub attention_path: Vec<u64>,
+}
+
+/// A part of a long prompt accepted in a chain block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptPartEvent {
+    pub request_hash: [u8; 32],
+    pub index: u8,
+    /// Hash of the carried bytes, as the request commits to them.
+    pub part_hash: [u8; 32],
+    /// Block that carries the part.
+    pub block: Hash,
+}
+
+/// The sealed prompt of a pending request sent in parts, as far as it was accepted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestPrompt {
+    pub parts_total: u32,
+    pub parts_accepted: u32,
+    /// The joined parts; empty until all are accepted.
+    pub sealed: Vec<u8>,
 }
 
 /// An opening accepted in a chain block whose signature verifies under `escrow_pubkey`.
@@ -256,6 +309,17 @@ pub struct TraceInputs<'a> {
     /// Whether an opening naming its seed block is judged only against an audit drawn from that
     /// block, and passed over otherwise.
     pub seed_bind: bool,
+    /// Service draw rule: the `(identity, escrow key, blocks produced)` of the miners eligible at
+    /// this block for a tier. A request accepted by this block is answered by drawn miners.
+    pub service_draw: Option<&'a dyn Fn(u8) -> Vec<(Hash, Hash, u64)>>,
+    /// Control requests accepted by this block: the whole cohort answers them, without a draw.
+    pub control: &'a [[u8; 32]],
+    /// Part hashes of the accepted requests that send their prompt in parts.
+    pub split_prompts: &'a [([u8; 32], Vec<[u8; 32]>)],
+    /// Request parts accepted by this block.
+    pub prompt_parts: &'a [PromptPartEvent],
+    /// Most tokens a responder reads of the prompt of the accepted requests that announce it.
+    pub prompt_tokens: &'a [([u8; 32], u32)],
 }
 
 const TRACE_TIER_UNKNOWN: u8 = u8::MAX;
@@ -281,12 +345,22 @@ struct EarlyTrace {
     answer_root: Option<[u8; 32]>,
 }
 
-fn trace_shape_ok(req: &PendingRequest, shape: &TraceShape, rules: Option<&crate::config::params::TraceRules>) -> bool {
+fn trace_shape_ok(req: &PendingRequest, shape: &TraceShape, rules: Option<&crate::config::params::TraceRules>, lineup: Lineup) -> bool {
+    use keryx_verifiable_inference::shape::{MAX_TRACE_POSITIONS, MAX_TRACE_POSITIONS_H19, PROMPT_BYTES_PER_POSITION};
     let fits = match rules.and_then(|r| r.decision) {
-        Some(_) => keryx_verifiable_inference::decision::shape_ok,
-        None => keryx_verifiable_inference::shape::shape_ok,
+        Some(_) => keryx_verifiable_inference::decision::shape_ok_within,
+        None => keryx_verifiable_inference::shape::shape_ok_within,
     };
-    fits(req.prompt_len, shape.answer_len, req.max_tokens, shape.n_prompt, shape.n_pos)
+    let max_positions = if lineup == Lineup::H19 { MAX_TRACE_POSITIONS_H19 } else { MAX_TRACE_POSITIONS };
+    let (prompt_len, sized_ok) = match req.prompt_tokens {
+        0 => (req.prompt_len, true),
+        t => (
+            req.prompt_len.min(t.saturating_mul(PROMPT_BYTES_PER_POSITION)),
+            shape.n_prompt <= t.saturating_add(crate::config::params::CONTEXT_OVERHEAD_TOKENS),
+        ),
+    };
+    sized_ok
+        && fits(max_positions, prompt_len, shape.answer_len, req.max_tokens, shape.n_prompt, shape.n_pos)
         && rules.and_then(|r| r.prefix.as_ref()).is_none_or(|p| keryx_verifiable_inference::prefix::fits(shape.n_prompt, p.offset))
 }
 
@@ -769,6 +843,15 @@ pub fn assign_index(seed: &[u8; 32], n: usize) -> Option<usize> {
 
 /// Number of escrow claims burned at the first consecutive missed assignment.
 pub const STRIKE_1_BURN_CLAIMS: u32 = 5;
+/// From H19 the first miss burns this share of the pending escrow claims, in percent.
+pub const STRIKE_1_BURN_PERCENT_H19: usize = 10;
+/// Escrow claims the first miss burns from H19, at least.
+pub const STRIKE_1_BURN_MIN_H19: usize = 20;
+
+/// Escrow claims the first miss burns from H19 out of `pending` ones, before the cap to `pending`.
+pub fn first_strike_claims_h19(pending: usize) -> u32 {
+    (pending * STRIKE_1_BURN_PERCENT_H19).div_ceil(100).max(STRIKE_1_BURN_MIN_H19) as u32
+}
 
 /// Minimum DAA between two consecutive strikes on the same miner (~1 h). Any further miss inside
 /// this interval is a no-op: it neither escalates the strike count nor burns escrow.
@@ -841,6 +924,13 @@ pub fn private_target_cohort(seed: &PrivateCohortSeed, cohort: &[Hash]) -> Vec<H
     keys
 }
 
+/// The escrow keys of the [`private_target_cohort`] a request is sealed to.
+pub fn sealable_private_cohort(seed: &PrivateCohortSeed, cohort: &[Hash]) -> Vec<Hash> {
+    let target = private_target_cohort(seed, cohort);
+    let sealable: Vec<Hash> = target.iter().copied().filter(|k| is_valid_escrow_pubkey(&k.as_bytes())).collect();
+    if target.len() - sealable.len() > private_cohort_tolerance(target.len()) { target } else { sealable }
+}
+
 /// Standing evaluation lag AND probation length (~14 h at 10 BPS): an identity is in standing at
 /// POV `p` iff, looking only at events with daa ≤ `p − LAG`, it has been sighted (first certified
 /// block) and its strike count reads zero. The lag is finality + the ledger horizon, so every
@@ -860,6 +950,20 @@ pub const SERVICE_WINDOW_BASE_DAA_V2: u64 = 3_000;
 /// interface maximum. Bounds the service window any single request can demand and rejects
 /// nonsense values.
 pub const AI_REQUEST_MAX_TOKENS_CAP: u32 = 4_096;
+/// The same from `h19_activation`, for each tier.
+pub const AI_REQUEST_MAX_TOKENS_CAPS_H19: &[u32] = &[AI_REQUEST_MAX_TOKENS_CAP; crate::config::params::H19_TIER_COUNT];
+
+/// Most tokens a request to `tier` may ask for.
+pub fn max_tokens_cap(tier: u8, lineup: Lineup) -> u32 {
+    let caps: &[u32] = if lineup == Lineup::H19 { AI_REQUEST_MAX_TOKENS_CAPS_H19 } else { &[] };
+    caps.get(tier as usize).copied().unwrap_or(AI_REQUEST_MAX_TOKENS_CAP)
+}
+
+/// [`max_tokens_cap`] of the tier `model_id` serves.
+pub fn model_max_tokens_cap(model_id: &[u8; 32], lineup: Lineup) -> u32 {
+    let tier = lineup.tiers().iter().position(|t| t.model_id == *model_id);
+    tier.map_or(AI_REQUEST_MAX_TOKENS_CAP, |t| max_tokens_cap(t as u8, lineup))
+}
 
 /// DAA window an assigned miner has, from his assignment seed block, for the request to be served
 /// before it counts as a miss: a fixed base plus a per-requested-token allowance floored at the
@@ -889,7 +993,29 @@ pub const SERVICE_WINDOW_RATE_V3: [u64; 5] = [90, 180, 85, 70, 35];
 /// The same allowance for each `POM_TIERS_H18` tier.
 pub const SERVICE_WINDOW_RATE_H18: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35];
 
-const _: () = assert!(SERVICE_WINDOW_RATE_H18.len() == crate::config::params::POM_TIERS_H18.len());
+/// The same allowance for each `POM_TIERS_H19` tier.
+pub const SERVICE_WINDOW_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 70, 70, 70, 70];
+
+const _: () = assert!(
+    SERVICE_WINDOW_RATE_H18.len() == crate::config::params::POM_TIERS_H18.len()
+        && SERVICE_WINDOW_RATE_H19.len() == crate::config::params::H19_TIER_COUNT
+);
+
+/// Reading allowance of the v3 window, in DAA per hundred prompt tokens.
+const SERVICE_PROMPT_RATE: u64 = 2;
+/// The same allowance from `h19_activation`.
+const SERVICE_PROMPT_RATE_H19: u64 = 5;
+/// Prompt tokens a sealed byte may stand for from `h19_activation`.
+const SEALED_BYTE_TOKENS_H19: u32 = 10;
+
+/// Most prompt tokens the window of a request of `tier` counts for `prompt_len` sealed bytes.
+pub(crate) fn prompt_tokens_bound(tier: u8, prompt_len: u32, lineup: Lineup) -> u32 {
+    if lineup != Lineup::H19 {
+        return prompt_len;
+    }
+    let floor = crate::config::params::context_floor(tier, lineup).unwrap_or(u32::MAX);
+    prompt_len.saturating_mul(SEALED_BYTE_TOKENS_H19).min(floor)
+}
 
 /// Requests queued ahead of a request at one responder beyond which no lateness is imputed to
 /// it on that request. Must equal the miner's request queue size.
@@ -898,12 +1024,19 @@ pub const SERVICE_QUEUE_CAP: usize = 64;
 /// Serving work of one request under the v3 window, in DAA: `n_prompt` prompt tokens (or
 /// sealed bytes, which bound them) and `generated` generated tokens.
 pub fn service_work_daa(tier: u8, n_prompt: u32, generated: u32, lineup: Lineup) -> u64 {
+    let prompt_rate = if lineup == Lineup::H19 { SERVICE_PROMPT_RATE_H19 } else { SERVICE_PROMPT_RATE };
+    prompt_rate * (n_prompt as u64).div_ceil(100) + generation_daa(tier, generated, lineup)
+}
+
+/// Generation allowance of `generated` tokens, in DAA.
+fn generation_daa(tier: u8, generated: u32, lineup: Lineup) -> u64 {
     let rates: &[u64] = match lineup {
         Lineup::H14 => &SERVICE_WINDOW_RATE_V3,
         Lineup::H18 => SERVICE_WINDOW_RATE_H18,
+        Lineup::H19 => SERVICE_WINDOW_RATE_H19,
     };
     let rate = rates[(tier as usize).min(rates.len() - 1)];
-    2 * (n_prompt as u64).div_ceil(100) + (rate * generated.min(AI_REQUEST_MAX_TOKENS_CAP) as u64).div_ceil(100)
+    (rate * generated.min(max_tokens_cap(tier, lineup)) as u64).div_ceil(100)
 }
 
 /// Service window of one request under `service_window_v3_activation`, queue excluded.
@@ -913,16 +1046,88 @@ pub fn service_window_daa_v3(tier: u8, n_prompt: u32, generated: u32, lineup: Li
 
 /// Length of the reward draw of a request: half its v3 window at full budget.
 pub fn reward_draw_window_daa(tier: u8, prompt_len: u32, max_tokens: u32, lineup: Lineup) -> u64 {
-    service_window_daa_v3(tier, prompt_len, max_tokens, lineup).div_ceil(2)
+    service_window_daa_v3(tier, prompt_tokens_bound(tier, prompt_len, lineup), max_tokens, lineup).div_ceil(2)
 }
 
-/// Lineup of a request accepted at `accepted_daa` under an H18 gate at `h18`.
-fn lineup_from(h18: Option<u64>, accepted_daa: u64) -> Lineup {
-    if h18.is_some_and(|a| accepted_daa >= a) { Lineup::H18 } else { Lineup::H14 }
+/// Activation daa of the H18 and H19 lineups; `None` = not armed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LineupGates {
+    h18: Option<u64>,
+    h19: Option<u64>,
+}
+
+/// Lineup of a request accepted at `accepted_daa`.
+fn lineup_from(gates: LineupGates, accepted_daa: u64) -> Lineup {
+    let active = |gate: Option<u64>| gate.is_some_and(|a| accepted_daa >= a);
+    if active(gates.h19) {
+        Lineup::H19
+    } else if active(gates.h18) {
+        Lineup::H18
+    } else {
+        Lineup::H14
+    }
 }
 
 /// Domain separator of the reward draw seed.
 pub const REWARD_DRAW_DOMAIN: &[u8] = b"KeryxRewardDrawV1";
+
+/// Miners drawn per round to answer a request under the service draw.
+pub const SERVICE_DRAW_MINERS: usize = 3;
+/// Rounds of a service draw, at most.
+pub const SERVICE_DRAW_ROUNDS: u8 = 3;
+/// DAA after the acceptance of a request sent in parts by which they must all be accepted.
+pub const PROMPT_PARTS_WINDOW_DAA: u64 = 600;
+/// Delay between a request's acceptance, or that of its last part, and the chain block that seeds
+/// its first round.
+pub const SERVICE_DRAW_DELAY_DAA: u64 = 10;
+/// Unanswered requests from which a miner is only drawn when nobody else is left.
+pub const SERVICE_DRAW_BUSY_REQUESTS: usize = 2;
+/// Domain separator of the service draw seed.
+pub const SERVICE_DRAW_DOMAIN: &[u8] = b"KeryxServiceDrawV1";
+
+/// Seed of pick `pick` of round `round` of the service draw of `request_hash`.
+pub fn service_draw_seed(chain_hash: &Hash, request_hash: &[u8; 32], round: u8, pick: u8) -> [u8; 32] {
+    let mut hasher = blake2b_simd::Params::new().hash_length(32).to_state();
+    hasher.update(SERVICE_DRAW_DOMAIN);
+    hasher.update(&chain_hash.as_bytes());
+    hasher.update(request_hash);
+    hasher.update(&[round, pick]);
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(hasher.finalize().as_bytes());
+    seed
+}
+
+/// Draws up to [`SERVICE_DRAW_MINERS`] identities of `weights` without replacement, each pick in
+/// proportion to the weights; those in `busy` are only drawn once the others are exhausted.
+/// Sorted.
+pub fn draw_service_miners(
+    chain_hash: &Hash,
+    request_hash: &[u8; 32],
+    round: u8,
+    weights: &std::collections::BTreeMap<Hash, u64>,
+    busy: &std::collections::BTreeSet<Hash>,
+) -> Vec<Hash> {
+    let (last, first): (Vec<_>, Vec<_>) = weights.iter().map(|(id, w)| (*id, (*w).max(1))).partition(|(id, _)| busy.contains(id));
+    let mut drawn = Vec::with_capacity(SERVICE_DRAW_MINERS);
+    for mut pool in [first, last] {
+        while drawn.len() < SERVICE_DRAW_MINERS && !pool.is_empty() {
+            let total: u64 = pool.iter().map(|(_, w)| w).sum();
+            let seed = service_draw_seed(chain_hash, request_hash, round, drawn.len() as u8);
+            let mut x = u64::from_le_bytes(seed[..8].try_into().unwrap()) % total;
+            let i = pool
+                .iter()
+                .position(|(_, w)| {
+                    let hit = x < *w;
+                    x = x.saturating_sub(*w);
+                    hit
+                })
+                .unwrap();
+            drawn.push(pool.remove(i).0);
+        }
+    }
+    drawn.sort_unstable();
+    drawn
+}
 
 /// Seed of the reward draw of `request_hash` closed by the chain block `chain_hash`.
 pub fn reward_draw_seed(chain_hash: &Hash, request_hash: &[u8; 32]) -> [u8; 32] {
@@ -986,7 +1191,8 @@ pub enum ServicePenalty {
     /// Burn the miner's entire still-locked pending escrow.
     SlashAllPending,
     /// Suspend the miner: his miner cut is burned (blocks stay valid and merged, he is paid
-    /// nothing) for [`SERVICE_SUSPENSION_DAA`] once the suspension is finality-deep. Also drains
+    /// nothing, and from H19 his escrow cut burns too) for [`SERVICE_SUSPENSION_DAA`] once the
+    /// suspension is finality-deep. Also drains
     /// any escrow re-accumulated past the drain.
     Suspend,
 }
@@ -1029,6 +1235,15 @@ pub fn eligible_pairs(recent: &[(Hash, u8, Hash)], target_tier: u8) -> Vec<(Hash
     set.sort_unstable();
     set.dedup();
     set
+}
+
+/// [`eligible_pairs`] with the number of `target_tier` blocks each pair produced.
+pub fn weighted_pairs(recent: &[(Hash, u8, Hash)], target_tier: u8) -> Vec<(Hash, Hash, u64)> {
+    let mut set: std::collections::BTreeMap<(Hash, Hash), u64> = Default::default();
+    for (id, _, escrow) in recent.iter().filter(|(_, t, _)| *t == target_tier) {
+        *set.entry((*id, *escrow)).or_default() += 1;
+    }
+    set.into_iter().map(|((id, escrow), n)| (id, escrow, n)).collect()
 }
 
 /// Draws the responsible miner from `eligible`, skipping `excluded` (miners that already missed
@@ -1090,6 +1305,8 @@ pub struct EscrowClaim {
 pub struct ServiceMiss {
     pub request_hash: [u8; 32],
     pub miner: Hash,
+    /// Key of the strike record the miss counts on: `miner` before the per-tier strike rule.
+    pub strike_id: Hash,
     pub consecutive_misses: u32,
     /// `Suspend` flags a production suspension for `miner`; the enforcement layer turns it into a
     /// finality-deep, reorg-immune deadline from the miss's own daa.
@@ -1128,22 +1345,113 @@ struct PendingRequest {
     fit_proven: bool,
     /// Open reward draw under the draw rule.
     draw: Option<RewardDraw>,
+    /// Present for a request under the service draw rule.
+    service_draw: Option<ServiceDraw>,
+    /// Present for a request that sends its prompt in parts.
+    parts: Option<PromptParts>,
+    /// Most tokens a responder reads of the prompt; zero when the request does not announce it.
+    prompt_tokens: u32,
+}
+
+/// The accepted parts of a long prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PromptParts {
+    hashes: Vec<[u8; 32]>,
+    /// Block that carried each part, once accepted.
+    blocks: Vec<Option<Hash>>,
+    /// DAA score the last missing part was accepted at; zero before.
+    complete_daa: u64,
+}
+
+impl PromptParts {
+    fn new(hashes: Vec<[u8; 32]>) -> Self {
+        Self { blocks: vec![None; hashes.len()], hashes, complete_daa: 0 }
+    }
+
+    fn awaits(&self, index: u8, part_hash: &[u8; 32]) -> bool {
+        let i = index as usize;
+        self.hashes.get(i) == Some(part_hash) && self.blocks[i].is_none()
+    }
+
+    fn is_complete(&self) -> bool {
+        self.blocks.iter().all(Option::is_some)
+    }
+
+    fn accept(&mut self, part: &PromptPartEvent, daa: u64) {
+        if self.awaits(part.index, &part.part_hash) {
+            self.blocks[part.index as usize] = Some(part.block);
+            if self.is_complete() {
+                self.complete_daa = daa;
+            }
+        }
+    }
+}
+
+/// Progress of the service draw of a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ServiceDraw {
+    /// Whether the recipients were checked against the cohort.
+    checked: bool,
+    /// Rounds drawn so far.
+    round: u8,
+    /// Identities drawn so far, sorted.
+    drawn: Vec<Hash>,
+}
+
+/// What a pending request expects from a miner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestAwait {
+    /// An answer before `window_end_daa` (zero before the request is armed).
+    Awaited { window_end_daa: u64 },
+    /// Nothing yet: the miner may be drawn later.
+    Undrawn,
+    /// Nothing anymore.
+    Closed,
 }
 
 impl PendingRequest {
+    /// Most prompt tokens the windows of the request count.
+    fn prompt_bound(&self, lineup: Lineup) -> u32 {
+        if lineup != Lineup::H19 {
+            return prompt_tokens_bound(self.tier, self.prompt_len, lineup);
+        }
+        let tokens = match self.prompt_tokens {
+            0 => prompt_tokens_bound(self.tier, self.prompt_len, lineup),
+            t => t.saturating_add(crate::config::params::CONTEXT_OVERHEAD_TOKENS),
+        };
+        // The answer shares the context.
+        let floor = crate::config::params::context_floor(self.tier, lineup).unwrap_or(u32::MAX);
+        tokens.min(floor.saturating_sub(self.max_tokens))
+    }
+
+    /// Whether the prompt may exceed the context floor of the tier.
+    fn may_exceed_context(&self, lineup: Lineup) -> bool {
+        crate::config::params::safe_prompt_len(self.tier, self.max_tokens, lineup)
+            .is_some_and(|safe| if self.prompt_tokens > 0 { self.prompt_tokens > safe } else { self.prompt_len > safe })
+    }
+
     /// `(prompt tokens, generated tokens)` the request is judged on: the upper medians of its
     /// traced member answers, bounded by the sealed prompt length and the budget, else those.
-    fn reference_shape(&self) -> (u32, u32) {
+    fn reference_shape(&self, lineup: Lineup) -> (u32, u32) {
+        let bound = self.prompt_bound(lineup);
         let shapes: Vec<(u32, u32)> =
             self.audit.as_ref().and_then(|a| a.v3.as_ref()).map(|w| w.answers.iter().filter_map(|(_, _, s)| *s).collect()).unwrap_or_default();
-        let p = upper_median(shapes.iter().map(|(p, _)| *p).collect()).map_or(self.prompt_len, |p| if self.prompt_len > 0 { p.min(self.prompt_len) } else { p });
+        let p = upper_median(shapes.iter().map(|(p, _)| *p).collect()).map_or(bound, |p| if bound > 0 { p.min(bound) } else { p });
         let g = upper_median(shapes.iter().map(|(_, g)| *g).collect()).map_or(self.max_tokens, |g| g.min(self.max_tokens));
         (p, g)
     }
 
     fn reference_work(&self, lineup: Lineup) -> u64 {
-        let (p, g) = self.reference_shape();
+        let (p, g) = self.reference_shape(lineup);
         service_work_daa(self.tier, p, g, lineup)
+    }
+
+    /// DAA score the whole prompt is on chain from; `None` while a part is missing.
+    fn ready_daa(&self) -> Option<u64> {
+        match &self.parts {
+            None => Some(self.accepted_daa),
+            Some(p) => p.is_complete().then_some(p.complete_daa),
+        }
     }
 }
 
@@ -1342,10 +1650,12 @@ pub struct ServiceLedger {
     /// Activation daa of the v2 service windows; `None` = not armed. Configuration, not folded
     /// state — installed on every fold entry, untouched by snapshots.
     window_v2_activation_daa: Option<u64>,
-    /// Activation daa of the H18 lineup; `None` = not armed. Configuration, not folded state.
-    h18_activation_daa: Option<u64>,
+    /// Configuration, not folded state.
+    lineup_gates: LineupGates,
     /// Burnable window override (test networks); `None` = `SERVICE_BURNABLE_WINDOW_DAA`.
     burnable_window_daa: Option<u64>,
+    /// Strike interval override (test networks); `None` = `SERVICE_STRIKE_INTERVAL_DAA`.
+    strike_interval_daa: Option<u64>,
     /// Activation daa of vault reward routing (requests accepted at or after it mint their
     /// reward to the first accepted responder); `None` = not armed. Configuration, like above.
     reward_routing_daa: Option<u64>,
@@ -1611,6 +1921,13 @@ impl ServiceLedger {
                 prompt_len,
                 fit_proven: false,
                 draw: None,
+                service_draw: traces
+                    .filter(|tr| tr.service_draw.is_some() && !tr.control.contains(rh))
+                    .map(|_| ServiceDraw::default()),
+                parts: traces
+                    .and_then(|tr| tr.split_prompts.iter().find(|(h, _)| h == rh))
+                    .map(|(_, hashes)| PromptParts::new(hashes.clone())),
+                prompt_tokens: traces.and_then(|tr| tr.prompt_tokens.iter().find(|(h, _)| h == rh)).map(|(_, t)| *t).unwrap_or(0),
             });
             if let Some(tr) = traces.filter(|tr| tr.shape) {
                 let rules = (tr.tier)(entry.tier, daa);
@@ -1619,7 +1936,7 @@ impl ServiceLedger {
                     .range((*rh, Hash::from_bytes([0u8; 32]))..=(*rh, Hash::from_bytes([0xffu8; 32])))
                     .map(|((_, key), shape)| (*key, *shape))
                     .collect();
-                early.retain(|key| shapes.iter().find(|(k, _)| k == key).is_none_or(|(_, shape)| trace_shape_ok(entry, shape, rules.as_ref())));
+                early.retain(|key| shapes.iter().find(|(k, _)| k == key).is_none_or(|(_, shape)| trace_shape_ok(entry, shape, rules.as_ref(), lineup_from(self.lineup_gates, entry.accepted_daa))));
                 // Under the context rule and the v3 window the well-formed early shapes wait for
                 // the arming, where cohort membership is known.
                 let keep = tr.context || tr.window_v3;
@@ -1660,6 +1977,12 @@ impl ServiceLedger {
             }
         }
 
+        for part in traces.map(|tr| tr.prompt_parts).unwrap_or_default() {
+            if let Some(parts) = self.pending.get_mut(&part.request_hash).and_then(|req| req.parts.as_mut()) {
+                parts.accept(part, daa);
+            }
+        }
+
         // A traced response whose commitment does not fit the sealed sizes of its request and
         // answer is not an answer: neither credited nor audited.
         let mut misshaped: Vec<([u8; 32], Hash)> = Vec::new();
@@ -1668,11 +1991,13 @@ impl ServiceLedger {
         let trace_responses: Vec<&TraceResponseEvent> = traces
             .map(|tr| tr.responses.iter().filter(|ev| !tr.dedup || seen_txids.insert(ev.response_txid)).collect())
             .unwrap_or_default();
-        let h18_now = self.lineup_at(daa) == Lineup::H18;
+        let h18_now = self.lineup_at(daa) != Lineup::H14;
         if let Some(tr) = traces.filter(|tr| tr.shape) {
             for ev in trace_responses.iter() {
                 let answer_len = if ev.tokens {
-                    keryx_verifiable_inference::answer::text_len(ev.answer_len, ev.n_pos.saturating_sub(ev.n_prompt)).unwrap_or(u32::MAX)
+                    let accepted_daa = self.pending.get(&ev.request_hash).map_or(daa, |req| req.accepted_daa);
+                    let unsized_len = if self.lineup_at(accepted_daa) == Lineup::H19 { 0 } else { u32::MAX };
+                    keryx_verifiable_inference::answer::text_len(ev.answer_len, ev.n_pos.saturating_sub(ev.n_prompt)).unwrap_or(unsized_len)
                 } else {
                     ev.answer_len
                 };
@@ -1681,7 +2006,7 @@ impl ServiceLedger {
                     Some(req) => {
                         let rules = (tr.tier)(req.tier, daa);
                         let stage_ok = rules.as_ref().is_none_or(|r| r.chain.is_none() || (ev.stage == keryx_verifiable_inference::chain::STAGE_CHAIN && ev.tokens));
-                        if !stage_ok || !trace_shape_ok(req, &shape, rules.as_ref()) {
+                        if !stage_ok || !trace_shape_ok(req, &shape, rules.as_ref(), lineup_from(self.lineup_gates, req.accepted_daa)) {
                             misshaped.push((ev.request_hash, ev.responder));
                         } else if (tr.context || tr.window_v3) && req.audit.is_none() {
                             self.early_shapes.insert((ev.request_hash, ev.responder), shape);
@@ -1721,7 +2046,7 @@ impl ServiceLedger {
         // identity that delegated to it as having served this audit and resets their streak.
         // Anyone else's response is ignored by the ledger. A response landing before the audit
         // arms is parked on the request and credited when it does.
-        let h18 = self.h18_activation_daa;
+        let gates = self.lineup_gates;
         for (rh, responder) in responses {
             let Some(r) = responder else { continue };
             if misshaped.contains(&(*rh, *r)) {
@@ -1784,7 +2109,7 @@ impl ServiceLedger {
                                         req_tier,
                                         ev.n_prompt,
                                         req_max_tokens,
-                                        lineup_from(h18, req_accepted),
+                                        lineup_from(gates, req_accepted),
                                     )
                             })
                     })
@@ -1801,15 +2126,12 @@ impl ServiceLedger {
             // accepted opening, not here.
             let reset_at_opening = self.reset_waits_for_opening(traces, rh, r, req_tier, daa);
             for identity in served {
+                let sid = self.strike_id(&identity, req_tier, daa);
                 // A warmup fold leaves strikes alone: the baseline already carries this reset.
-                if !warmup
-                    && !reset_at_opening
-                    && !(sanction && self.struck_at(&identity, daa))
-                    && self.strike_state(&identity).is_some_and(|e| e.count > 0)
-                {
-                    let preserved = self.reset_preserved_last_daa(&identity, daa);
-                    self.strikes.insert(identity, StrikeEntry { count: 0, last_daa: preserved });
-                    outcome.resets.push((identity, preserved));
+                if !warmup && !reset_at_opening && !(sanction && self.struck_at(&sid, daa)) && self.strike_state(&sid).is_some_and(|e| e.count > 0) {
+                    let preserved = self.reset_preserved_last_daa(&sid, daa);
+                    self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: preserved });
+                    outcome.resets.push((sid, preserved));
                 }
             }
         }
@@ -1855,10 +2177,11 @@ impl ServiceLedger {
         }
 
         let hashes: Vec<[u8; 32]> = self.pending.keys().copied().collect();
-        let mut served_at_arm: Vec<Hash> = Vec::new();
+        let mut served_at_arm: Vec<(Hash, u8)> = Vec::new();
         let mut armed_v3: Vec<[u8; 32]> = Vec::new();
         for rh in hashes {
             let req = self.pending.get(&rh).unwrap();
+            let miss_tier = req.tier;
             // A request whose tier serves another model past the gate cannot be served there: it
             // is dropped, armed or not, and nobody is struck.
             if daa > req.accepted_daa
@@ -1868,13 +2191,21 @@ impl ServiceLedger {
                 self.early_shapes.retain(|(h, _), _| *h != rh);
                 continue;
             }
+            let Some(ready_daa) = req.ready_daa() else {
+                if daa > req.accepted_daa + PROMPT_PARTS_WINDOW_DAA {
+                    self.pending.remove(&rh);
+                    self.early_shapes.retain(|(h, _), _| *h != rh);
+                }
+                continue;
+            };
             match &req.audit {
                 Some(a) if daa > a.window_end_daa => {
                     let audit = a.clone();
                     let late: Vec<Hash> = match &audit.v3 {
                         Some(w) => {
-                            let (p, g) = req.reference_shape();
-                            let lineup = lineup_from(self.h18_activation_daa, req.accepted_daa);
+                            let lineup = lineup_from(self.lineup_gates, req.accepted_daa);
+                            let (p, g) = req.reference_shape(lineup);
+                            let bound = req.prompt_bound(lineup);
                             let reference = service_window_daa_v3(req.tier, p, g, lineup);
                             let own_shape = traces.is_some_and(|tr| tr.own_shape);
                             w.answers
@@ -1882,7 +2213,7 @@ impl ServiceLedger {
                                 .filter(|(id, at, shape)| {
                                     let window = match shape.filter(|_| own_shape) {
                                         Some((sp, sg)) => {
-                                            let sp = if req.prompt_len > 0 { sp.min(req.prompt_len) } else { sp };
+                                            let sp = if bound > 0 { sp.min(bound) } else { sp };
                                             reference.max(service_window_daa_v3(req.tier, sp, sg.min(req.max_tokens), lineup))
                                         }
                                         None => reference,
@@ -1902,21 +2233,19 @@ impl ServiceLedger {
                     };
                     let excused = traces.is_some_and(|tr| tr.context)
                         && !req.fit_proven
-                        && crate::config::params::safe_prompt_len(
-                            req.tier,
-                            req.max_tokens,
-                            lineup_from(self.h18_activation_daa, req.accepted_daa),
-                        )
-                        .is_some_and(|safe| req.prompt_len > safe);
+                        && req.may_exceed_context(lineup_from(self.lineup_gates, req.accepted_daa));
+                    let relay = req.service_draw.as_ref().is_some_and(|d| d.round < SERVICE_DRAW_ROUNDS)
+                        && !audit.cohort.iter().any(|m| audit.responded.contains(m));
                     self.drop_draw_candidates(&rh, &late);
-                    if let Some(tr) = traces {
+                    if let Some(tr) = traces.filter(|_| !relay) {
                         self.close_or_hold_draw(&rh, &tr.chain_hash, &awaiting, warmup, &mut outcome);
                     }
                     let one_miss = traces.is_some_and(|tr| tr.one_miss);
                     for miner in audit.cohort.iter().filter(|m| !audit.responded.contains(m) || late.contains(m)) {
                         let is_late = late.contains(miner);
+                        let spared = excused && !is_late;
                         if one_miss {
-                            if excused && !is_late {
+                            if spared {
                                 if !warmup {
                                     outcome.excused.push((rh, *miner));
                                 }
@@ -1929,45 +2258,70 @@ impl ServiceLedger {
                             // and its strike lives in the baseline.
                             continue;
                         }
-                        if excused && !is_late {
+                        if spared {
                             outcome.excused.push((rh, *miner));
                             continue;
                         }
                         if is_late {
                             outcome.late.push((rh, *miner));
                         }
-                        if self.within_strike_interval(miner, daa) {
+                        let sid = self.strike_id(miner, miss_tier, daa);
+                        if self.within_strike_interval(&sid, daa) {
                             continue;
                         }
-                        let count = self.consecutive_misses(miner) + 1;
-                        self.strikes.insert(*miner, StrikeEntry { count, last_daa: daa });
-                        let penalty = strike_penalty_at(count, is_established(miner), self.v2_at(daa));
+                        let count = self.consecutive_misses(&sid) + 1;
+                        self.strikes.insert(sid, StrikeEntry { count, last_daa: daa });
+                        let penalty = self.strike_penalty_of(miner, count, is_established(miner), daa);
                         let burned = self.burn(miner, penalty);
                         if penalty == ServicePenalty::Suspend {
                             // The third strike executes the full drain and the suspension; the
                             // streak restarts so a later miss escalates from one instead of
                             // re-suspending forever. The strike daa keeps the rate-limit armed.
-                            self.strikes.insert(*miner, StrikeEntry { count: 0, last_daa: daa });
+                            self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: daa });
                         }
                         outcome.misses.push(ServiceMiss {
                             request_hash: rh,
                             miner: *miner,
+                            strike_id: sid,
                             consecutive_misses: count,
                             penalty,
                             burned,
                             opening_missing: false,
                         });
                     }
-                    self.pending.remove(&rh);
+                    if relay {
+                        let req = self.pending.get_mut(&rh).unwrap();
+                        req.audit = None;
+                        req.draw = None;
+                    } else {
+                        self.pending.remove(&rh);
+                    }
                 }
                 Some(_) => {}
-                None if daa > req.accepted_daa => {
-                    let mut set = cohort(req.tier);
+                None if daa > ready_daa => {
+                    let drawn = match traces.and_then(|tr| tr.service_draw.filter(|_| req.service_draw.is_some()).map(|pool| (tr, pool))) {
+                        Some((tr, pool)) => {
+                            let waits = req.service_draw.as_ref().is_some_and(|d| d.checked && d.round == 0);
+                            if waits && daa < ready_daa + SERVICE_DRAW_DELAY_DAA {
+                                continue;
+                            }
+                            let pool = pool(req.tier);
+                            let attention = (tr.tier)(req.tier, req.accepted_daa).is_some_and(|rules| rules.attention);
+                            match self.draw_service_round(&rh, &tr.chain_hash, daa, pool, attention) {
+                                Some(set) => Some(set),
+                                None => continue,
+                            }
+                        }
+                        None => None,
+                    };
+                    let req = self.pending.get(&rh).unwrap();
+                    let is_drawn = drawn.is_some();
+                    let mut set = drawn.unwrap_or_else(|| cohort(req.tier));
                     // A private request is sealed to its target cohort. One that leaves out more
                     // than the tolerance is unservable. Otherwise it obligates (and pays) only
                     // the members it was sealed to: the others cannot read it, so they are
                     // neither audited for it nor able to claim its vault.
-                    if !req.recipients.is_empty() {
+                    if !is_drawn && !req.recipients.is_empty() {
                         let escrows: Vec<Hash> = set.iter().map(|(_, escrow)| *escrow).collect();
                         let target = private_target_cohort(&req.cohort_seed, &escrows);
                         let uncovered = target.iter().filter(|e| req.recipients.binary_search(e).is_err()).count();
@@ -1993,7 +2347,7 @@ impl ServiceLedger {
                         // as the live path, so an early answer and a late one are worth the same.
                         let req_tier = req.tier;
                         let req_max_tokens = req.max_tokens;
-                        let req_lineup = lineup_from(self.h18_activation_daa, req.accepted_daa);
+                        let req_lineup = lineup_from(self.lineup_gates, req.accepted_daa);
                         let audit_rule = traces.is_some_and(|tr| (tr.tier)(req_tier, req.accepted_daa).is_some_and(|rules| rules.audit_all));
                         let early = std::mem::take(&mut self.pending.get_mut(&rh).unwrap().early_responders);
                         let mut drawable: Vec<Hash> = Vec::new();
@@ -2018,7 +2372,7 @@ impl ServiceLedger {
                                     }
                                     member = true;
                                     if !waits {
-                                        served_at_arm.push(*identity);
+                                        served_at_arm.push((*identity, req_tier));
                                     }
                                 }
                             }
@@ -2048,24 +2402,43 @@ impl ServiceLedger {
         }
 
         for rh in armed_v3 {
-            self.set_queued_window(&rh, daa);
+            let whole = self.set_queued_window(&rh, daa);
+            if !whole
+                && self.pending.get(&rh).is_some_and(|r| {
+                    r.service_draw.as_ref().is_some_and(|d| d.round > 1) && r.audit.as_ref().is_some_and(|a| a.responded.is_empty())
+                })
+            {
+                self.pending.remove(&rh);
+            }
         }
 
-        for identity in served_at_arm {
+        for (identity, tier) in served_at_arm {
+            let sid = self.strike_id(&identity, tier, daa);
             // A warmup fold leaves strikes alone: the baseline already carries this reset.
-            if !warmup && !(sanction && self.struck_at(&identity, daa)) && self.strike_state(&identity).is_some_and(|e| e.count > 0) {
-                let preserved = self.reset_preserved_last_daa(&identity, daa);
-                self.strikes.insert(identity, StrikeEntry { count: 0, last_daa: preserved });
-                outcome.resets.push((identity, preserved));
+            if !warmup && !(sanction && self.struck_at(&sid, daa)) && self.strike_state(&sid).is_some_and(|e| e.count > 0) {
+                let preserved = self.reset_preserved_last_daa(&sid, daa);
+                self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: preserved });
+                outcome.resets.push((sid, preserved));
             }
         }
 
         outcome
     }
 
+    /// Key of the strike record of `identity` for a judgement on `tier` at `daa`: per tier from
+    /// the H19 gate, the identity alone before.
+    pub fn strike_id(&self, identity: &Hash, tier: u8, daa: u64) -> Hash {
+        if lineup_from(self.lineup_gates, daa) == Lineup::H19 {
+            strike_key(identity, tier)
+        } else {
+            *identity
+        }
+    }
+
     /// Whether a strike on `miner` at `daa` falls inside the interval of its last strike.
     fn within_strike_interval(&self, miner: &Hash, daa: u64) -> bool {
-        self.strike_state(miner).is_some_and(|e| e.last_daa > 0 && daa < e.last_daa + SERVICE_STRIKE_INTERVAL_DAA)
+        let interval = self.strike_interval_daa.unwrap_or(SERVICE_STRIKE_INTERVAL_DAA);
+        self.strike_state(miner).is_some_and(|e| e.last_daa > 0 && daa < e.last_daa + interval)
     }
 
     /// Takes `identity` out of every other judgement of `request_hash`: its trace audits and its
@@ -2118,7 +2491,7 @@ impl ServiceLedger {
     ) {
         let mut audited: std::collections::HashSet<([u8; 32], Hash)> =
             if tr.sanction { self.trace_audits.values().map(|a| (a.request_hash, a.responder)).collect() } else { Default::default() };
-        let h18_now = self.lineup_at(daa) == Lineup::H18;
+        let h18_now = self.lineup_at(daa) != Lineup::H14;
         for ev in tr.responses.iter().chain(parked) {
             if self.trace_audits.contains_key(&ev.response_txid)
                 || self.trace_roots.contains_key(&ev.response_txid)
@@ -2176,7 +2549,9 @@ impl ServiceLedger {
             let rules = if a.tier != TRACE_TIER_UNKNOWN && !a.identities.is_empty() { (tr.tier)(a.tier, a.accepted_daa) } else { None };
             if rules.as_ref().is_some_and(|r| r.audit_all || keryx_verifiable_inference::draw::audited(&seed)) {
                 let prompt = if rules.as_ref().is_some_and(|r| r.attention) { attn_first_prompt_daa(a.n_prompt) } else { 0 };
-                let own = daa + service_window_daa_at(a.tier, a.max_tokens, self.v2_at(daa)) + prompt;
+                let lineup = self.lineup_at(a.accepted_daa);
+                let generated = a.n_pos.saturating_sub(a.n_prompt);
+                let own = daa + first_opening_window_daa(a.tier, a.max_tokens, generated, self.v2_at(daa), lineup) + prompt;
                 let work = OPEN_AUDIT_WORK_PASSES
                     * service_work_daa(a.tier, a.n_prompt, a.n_pos.saturating_sub(a.n_prompt), self.lineup_at(a.accepted_daa));
                 let start = chain_end.get(&a.escrow_pubkey).map_or(own, |&end| own.max(end + work));
@@ -2185,7 +2560,7 @@ impl ServiceLedger {
                     a.seed = Some(seed);
                     let phases = if rules.as_ref().is_some_and(|r| r.attention) {
                         ATTN_PHASES_RESERVED
-                            * (TRACE_SEED_DELAY_DAA + attn_phase_window_daa(a.tier, a.max_tokens, a.n_prompt, a.n_pos) + backlog_daa(backlog))
+                            * (TRACE_SEED_DELAY_DAA + attn_phase_window_daa(a.tier, a.max_tokens, a.n_prompt, a.n_pos, lineup) + backlog_daa(backlog))
                     } else {
                         0
                     };
@@ -2277,8 +2652,8 @@ impl ServiceLedger {
             if let Some((root, n, weights)) = next {
                 let path = a.attn.take().map(|p| p.path).unwrap_or_default();
                 a.attn = Some(AttnProgress { path, root, n, accepted_daa: daa, drawn: false, weights });
-                a.deadline_daa =
-                    a.deadline_daa.max(daa + TRACE_SEED_DELAY_DAA + attn_phase_window_daa(a.tier, a.max_tokens, a.n_prompt, a.n_pos) + backlog_daa(backlog));
+                let window = attn_phase_window_daa(a.tier, a.max_tokens, a.n_prompt, a.n_pos, self.lineup_at(a.accepted_daa));
+                a.deadline_daa = a.deadline_daa.max(daa + TRACE_SEED_DELAY_DAA + window + backlog_daa(backlog));
                 if tr.sanction {
                     a.deadline_daa = a.deadline_daa.min(a.accepted_daa + AUDIT_SPAN_DAA);
                 }
@@ -2317,10 +2692,11 @@ impl ServiceLedger {
             });
             if verdict.is_ok() && tr.sanction && !warmup {
                 for miner in a.identities.iter() {
-                    if !self.struck_at(miner, daa) && self.strike_state(miner).is_some_and(|e| e.count > 0) {
-                        let preserved = self.reset_preserved_last_daa(miner, daa);
-                        self.strikes.insert(*miner, StrikeEntry { count: 0, last_daa: preserved });
-                        outcome.resets.push((*miner, preserved));
+                    let sid = self.strike_id(miner, a.tier, daa);
+                    if !self.struck_at(&sid, daa) && self.strike_state(&sid).is_some_and(|e| e.count > 0) {
+                        let preserved = self.reset_preserved_last_daa(&sid, daa);
+                        self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: preserved });
+                        outcome.resets.push((sid, preserved));
                     }
                 }
             }
@@ -2330,19 +2706,21 @@ impl ServiceLedger {
                     if tr.one_miss {
                         self.forget_struck(&a.request_hash, miner);
                     }
-                    if warmup || (tr.sanction && self.struck_at(miner, daa)) || (tr.uniform_strikes && self.within_strike_interval(miner, daa)) {
+                    let sid = self.strike_id(miner, a.tier, daa);
+                    if warmup || (tr.sanction && self.struck_at(&sid, daa)) || (tr.uniform_strikes && self.within_strike_interval(&sid, daa)) {
                         continue;
                     }
-                    let count = if tr.uniform_strikes { self.consecutive_misses(miner) + 1 } else { (self.consecutive_misses(miner) + 1).max(2) };
-                    let penalty = strike_penalty_at(count, is_established(miner), self.v2_at(daa));
-                    self.strikes.insert(*miner, StrikeEntry { count, last_daa: daa });
+                    let count = if tr.uniform_strikes { self.consecutive_misses(&sid) + 1 } else { (self.consecutive_misses(&sid) + 1).max(2) };
+                    let penalty = self.strike_penalty_of(miner, count, is_established(miner), daa);
+                    self.strikes.insert(sid, StrikeEntry { count, last_daa: daa });
                     let burned = self.burn(miner, penalty);
                     if penalty == ServicePenalty::Suspend {
-                        self.strikes.insert(*miner, StrikeEntry { count: 0, last_daa: daa });
+                        self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: daa });
                     }
                     outcome.misses.push(ServiceMiss {
                         request_hash: a.request_hash,
                         miner: *miner,
+                        strike_id: sid,
                         consecutive_misses: count,
                         penalty,
                         burned,
@@ -2364,20 +2742,22 @@ impl ServiceLedger {
                 if warmup {
                     continue;
                 }
-                let skip = if tr.sanction && !tr.uniform_strikes { self.struck_at(miner, daa) } else { self.within_strike_interval(miner, daa) };
+                let sid = self.strike_id(miner, a.tier, daa);
+                let skip = if tr.sanction && !tr.uniform_strikes { self.struck_at(&sid, daa) } else { self.within_strike_interval(&sid, daa) };
                 if skip {
                     continue;
                 }
-                let count = self.consecutive_misses(miner) + 1;
-                self.strikes.insert(*miner, StrikeEntry { count, last_daa: daa });
-                let penalty = strike_penalty_at(count, is_established(miner), self.v2_at(daa));
+                let count = self.consecutive_misses(&sid) + 1;
+                self.strikes.insert(sid, StrikeEntry { count, last_daa: daa });
+                let penalty = self.strike_penalty_of(miner, count, is_established(miner), daa);
                 let burned = self.burn(miner, penalty);
                 if penalty == ServicePenalty::Suspend {
-                    self.strikes.insert(*miner, StrikeEntry { count: 0, last_daa: daa });
+                    self.strikes.insert(sid, StrikeEntry { count: 0, last_daa: daa });
                 }
                 outcome.misses.push(ServiceMiss {
                     request_hash: a.request_hash,
                     miner: *miner,
+                    strike_id: sid,
                     consecutive_misses: count,
                     penalty,
                     burned,
@@ -2396,6 +2776,16 @@ impl ServiceLedger {
             self.strike_state(identity).map(|e| e.last_daa).unwrap_or(0)
         } else {
             0
+        }
+    }
+
+    /// Penalty of the `count`-th consecutive miss of `miner` at `daa`.
+    fn strike_penalty_of(&self, miner: &Hash, count: u32, established: bool, daa: u64) -> ServicePenalty {
+        match strike_penalty_at(count, established, self.v2_at(daa)) {
+            ServicePenalty::BurnClaims(_) if lineup_from(self.lineup_gates, daa) == Lineup::H19 => {
+                ServicePenalty::BurnClaims(first_strike_claims_h19(self.vault.get(miner).map_or(0, |c| c.len())))
+            }
+            penalty => penalty,
         }
     }
 
@@ -2449,21 +2839,50 @@ impl ServiceLedger {
             .then_some(audit.window_end_daa)
     }
 
-    /// Await status of `request_hash` for the identity of `escrow_pubkey`: `None` when the
-    /// request is not pending, `Some(None)` once it no longer awaits that identity, otherwise
-    /// the answer window end (zero before the audit arms).
-    pub fn request_await_status(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> Option<Option<u64>> {
+    /// What `request_hash` expects from the identity of `escrow_pubkey`; `None` when the request
+    /// is not pending.
+    pub fn request_await_status(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> Option<RequestAwait> {
         let req = self.pending.get(request_hash)?;
-        if req.audit.is_none() {
-            return Some(Some(0));
+        if let Some(window_end_daa) = self.awaited_response_deadline(request_hash, escrow_pubkey) {
+            return Some(RequestAwait::Awaited { window_end_daa });
         }
-        Some(self.awaited_response_deadline(request_hash, escrow_pubkey))
+        let Some(draw) = &req.service_draw else {
+            return Some(if req.audit.is_none() { RequestAwait::Awaited { window_end_daa: 0 } } else { RequestAwait::Closed });
+        };
+        let escrow = escrow_miner_key(escrow_pubkey);
+        let sealed = req.recipients.is_empty() || req.recipients.binary_search(&escrow).is_ok();
+        let relayed = match &req.audit {
+            None => true,
+            Some(a) => {
+                draw.round < SERVICE_DRAW_ROUNDS
+                    && !a.delegations.iter().any(|(e, _)| *e == escrow)
+                    && !a.cohort.iter().any(|m| a.responded.contains(m))
+            }
+        };
+        Some(if sealed && relayed { RequestAwait::Undrawn } else { RequestAwait::Closed })
+    }
+
+    /// Whether `request_hash` still misses its part `index`, committed to as `part_hash`; `None`
+    /// when the request is not pending.
+    pub fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
+        Some(self.pending.get(request_hash)?.parts.as_ref().is_some_and(|p| p.awaits(index, part_hash)))
+    }
+
+    /// Blocks that carried the parts of `request_hash`, in order; `None` when the request is not
+    /// pending or does not send its prompt in parts.
+    pub fn prompt_part_blocks(&self, request_hash: &[u8; 32]) -> Option<Vec<Option<Hash>>> {
+        Some(self.pending.get(request_hash)?.parts.as_ref()?.blocks.clone())
+    }
+
+    /// Whether `request_hash` is pending under the service draw rule.
+    pub fn request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {
+        self.pending.get(request_hash).is_some_and(|r| r.service_draw.is_some())
     }
 
     /// Whether a response to `request_hash` signed by `escrow_pubkey` can still count: the
-    /// request is pending and not armed yet, or armed and awaiting that responder.
+    /// request awaits that responder, or is pending and not armed yet outside the draw rule.
     pub fn response_admissible(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> bool {
-        self.pending.get(request_hash).is_some_and(|r| r.audit.is_none())
+        self.pending.get(request_hash).is_some_and(|r| r.audit.is_none() && r.service_draw.is_none())
             || self.awaited_response_deadline(request_hash, escrow_pubkey).is_some()
     }
 
@@ -2560,6 +2979,11 @@ impl ServiceLedger {
         self.burnable_window_daa = Some(daa);
     }
 
+    /// Installs the network's minimum daa between two strikes.
+    pub fn set_strike_interval(&mut self, daa: u64) {
+        self.strike_interval_daa = Some(daa);
+    }
+
     /// Installs the reward-routing activation daa.
     pub fn set_reward_routing_activation(&mut self, daa: u64) {
         self.reward_routing_daa = Some(daa);
@@ -2567,12 +2991,17 @@ impl ServiceLedger {
 
     /// Installs the H18 lineup activation daa.
     pub fn set_h18_activation(&mut self, daa: u64) {
-        self.h18_activation_daa = Some(daa);
+        self.lineup_gates.h18 = Some(daa);
+    }
+
+    /// Installs the H19 activation daa.
+    pub fn set_h19_activation(&mut self, daa: u64) {
+        self.lineup_gates.h19 = Some(daa);
     }
 
     /// Lineup of a request accepted at `accepted_daa`.
     fn lineup_at(&self, accepted_daa: u64) -> Lineup {
-        lineup_from(self.h18_activation_daa, accepted_daa)
+        lineup_from(self.lineup_gates, accepted_daa)
     }
 
     /// Awards `rh` to `identity` if the request is routed, unawarded, and carries a reward.
@@ -2596,7 +3025,7 @@ impl ServiceLedger {
     /// Credits `served` on the reward of `rh`. An open draw takes them as candidates until it
     /// closes; otherwise the first credit opens a draw under the draw rule, or wins outright.
     fn credit_reward(&mut self, rh: &[u8; 32], served: &[Hash], daa: u64, draw_rule: bool, warmup: bool, outcome: &mut FoldOutcome) {
-        let h18 = self.h18_activation_daa;
+        let gates = self.lineup_gates;
         let Some(&first) = served.first() else { return };
         let Some(routed_from) = self.reward_routing_daa else { return };
         let Some(req) = self.pending.get_mut(rh) else { return };
@@ -2614,7 +3043,8 @@ impl ServiceLedger {
             return;
         }
         if draw_rule {
-            let close_daa = daa + reward_draw_window_daa(req.tier, req.prompt_len, req.max_tokens, lineup_from(h18, req.accepted_daa));
+            let lineup = lineup_from(gates, req.accepted_daa);
+            let close_daa = daa + service_window_daa_v3(req.tier, req.prompt_bound(lineup), req.max_tokens, lineup).div_ceil(2);
             req.draw = Some(RewardDraw { open_daa: daa, close_daa, candidates: served.iter().map(|id| (*id, daa)).collect() });
             return;
         }
@@ -2710,9 +3140,10 @@ impl ServiceLedger {
 
     /// Sets the per-member queue and the deadline of an audit just armed under the v3 window:
     /// each member's queue is the work of the other armed requests it has not answered yet.
-    fn set_queued_window(&mut self, rh: &[u8; 32], daa: u64) {
-        let Some(req) = self.pending.get(rh) else { return };
-        let Some(audit) = req.audit.as_ref() else { return };
+    /// Returns whether the deadline fits the ledger horizon whole.
+    fn set_queued_window(&mut self, rh: &[u8; 32], daa: u64) -> bool {
+        let Some(req) = self.pending.get(rh) else { return true };
+        let Some(audit) = req.audit.as_ref() else { return true };
         let queue: Vec<(u64, bool)> = audit
             .cohort
             .iter()
@@ -2737,14 +3168,117 @@ impl ServiceLedger {
                 (ahead.iter().sum::<u64>() + audits, ahead.len() > SERVICE_QUEUE_CAP)
             })
             .collect();
-        let own = service_window_daa_v3(req.tier, req.prompt_len, req.max_tokens, self.lineup_at(req.accepted_daa));
+        let lineup = self.lineup_at(req.accepted_daa);
+        let own = service_window_daa_v3(req.tier, req.prompt_bound(lineup), req.max_tokens, lineup);
         let horizon_end = req.accepted_daa + SERVICE_LEDGER_HORIZON_DAA - 2;
-        let end = (daa + own + queue.iter().map(|(q, _)| *q).max().unwrap_or(0)).min(horizon_end);
+        let whole_end = daa + own + queue.iter().map(|(q, _)| *q).max().unwrap_or(0);
+        let end = whole_end.min(horizon_end);
         let audit = self.pending.get_mut(rh).unwrap().audit.as_mut().unwrap();
         audit.window_end_daa = end;
         if let Some(w) = audit.v3.as_mut() {
             w.queue = queue;
         }
+        whole_end <= horizon_end
+    }
+
+    /// Draws the next round of `rh` among `pool`, the `(identity, escrow key, blocks produced)`
+    /// eligible now. `None` while the first round waits for its seed, or while the audits of every
+    /// miner left take all the room; the drawn `(identity, escrow key)` pairs otherwise, empty
+    /// when the request can no longer be served.
+    fn draw_service_round(
+        &mut self,
+        rh: &[u8; 32],
+        chain_hash: &Hash,
+        daa: u64,
+        mut pool: Vec<(Hash, Hash, u64)>,
+        attention: bool,
+    ) -> Option<Vec<(Hash, Hash)>> {
+        let req = self.pending.get(rh)?;
+        let ready_daa = req.ready_daa()?;
+        let state = req.service_draw.as_ref()?;
+        if !req.recipients.is_empty() {
+            if !state.checked {
+                let escrows: Vec<Hash> = pool.iter().map(|(_, escrow, _)| *escrow).collect();
+                let target = private_target_cohort(&req.cohort_seed, &escrows);
+                let uncovered = target.iter().filter(|e| req.recipients.binary_search(e).is_err()).count();
+                if uncovered > private_cohort_tolerance(target.len()) {
+                    return Some(Vec::new());
+                }
+            }
+            pool.retain(|(_, escrow, _)| req.recipients.binary_search(escrow).is_ok());
+        }
+        pool.retain(|(id, _, _)| state.drawn.binary_search(id).is_err());
+        let mut weights: std::collections::BTreeMap<Hash, u64> = Default::default();
+        for (id, _, n) in pool.iter() {
+            *weights.entry(*id).or_default() += n;
+        }
+        let waits = state.round == 0 && weights.len() > SERVICE_DRAW_MINERS && daa < ready_daa + SERVICE_DRAW_DELAY_DAA;
+        let round = state.round + 1;
+        let busy = if waits { Default::default() } else { self.busy_miners() };
+        if !waits && !weights.is_empty() {
+            let full = self.audit_bound_miners(rh, daa, attention);
+            weights.retain(|id, _| !full.contains(id));
+            if weights.is_empty() {
+                return None;
+            }
+        }
+        let state = self.pending.get_mut(rh)?.service_draw.as_mut()?;
+        state.checked = true;
+        if waits {
+            return None;
+        }
+        let drawn = draw_service_miners(chain_hash, rh, round, &weights, &busy);
+        state.round = round;
+        state.drawn.extend(drawn.iter().copied());
+        state.drawn.sort_unstable();
+        Some(pool.into_iter().filter(|(id, _, _)| drawn.binary_search(id).is_ok()).map(|(id, escrow, _)| (id, escrow)).collect())
+    }
+
+    /// Identities whose open audits and unanswered requests leave no room inside
+    /// [`AUDIT_SPAN_DAA`] for the whole audit of an answer to `rh` accepted from now on.
+    fn audit_bound_miners(&self, rh: &[u8; 32], daa: u64, attention: bool) -> std::collections::BTreeSet<Hash> {
+        let Some(req) = self.pending.get(rh) else { return Default::default() };
+        let lineup = self.lineup_at(req.accepted_daa);
+        let (p, g) = (req.prompt_bound(lineup), req.max_tokens);
+        let mut first = daa + TRACE_SEED_DELAY_DAA + first_opening_window_daa(req.tier, g, g, true, lineup);
+        let mut phases = 0;
+        if attention {
+            first += attn_first_prompt_daa(p);
+            phases = ATTN_PHASES_RESERVED * (TRACE_SEED_DELAY_DAA + attn_phase_window_daa(req.tier, g, p, p.saturating_add(g), lineup));
+        }
+        // `identity -> (end of its open audits, work still to be audited)`.
+        let mut load: std::collections::BTreeMap<Hash, (u64, u64)> = Default::default();
+        for a in self.trace_audits.values() {
+            let work = service_work_daa(a.tier, a.n_prompt, a.n_pos.saturating_sub(a.n_prompt), self.lineup_at(a.accepted_daa));
+            for id in a.identities.iter() {
+                let entry = load.entry(*id).or_default();
+                if a.chain_start > 0 {
+                    entry.0 = entry.0.max(a.chain_start);
+                } else {
+                    entry.1 += OPEN_AUDIT_WORK_PASSES * work;
+                }
+            }
+        }
+        for (_, other) in self.pending.iter().filter(|(h, _)| *h != rh) {
+            let Some(audit) = other.audit.as_ref() else { continue };
+            let work = other.reference_work(self.lineup_at(other.accepted_daa));
+            for id in audit.cohort.iter().filter(|id| !audit.responded.contains(id)) {
+                load.entry(*id).or_default().1 += OPEN_AUDIT_WORK_PASSES * work;
+            }
+        }
+        let own = OPEN_AUDIT_WORK_PASSES * service_work_daa(req.tier, p, g, lineup);
+        load.into_iter().filter(|(_, (end, work))| first.max(*end) + work + own + phases > daa + AUDIT_SPAN_DAA).map(|(id, _)| id).collect()
+    }
+
+    /// Identities that owe [`SERVICE_DRAW_BUSY_REQUESTS`] answers or more.
+    fn busy_miners(&self) -> std::collections::BTreeSet<Hash> {
+        let mut owed: std::collections::BTreeMap<Hash, usize> = Default::default();
+        for audit in self.pending.values().filter_map(|r| r.audit.as_ref()) {
+            for id in audit.cohort.iter().filter(|id| !audit.responded.contains(id)) {
+                *owed.entry(*id).or_default() += 1;
+            }
+        }
+        owed.into_iter().filter(|(_, n)| *n >= SERVICE_DRAW_BUSY_REQUESTS).map(|(id, _)| id).collect()
     }
 
     /// The small reorg-restore state: everything but the vault (whose restore goes through the
@@ -2808,9 +3342,13 @@ impl ServiceLedger {
     }
 
     /// The miner's strike state: the folded delta, falling back to the persisted baseline.
-    /// Whether a traced response answers a request the ledger holds, from one of its recipients.
+    /// Whether a traced response answers a request the ledger holds, from one of its recipients,
+    /// drawn if its request is under the draw rule.
     fn trace_response_known(&self, ev: &TraceResponseEvent) -> bool {
-        self.pending.get(&ev.request_hash).is_some_and(|r| r.recipients.is_empty() || r.recipients.contains(&ev.responder))
+        self.pending.get(&ev.request_hash).is_some_and(|r| {
+            (r.recipients.is_empty() || r.recipients.contains(&ev.responder))
+                && (r.service_draw.is_none() || r.audit.as_ref().is_none_or(|a| a.delegations.iter().any(|(e, _)| *e == ev.responder)))
+        })
     }
 
     /// Whether the miner already took a strike in the block at `daa`: under the sanction rule a
@@ -2867,6 +3405,8 @@ pub struct ServiceLedgerSnapshot {
     held_draws: std::collections::BTreeMap<[u8; 32], HeldDraw>,
     /// Tier reserve state after the snapshot block, once the reserve rule applies.
     pub tier_reserve: Option<crate::coinbase::TierReserve>,
+    /// KRX rates published up to the snapshot block, from H19.
+    pub krx_rates: Option<crate::krx_rate::KrxRates>,
 }
 
 const SNAPSHOT_ENCODING_VERSION: u8 = 1;
@@ -2927,6 +3467,18 @@ const SNAPSHOT_ENCODING_VERSION_PARTS: u8 = 16;
 /// Version 16 with the selection halves already proven after each entry's trace parts
 /// (`[n: u32] n × [response_txid: 32] [parts: u8] [selection halves: u8]`).
 const SNAPSHOT_ENCODING_VERSION_SEL_PARTS: u8 = 17;
+/// Sections of version 17 (the trace parts possibly empty) followed by the pending requests under
+/// the service draw rule (`[n: u32] n × [request_hash: 32] [checked: u8] [round: u8] [k: u32]
+/// k × [identity: 32]`, pending order, ascending identities), not empty.
+const SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW: u8 = 18;
+/// Sections of version 18 (possibly empty) followed by the pending requests sent in parts
+/// (`[n: u32] n × [request_hash: 32] [k: u8] k × ([part hash: 32] [accepted: u8] [block: 32 when
+/// accepted]) [complete_daa: u64]`, pending order) and the announced prompt tokens (`[n: u32] n ×
+/// [request_hash: 32] [tokens: u32]`, pending order).
+const SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS: u8 = 19;
+/// Sections of version 19 (possibly empty) followed by the KRX rates (`[n: u8] n × [hour: u64]
+/// [rate: u64]`, oldest first).
+const SNAPSHOT_ENCODING_VERSION_KRX_RATES: u8 = 20;
 /// Children an attention phase may commit.
 const MAX_ATTN_CHILDREN: u64 = 1 << 16;
 
@@ -3019,7 +3571,17 @@ impl ServiceLedgerSnapshot {
             self.early_traces.iter().filter_map(|(k, t)| t.answer_root.as_ref().map(|r| (k, r))).collect();
         let parted: Vec<(&[u8; 32], u8, u8)> =
             self.trace_audits.iter().filter(|(_, a)| a.trace_parts != 0 || a.sel_parts != 0).map(|(k, a)| (k, a.trace_parts, a.sel_parts)).collect();
-        let version = if parted.iter().any(|&(_, _, sel)| sel != 0) {
+        let service_drawn: Vec<(&[u8; 32], &ServiceDraw)> =
+            self.pending.iter().filter_map(|(rh, r)| r.service_draw.as_ref().map(|d| (rh, d))).collect();
+        let split: Vec<(&[u8; 32], &PromptParts)> = self.pending.iter().filter_map(|(rh, r)| r.parts.as_ref().map(|p| (rh, p))).collect();
+        let sized: Vec<(&[u8; 32], u32)> = self.pending.iter().filter(|(_, r)| r.prompt_tokens > 0).map(|(rh, r)| (rh, r.prompt_tokens)).collect();
+        let version = if self.krx_rates.is_some() {
+            SNAPSHOT_ENCODING_VERSION_KRX_RATES
+        } else if !split.is_empty() || !sized.is_empty() {
+            SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
+        } else if !service_drawn.is_empty() {
+            SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW
+        } else if parted.iter().any(|&(_, _, sel)| sel != 0) {
             SNAPSHOT_ENCODING_VERSION_SEL_PARTS
         } else if !parted.is_empty() {
             SNAPSHOT_ENCODING_VERSION_PARTS
@@ -3312,6 +3874,42 @@ impl ServiceLedgerSnapshot {
                 }
             }
         }
+        if version >= SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW {
+            out.extend_from_slice(&(service_drawn.len() as u32).to_le_bytes());
+            for (rh, d) in service_drawn {
+                out.extend_from_slice(rh);
+                out.push(d.checked as u8);
+                out.push(d.round);
+                put_hashes(&mut out, &d.drawn);
+            }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS {
+            out.extend_from_slice(&(split.len() as u32).to_le_bytes());
+            for (rh, p) in split {
+                out.extend_from_slice(rh);
+                out.push(p.hashes.len() as u8);
+                for (hash, block) in p.hashes.iter().zip(p.blocks.iter()) {
+                    out.extend_from_slice(hash);
+                    out.push(block.is_some() as u8);
+                    if let Some(block) = block {
+                        out.extend_from_slice(&block.as_bytes());
+                    }
+                }
+                out.extend_from_slice(&p.complete_daa.to_le_bytes());
+            }
+            out.extend_from_slice(&(sized.len() as u32).to_le_bytes());
+            for (rh, tokens) in sized {
+                out.extend_from_slice(rh);
+                out.extend_from_slice(&tokens.to_le_bytes());
+            }
+        }
+        if let Some(rates) = &self.krx_rates {
+            out.push(rates.hours().len() as u8);
+            for (hour, rate) in rates.hours() {
+                out.extend_from_slice(&hour.to_le_bytes());
+                out.extend_from_slice(&rate.to_le_bytes());
+            }
+        }
         out
     }
 
@@ -3337,6 +3935,9 @@ impl ServiceLedgerSnapshot {
                 | SNAPSHOT_ENCODING_VERSION_ANSWER
                 | SNAPSHOT_ENCODING_VERSION_PARTS
                 | SNAPSHOT_ENCODING_VERSION_SEL_PARTS
+                | SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW
+                | SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
+                | SNAPSHOT_ENCODING_VERSION_KRX_RATES
         ) {
             return Err("unsupported snapshot encoding".into());
         }
@@ -3400,6 +4001,9 @@ impl ServiceLedgerSnapshot {
                 prompt_len: 0,
                 fit_proven: false,
                 draw: None,
+                service_draw: None,
+                parts: None,
+                prompt_tokens: 0,
             };
             if snap.pending.insert(rh, req).is_some() {
                 return Err("malformed pending".into());
@@ -3753,7 +4357,7 @@ impl ServiceLedgerSnapshot {
         }
         if version >= SNAPSHOT_ENCODING_VERSION_PARTS {
             let n = r.u32()?;
-            if n == 0 {
+            if n == 0 && version < SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW {
                 return Err("empty trace parts section".into());
             }
             for _ in 0..n {
@@ -3777,6 +4381,69 @@ impl ServiceLedgerSnapshot {
                     _ => return Err("malformed trace parts section".into()),
                 }
             }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW {
+            let n = r.u32()?;
+            if n == 0 && version == SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW {
+                return Err("empty service draw section".into());
+            }
+            for _ in 0..n {
+                let rh = r.key()?;
+                let checked = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("malformed service draw section".into()),
+                };
+                let round = r.u8()?;
+                let drawn = r.hashes()?;
+                let ok = round <= SERVICE_DRAW_ROUNDS && (checked || round == 0) && (round > 0 || drawn.is_empty()) && drawn.is_sorted_by(|a, b| a < b);
+                match snap.pending.get_mut(&rh) {
+                    Some(p) if ok && p.service_draw.is_none() => p.service_draw = Some(ServiceDraw { checked, round, drawn }),
+                    _ => return Err("malformed service draw section".into()),
+                }
+            }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS {
+            let n_split = r.u32()?;
+            for _ in 0..n_split {
+                let rh = r.key()?;
+                let k = r.u8()? as usize;
+                let mut parts = PromptParts::new(Vec::with_capacity(k));
+                for _ in 0..k {
+                    parts.hashes.push(r.key()?);
+                    parts.blocks.push(match r.u8()? {
+                        0 => None,
+                        1 => Some(r.hash()?),
+                        _ => return Err("malformed prompt parts section".into()),
+                    });
+                }
+                parts.complete_daa = r.u64()?;
+                let ok = k > 0 && parts.is_complete() == (parts.complete_daa != 0);
+                match snap.pending.get_mut(&rh) {
+                    Some(p) if ok && p.parts.is_none() => p.parts = Some(parts),
+                    _ => return Err("malformed prompt parts section".into()),
+                }
+            }
+            let n_sized = r.u32()?;
+            if n_split == 0 && n_sized == 0 && version == SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS {
+                return Err("empty prompt parts section".into());
+            }
+            for _ in 0..n_sized {
+                let rh = r.key()?;
+                let tokens = r.u32()?;
+                match snap.pending.get_mut(&rh) {
+                    Some(p) if tokens > 0 && p.prompt_tokens == 0 => p.prompt_tokens = tokens,
+                    _ => return Err("malformed prompt size section".into()),
+                }
+            }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_KRX_RATES {
+            let n = r.u8()? as usize;
+            let mut hours = Vec::with_capacity(n);
+            for _ in 0..n {
+                hours.push((r.u64()?, r.u64()?));
+            }
+            snap.krx_rates = Some(crate::krx_rate::KrxRates::from_hours(hours).ok_or("malformed KRX rate section")?);
         }
         if r.pos != bytes.len() {
             return Err("trailing bytes".into());
@@ -4044,6 +4711,7 @@ impl ServiceLedger {
             trace_roots: self.trace_roots.clone(),
             held_draws: self.held_draws.clone(),
             tier_reserve: None,
+            krx_rates: None,
         }
     }
 
@@ -4068,6 +4736,35 @@ impl ServiceLedger {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn snapshot_carries_the_krx_rates_only_when_set() {
+        use super::{SNAPSHOT_ENCODING_VERSION, SNAPSHOT_ENCODING_VERSION_KRX_RATES, ServiceLedgerSnapshot};
+        let empty = super::ServiceLedger::default().snapshot();
+        let reserved = ServiceLedgerSnapshot { tier_reserve: Some(Default::default()), ..empty.clone() };
+        assert_eq!(empty.to_bytes()[0], SNAPSHOT_ENCODING_VERSION);
+        let mut rates = crate::krx_rate::KrxRates::default();
+        let none = ServiceLedgerSnapshot { krx_rates: Some(rates.clone()), ..reserved.clone() };
+        for hour in 1..60u64 {
+            rates.record(hour * crate::krx_rate::RATE_HOUR_DAA, 3_800_000 + hour);
+        }
+        let some = ServiceLedgerSnapshot { krx_rates: Some(rates.clone()), ..reserved.clone() };
+        rates.record(60 * crate::krx_rate::RATE_HOUR_DAA, 1_000_000);
+        let other = ServiceLedgerSnapshot { krx_rates: Some(rates), ..reserved.clone() };
+        for snap in [&none, &some, &other] {
+            let bytes = snap.to_bytes();
+            assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_KRX_RATES);
+            assert_eq!(&ServiceLedgerSnapshot::from_bytes(&bytes).unwrap(), snap);
+            assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        }
+        let hashes: std::collections::HashSet<_> = [&reserved, &none, &some, &other].map(|s| s.hash()).into();
+        assert_eq!(hashes.len(), 4);
+        // A rate out of bounds is refused.
+        let mut bytes = some.to_bytes();
+        let at = bytes.len() - 8;
+        bytes[at..].copy_from_slice(&0u64.to_le_bytes());
+        assert!(ServiceLedgerSnapshot::from_bytes(&bytes).is_err());
+    }
 
     #[test]
     fn snapshot_carries_the_tier_reserve_only_when_set() {
@@ -4262,8 +4959,10 @@ mod tests {
         assert!(ProductionIndexSnapshot::from_bytes(&padded).is_err());
     }
     use super::{
-        eligible_pairs, private_cohort_rank, private_cohort_tolerance, private_target_cohort, service_window_daa, service_window_daa_at,
-        strike_penalty, strike_penalty_at, update_strikes, FoldOutcome, PRIVATE_COHORT_TARGET, ServiceLedger, ServicePenalty, ServiceReward,
+        eligible_pairs, is_valid_escrow_pubkey, private_cohort_rank, private_cohort_tolerance, private_target_cohort,
+        sealable_private_cohort, service_window_daa, service_window_daa_at,
+        strike_key, strike_penalty, strike_penalty_at, update_strikes, FoldOutcome, PRIVATE_COHORT_TARGET, ServiceLedger, ServiceMiss, ServicePenalty,
+        ServiceReward,
         StrikeEntry, AI_REQUEST_MAX_TOKENS_CAP, SERVICE_EARLY_RESPONSE_HORIZON_DAA, SERVICE_LEDGER_HORIZON_DAA,
         SERVICE_STRIKE_INTERVAL_DAA, STRIKE_1_BURN_CLAIMS,
     };
@@ -4388,6 +5087,28 @@ mod tests {
         shuffled.push(big[0]);
         assert_eq!(private_target_cohort(&seed, &shuffled), target);
         assert_ne!(private_target_cohort(&[4u8; 36], &big), target);
+    }
+
+    #[test]
+    fn sealable_cohort_drops_invalid_keys_within_the_tolerance() {
+        let (valid, invalid): (Vec<Hash>, Vec<Hash>) =
+            (1..2_000u64).map(Hash::from_u64_word).partition(|k| is_valid_escrow_pubkey(&k.as_bytes()));
+        let seed = [3u8; 36];
+        let cohort = |v: usize, i: usize| [&valid[..v], &invalid[..i]].concat();
+        let sorted = |mut keys: Vec<Hash>| {
+            keys.sort_unstable();
+            keys
+        };
+
+        assert_eq!(sealable_private_cohort(&seed, &cohort(5, 0)), sorted(cohort(5, 0)));
+        assert_eq!(sealable_private_cohort(&seed, &cohort(5, 3)), sorted(cohort(5, 0)));
+        assert_eq!(sealable_private_cohort(&seed, &cohort(5, 4)), sorted(cohort(5, 4)));
+        assert!(sealable_private_cohort(&seed, &cohort(0, 2)).is_empty());
+
+        let big = cohort(PRIVATE_COHORT_TARGET + 40, 10);
+        let client = private_target_cohort(&seed, &valid[..PRIVATE_COHORT_TARGET + 40]);
+        let required = sealable_private_cohort(&seed, &big);
+        assert!(required.iter().all(|k| is_valid_escrow_pubkey(&k.as_bytes()) && client.contains(k)));
     }
 
     /// Above the cap the coverage is measured against the target cohort: sealing to it is served,
@@ -4769,6 +5490,33 @@ mod tests {
     }
 
     #[test]
+    fn a_shorter_strike_interval_only_changes_the_pace() {
+        let m = Hash::from_bytes([1u8; 32]);
+        let w = service_window_daa(0, 256);
+        // Strikes of a miner silent on a request every `step` daa, with the interval `interval`.
+        let strikes = |interval: Option<u64>, step: u64| {
+            let mut ledger = ServiceLedger::default();
+            if let Some(i) = interval {
+                ledger.set_strike_interval(i);
+            }
+            let mut seen = Vec::new();
+            for n in 0..3u64 {
+                let at = 100 + n * step;
+                ledger.on_chain_block(at, &[(([n as u8 + 1; 32]), 0, 256)], &[], &[], |_| true, cohort_of(&[m]));
+                ledger.on_chain_block(at + 1, &[], &[], &[], |_| true, cohort_of(&[m]));
+                let misses = ledger.on_chain_block(at + 2 + w, &[], &[], &[], |_| true, cohort_of(&[m])).misses;
+                seen.extend(misses.iter().filter(|x| x.penalty != ServicePenalty::None).map(|x| (x.consecutive_misses, x.penalty)));
+            }
+            seen
+        };
+        let full = vec![(1, ServicePenalty::BurnClaims(STRIKE_1_BURN_CLAIMS)), (2, ServicePenalty::SlashAllPending), (3, ServicePenalty::Suspend)];
+        assert_eq!(strikes(Some(3_000), 3_000), full);
+        assert_eq!(strikes(Some(3_000), 2_999), vec![full[0], full[1]], "the second miss falls inside the interval");
+        assert_eq!(strikes(None, 3_000), vec![full[0]]);
+        assert_eq!(strikes(None, SERVICE_STRIKE_INTERVAL_DAA), full);
+    }
+
+    #[test]
     fn cohort_escalates_across_intervals_to_suspension() {
         let a = Hash::from_bytes([1u8; 32]);
         let b = Hash::from_bytes([2u8; 32]);
@@ -4923,6 +5671,37 @@ mod tests {
         let outcome = ledger.on_chain_block(far + 2, &[], &[(r2, Some(a))], &[], |_| true, cohort_of(&set));
         assert_eq!(outcome.resets, vec![(a, 0)]);
         assert_eq!(ledger.consecutive_misses(&a), 0);
+        assert!(ledger.strike_entries().is_empty());
+    }
+
+    /// Posts `rh` on `tier` at `at` to the cohort `set` and folds until its window closes.
+    fn miss_on(ledger: &mut ServiceLedger, at: u64, rh: [u8; 32], tier: u8, set: &[Hash]) -> (Vec<ServiceMiss>, u64) {
+        ledger.on_chain_block(at, &[(rh, tier, 256)], &[], &[], |_| true, cohort_of(set));
+        ledger.on_chain_block(at + 1, &[], &[], &[], |_| true, cohort_of(set));
+        for daa in at + 2..at + 200_000 {
+            let misses = ledger.on_chain_block(daa, &[], &[], &[], |_| true, cohort_of(set)).misses;
+            if !misses.is_empty() {
+                return (misses, daa);
+            }
+        }
+        panic!("no miss");
+    }
+
+    /// Posts `rh` on `tier` at `at` and has `who` serve it.
+    fn serve_on(ledger: &mut ServiceLedger, at: u64, rh: [u8; 32], tier: u8, who: Hash, set: &[Hash]) -> FoldOutcome {
+        ledger.on_chain_block(at, &[(rh, tier, 256)], &[], &[], |_| true, cohort_of(set));
+        ledger.on_chain_block(at + 1, &[], &[], &[], |_| true, cohort_of(set));
+        ledger.on_chain_block(at + 2, &[], &[(rh, Some(who))], &[], |_| true, cohort_of(set))
+    }
+
+    #[test]
+    fn a_serve_on_another_tier_resets_the_streak_before_the_per_tier_rule() {
+        let a = Hash::from_bytes([1u8; 32]);
+        let mut ledger = ServiceLedger::default();
+        let (misses, at) = miss_on(&mut ledger, 100, [1u8; 32], 3, &[a]);
+        assert_eq!((misses[0].miner, misses[0].strike_id, misses[0].consecutive_misses), (a, a, 1));
+        let far = at + 4 * SERVICE_LEDGER_HORIZON_DAA;
+        assert_eq!(serve_on(&mut ledger, far, [2u8; 32], 0, a, &[a]).resets, vec![(a, 0)]);
         assert!(ledger.strike_entries().is_empty());
     }
 
@@ -5276,6 +6055,39 @@ mod tests {
         assert_eq!(ledger.vault_claims(&a).len(), 7 - STRIKE_1_BURN_CLAIMS as usize);
     }
 
+    /// From H19 the first miss takes a tenth of the pending claims, 20 at least, the newest first;
+    /// before it, five.
+    #[test]
+    fn first_miss_burns_a_share_of_the_pending_claims_from_h19() {
+        use super::{EscrowClaim, first_strike_claims_h19};
+        use crate::tx::TransactionOutpoint;
+
+        assert_eq!([0, 1, 199, 200, 201, 210, 211, 360_000].map(first_strike_claims_h19), [20, 20, 20, 20, 21, 21, 22, 36_000]);
+
+        let (a, b) = (Hash::from_bytes([1u8; 32]), Hash::from_bytes([2u8; 32]));
+        let burned = |gate: u64, pending: u64| {
+            let mut ledger = ServiceLedger::default();
+            ledger.set_window_v2_activation(0);
+            ledger.set_h18_activation(0);
+            ledger.set_h19_activation(gate);
+            let claim = |n: u64| EscrowClaim { outpoint: TransactionOutpoint::new(n.into(), 1), value: n, daa: 10_000 };
+            let mut escrows: Vec<(Hash, EscrowClaim)> = (1..=pending).map(|n| (a, claim(n))).collect();
+            escrows.push((b, claim(1_000_000)));
+            let set = [a];
+            ledger.on_chain_block(10_000, &[([1u8; 32], 0, 256)], &[], &escrows, |_| true, cohort_of(&set));
+            ledger.on_chain_block(10_001, &[], &[], &[], |_| true, cohort_of(&set));
+            let misses = ledger.on_chain_block(10_002 + service_window_daa_at(0, 256, true), &[], &[], &[], |_| true, cohort_of(&set)).misses;
+            assert_eq!(misses.len(), 1);
+            let values: Vec<u64> = misses[0].burned.iter().map(|c| c.value).collect();
+            assert_eq!(values, (1..=pending).rev().take(values.len()).collect::<Vec<_>>(), "the newest claims burn first");
+            assert_eq!(ledger.vault_claims(&a).len() as u64, pending - values.len() as u64);
+            assert_eq!(ledger.vault_claims(&b).len(), 1, "another miner keeps his claims");
+            values.len()
+        };
+        assert_eq!([7, 20, 60, 400].map(|n| burned(0, n)), [7, 20, 20, 40]);
+        assert_eq!([7, 20, 60, 400].map(|n| burned(u64::MAX, n)), [5; 4]);
+    }
+
     #[test]
     fn sightings_report_each_identity_once() {
         use super::EscrowClaim;
@@ -5500,6 +6312,11 @@ mod tests {
                     window_v3: false,
                     dedup: false,
                     seed_bind: self.seed_bind,
+                    service_draw: None,
+                    control: &[],
+                    split_prompts: &[],
+                    prompt_parts: &[],
+                    prompt_tokens: &[],
                     untraced_silence: false,
                     own_shape: self.own_shape,
                     one_miss: false,
@@ -5878,11 +6695,11 @@ mod tests {
 
         #[test]
         fn the_attention_phase_window_scales_with_the_replay() {
-            assert_eq!(crate::collateral::attn_phase_window_daa(0, 0, 0, 0), 3_000);
-            assert_eq!(crate::collateral::attn_phase_window_daa(2, 1_000, 30_000, 30_900), 7_800);
-            assert_eq!(crate::collateral::attn_phase_window_daa(4, 8_000, 0, 5_000), 19_384);
-            assert_eq!(crate::collateral::attn_phase_window_daa(3, 100, 2_000, 9_000), 3_500);
-            assert_eq!(crate::collateral::attn_phase_window_daa(4, u32::MAX, u32::MAX, u32::MAX), 16_107);
+            assert_eq!(crate::collateral::attn_phase_window_daa(0, 0, 0, 0, Lineup::H18), 3_000);
+            assert_eq!(crate::collateral::attn_phase_window_daa(2, 1_000, 30_000, 30_900, Lineup::H18), 7_800);
+            assert_eq!(crate::collateral::attn_phase_window_daa(4, 8_000, 0, 5_000, Lineup::H18), 19_384);
+            assert_eq!(crate::collateral::attn_phase_window_daa(3, 100, 2_000, 9_000, Lineup::H18), 3_500);
+            assert_eq!(crate::collateral::attn_phase_window_daa(4, u32::MAX, u32::MAX, u32::MAX, Lineup::H18), 16_107);
             assert_eq!(crate::collateral::attn_first_prompt_daa(30_000), 9_000);
             assert_eq!(crate::collateral::attn_first_prompt_daa(u32::MAX), 39_321);
         }
@@ -5892,7 +6709,7 @@ mod tests {
             use crate::collateral::{TRACE_SEED_DELAY_DAA, attn_phase_window_daa};
             let (mut run, _) = after_phase_0(three_phases);
             let deadline = run.deadline();
-            assert!(deadline >= 203 + TRACE_SEED_DELAY_DAA + attn_phase_window_daa(0, 0, 0, 0));
+            assert!(deadline >= 203 + TRACE_SEED_DELAY_DAA + attn_phase_window_daa(0, 0, 0, 0, Lineup::H14));
             let h = Hash::from_bytes([3u8; 32]);
             assert!(run.fold(deadline, h, &[], &[]).is_empty());
             assert_eq!(run.fold(deadline + 1, h, &[], &[]), vec![(miner(), 1)]);
@@ -6138,6 +6955,11 @@ mod tests {
                     window_v3: false,
                     dedup: false,
                     seed_bind: false,
+                    service_draw: None,
+                    control: &[],
+                    split_prompts: &[],
+                    prompt_parts: &[],
+                    prompt_tokens: &[],
                     untraced_silence: false,
                     own_shape: false,
                     one_miss: false,
@@ -7046,6 +7868,22 @@ mod tests {
             one_miss: bool,
             /// Uniform-strike rule.
             uniform_strikes: bool,
+            /// Service draw rule, with the blocks each cohort member produced.
+            service_draw: Option<u64>,
+            /// Control requests of the run.
+            control: Vec<[u8; 32]>,
+            /// Sealed prompt length of the requests; the shape rule is on when set.
+            prompt_len: Option<u32>,
+            /// Reward of the requests.
+            reward: u64,
+            /// Part hashes of the requests sent in parts.
+            split_prompts: Vec<([u8; 32], Vec<[u8; 32]>)>,
+            /// Parts accepted by the next folds.
+            prompt_parts: Vec<PromptPartEvent>,
+            /// Tokens the requests announce.
+            prompt_tokens: Vec<([u8; 32], u32)>,
+            /// Tier of the requests.
+            tier: u8,
         }
 
         impl Net {
@@ -7067,6 +7905,14 @@ mod tests {
                     own_shape: false,
                     one_miss: false,
                     uniform_strikes: false,
+                    service_draw: None,
+                    control: Vec::new(),
+                    prompt_len: None,
+                    reward: REWARD,
+                    split_prompts: Vec::new(),
+                    prompt_parts: Vec::new(),
+                    prompt_tokens: Vec::new(),
+                    tier: 0,
                 }
             }
 
@@ -7112,27 +7958,35 @@ mod tests {
                         })
                     })
                     .collect();
+                let pool: Vec<(Hash, Hash, u64)> = self.cohort.iter().map(|m| (*m, *m, self.service_draw.unwrap_or(0))).collect();
+                let drawable = |_: u8| pool.clone();
+                let lens: Vec<([u8; 32], u32)> = requests.iter().filter_map(|(h, _)| Some((*h, self.prompt_len?))).collect();
                 let tr = TraceInputs {
                     chain_hash: chain,
                     responses: &events,
                     openings: &[],
                     tier: &tier,
-                    prompt_lens: &[],
-                    shape: false,
+                    prompt_lens: &lens,
+                    shape: self.prompt_len.is_some(),
                     sanction: self.sanction,
                     context: false,
                     draw: self.draw,
                     window_v3: self.window_v3,
                     dedup: self.dedup,
                     seed_bind: false,
+                    service_draw: self.service_draw.map(|_| &drawable as &dyn Fn(u8) -> Vec<(Hash, Hash, u64)>),
+                    control: &self.control,
+                    split_prompts: &self.split_prompts,
+                    prompt_parts: &self.prompt_parts,
+                    prompt_tokens: &self.prompt_tokens,
                     untraced_silence: self.untraced_silence,
                     own_shape: self.own_shape,
                     one_miss: self.one_miss,
                     uniform_strikes: self.uniform_strikes,
                     audit_queue: false,
                 };
-                let reqs: Vec<([u8; 32], u8, u32)> = requests.iter().map(|(h, m)| (*h, 0, *m)).collect();
-                let rewards: Vec<([u8; 32], u64)> = requests.iter().map(|(h, _)| (*h, REWARD)).collect();
+                let reqs: Vec<([u8; 32], u8, u32)> = requests.iter().map(|(h, m)| (*h, self.tier, *m)).collect();
+                let rewards: Vec<([u8; 32], u64)> = requests.iter().map(|(h, _)| (*h, self.reward)).collect();
                 let sealed: Vec<([u8; 32], PrivateCohortSeed, Vec<Hash>)> = if self.recipients.is_empty() {
                     Vec::new()
                 } else {
@@ -7178,6 +8032,636 @@ mod tests {
                 v.sort_unstable();
                 v
             }
+        }
+
+        /// Ten producers under every H18 rule of the harness and the service draw.
+        fn draw_net(n: u8) -> Net {
+            let mut net = Net::new(true, true, (1..=n).map(id).collect());
+            net.sanction = true;
+            net.one_miss = true;
+            net.uniform_strikes = true;
+            net.service_draw = Some(1);
+            net
+        }
+
+        fn cohort(net: &Net, rh: &[u8; 32]) -> Vec<Hash> {
+            net.ledger.audit_cohort(rh).unwrap_or_default()
+        }
+
+        #[test]
+        fn service_draw_follows_the_blocks_produced_without_replacement() {
+            let weights: std::collections::BTreeMap<Hash, u64> = [(id(1), 900), (id(2), 50), (id(3), 25), (id(4), 25)].into();
+            let mut first = 0;
+            let mut seen = [0u32; 5];
+            for i in 0..4_000u32 {
+                let mut rh = [0u8; 32];
+                rh[..4].copy_from_slice(&i.to_le_bytes());
+                let drawn = draw_service_miners(&chain(1), &rh, 1, &weights, &Default::default());
+                assert_eq!(drawn, draw_service_miners(&chain(1), &rh, 1, &weights, &Default::default()));
+                assert_eq!(drawn.len(), SERVICE_DRAW_MINERS);
+                assert!(drawn.is_sorted_by(|a, b| a < b));
+                drawn.iter().for_each(|d| seen[d.as_bytes()[0] as usize] += 1);
+                let one: std::collections::BTreeSet<Hash> = [id(2), id(3), id(4)].into();
+                assert!(draw_service_miners(&chain(1), &rh, 1, &weights, &one).contains(&id(1)), "the others are busy");
+                let x = u64::from_le_bytes(service_draw_seed(&chain(1), &rh, 1, 0)[..8].try_into().unwrap()) % 1_000;
+                first += (x < 900) as u32;
+            }
+            assert!((3_500..3_700).contains(&first), "{first}");
+            assert!(seen[1] > 3_950 && seen[2] > seen[3], "{seen:?}");
+            let busy: std::collections::BTreeSet<Hash> = [id(1)].into();
+            assert_eq!(draw_service_miners(&chain(1), &RH, 1, &weights, &busy), vec![id(2), id(3), id(4)]);
+            assert!(draw_service_miners(&chain(1), &RH, 1, &Default::default(), &busy).is_empty());
+            let round = |r| (0..40u8).map(|c| draw_service_miners(&chain(c), &RH, r, &weights, &Default::default())).collect::<Vec<_>>();
+            assert_ne!(round(1), round(2));
+        }
+
+        #[test]
+        fn weighted_pairs_count_the_blocks_of_the_tier() {
+            let recent = [(id(1), 0u8, id(9)), (id(2), 1, id(9)), (id(1), 0, id(9)), (id(1), 0, id(8)), (id(3), 0, id(3))];
+            let pairs = weighted_pairs(&recent, 0);
+            assert_eq!(pairs, vec![(id(1), id(8), 1), (id(1), id(9), 2), (id(3), id(3), 1)]);
+            assert_eq!(pairs.iter().map(|(a, b, _)| (*a, *b)).collect::<Vec<_>>(), eligible_pairs(&recent, 0));
+        }
+
+        #[test]
+        fn only_the_drawn_miners_owe_and_are_credited() {
+            let mut net = draw_net(10);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            for daa in 101..100 + SERVICE_DRAW_DELAY_DAA {
+                net.fold(daa, chain(daa as u8), &[], &[]);
+                assert_eq!(net.ledger.audit_cohort(&RH), None, "the seed block is not there yet");
+            }
+            net.fold(100 + SERVICE_DRAW_DELAY_DAA, chain(9), &[], &[]);
+            let drawn = cohort(&net, &RH);
+            let weights = net.cohort.iter().map(|m| (*m, 1)).collect();
+            assert_eq!(drawn, draw_service_miners(&chain(9), &RH, 1, &weights, &Default::default()));
+            let other = *net.cohort.iter().find(|m| !drawn.contains(m)).unwrap();
+            net.fold(112, chain(2), &[], &[(RH, other, Some((100, 300))), (RH, drawn[0], Some((100, 300)))]);
+            assert_eq!(net.ledger.pending.get(&RH).unwrap().audit.as_ref().unwrap().responded, vec![drawn[0]]);
+            assert!(net.ledger.trace_audits.values().all(|a| a.responder == drawn[0]), "only a drawn answer is audited");
+            let end = net.window_end(&RH);
+            let out = net.fold(end + 1, chain(3), &[], &[]);
+            assert_eq!(Net::struck(&out), drawn[1..].to_vec());
+            assert_eq!(net.ledger.pending_len(), 0, "an answered request is not relayed");
+        }
+
+        #[test]
+        fn a_control_request_obligates_the_whole_cohort() {
+            let mut net = draw_net(10);
+            net.control = vec![RH];
+            net.fold(100, chain(1), &[(RH, 256), (RH2, 256)], &[]);
+            assert!(!net.ledger.request_is_drawn(&RH));
+            assert!(net.ledger.request_is_drawn(&RH2));
+            net.fold(101, chain(2), &[], &[]);
+            assert_eq!(cohort(&net, &RH), net.cohort);
+            assert!(cohort(&net, &RH2).is_empty(), "the other request waits for its draw");
+            net.fold(102, chain(3), &[], &[(RH, id(4), Some((100, 300)))]);
+            let end = net.window_end(&RH);
+            let out = net.fold(end + 1, chain(4), &[], &[]);
+            let of_control: Vec<Hash> = out.misses.iter().filter(|m| m.request_hash == RH).map(|m| m.miner).collect();
+            assert_eq!(of_control, net.cohort.iter().copied().filter(|m| *m != id(4)).collect::<Vec<_>>());
+            assert!(!net.ledger.pending.contains_key(&RH), "never relayed");
+        }
+
+        #[test]
+        fn from_h19_the_window_counts_the_prompt_tokens() {
+            for h19 in [false, true] {
+                let mut net = draw_net(2);
+                net.own_shape = true;
+                net.prompt_len = Some(1_000);
+                net.reward = 1_000_000;
+                net.ledger.set_h18_activation(0);
+                net.ledger.set_h19_activation(if h19 { 0 } else { u64::MAX });
+                net.fold(100, chain(1), &[(RH, 256)], &[]);
+                net.fold(101, chain(2), &[], &[]);
+                let end = net.window_end(&RH);
+                let lineup = if h19 { Lineup::H19 } else { Lineup::H18 };
+                assert_eq!(end, 101 + service_window_daa_v3(0, if h19 { 10_000 } else { 1_000 }, 256, lineup));
+                let answers: Vec<Answer> = net.cohort.iter().map(|m| (RH, *m, Some((9_000, 9_200)))).collect();
+                let mut struck = Net::struck(&net.fold(801, chain(3), &[], &answers));
+                struck.extend(Net::struck(&net.fold(end.max(801) + 1, chain(4), &[], &[])));
+                assert_eq!(struck.is_empty(), h19, "h19 {h19}: {struck:?}");
+            }
+        }
+
+        fn part(index: u8) -> PromptPartEvent {
+            PromptPartEvent { request_hash: RH, index, part_hash: [0xA0 + index; 32], block: chain(0x70 + index) }
+        }
+
+        /// A net whose request of DAA 100 is sent in `n` parts.
+        fn split_net(n: u8) -> Net {
+            let mut net = draw_net(10);
+            net.split_prompts = vec![(RH, (0..n).map(|i| part(i).part_hash).collect())];
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net
+        }
+
+        #[test]
+        fn a_request_sent_in_parts_is_drawn_once_they_are_all_accepted() {
+            let mut net = split_net(3);
+            let wrong = PromptPartEvent { part_hash: [9; 32], ..part(1) };
+            let unknown = PromptPartEvent { index: 3, ..part(0) };
+            net.prompt_parts = vec![part(2), wrong, unknown, part(0)];
+            net.fold(150, chain(2), &[], &[]);
+            assert_eq!(net.ledger.prompt_part_blocks(&RH), Some(vec![Some(part(0).block), None, Some(part(2).block)]));
+            assert_eq!(net.ledger.prompt_part_awaited(&RH, 1, &part(1).part_hash), Some(true));
+            assert_eq!(net.ledger.prompt_part_awaited(&RH, 0, &part(0).part_hash), Some(false));
+            assert_eq!(net.ledger.prompt_part_awaited(&RH, 1, &[9; 32]), Some(false));
+            assert_eq!(net.ledger.prompt_part_awaited(&RH2, 0, &part(0).part_hash), None);
+            assert!(cohort(&net, &RH).is_empty());
+
+            // The first carrier of a part is kept.
+            net.prompt_parts = vec![PromptPartEvent { block: chain(0x60), ..part(0) }, part(1)];
+            net.fold(400, chain(3), &[], &[]);
+            net.prompt_parts.clear();
+            assert_eq!(net.ledger.prompt_part_blocks(&RH).unwrap()[0], Some(part(0).block));
+            net.fold(400 + SERVICE_DRAW_DELAY_DAA - 1, chain(4), &[], &[]);
+            assert!(cohort(&net, &RH).is_empty(), "the draw waits from the last part");
+            net.fold(400 + SERVICE_DRAW_DELAY_DAA, chain(5), &[], &[]);
+            assert_eq!(cohort(&net, &RH).len(), SERVICE_DRAW_MINERS);
+        }
+
+        #[test]
+        fn a_request_missing_a_part_is_dropped_without_a_strike() {
+            let mut net = split_net(2);
+            net.prompt_parts = vec![part(0)];
+            net.fold(101, chain(2), &[], &[]);
+            net.prompt_parts.clear();
+            net.fold(100 + PROMPT_PARTS_WINDOW_DAA, chain(3), &[], &[]);
+            assert_eq!(net.ledger.pending_len(), 1);
+            let out = net.fold(101 + PROMPT_PARTS_WINDOW_DAA, chain(4), &[], &[]);
+            assert_eq!(net.ledger.pending_len(), 0);
+            assert!(out.misses.is_empty() && out.rewards.is_empty());
+        }
+
+        #[test]
+        fn a_request_sent_in_parts_resumes_from_a_snapshot() {
+            let mut net = split_net(2);
+            let mut other = draw_net(10);
+            other.split_prompts = net.split_prompts.clone();
+            let reserve = Some(crate::coinbase::TierReserve { reserve: 1, ask_average: 1 });
+            for (step, accepted) in [vec![], vec![part(1)], vec![part(0)], vec![], vec![]].into_iter().enumerate() {
+                let snap = ServiceLedgerSnapshot { tier_reserve: reserve, ..net.ledger.snapshot() };
+                let bytes = snap.to_bytes();
+                assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS);
+                assert_eq!(ServiceLedgerSnapshot::from_bytes(&bytes).unwrap(), snap);
+                assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+                other.ledger.restore_snapshot(&snap);
+                let daa = 110 + 20 * step as u64;
+                net.prompt_parts = accepted.clone();
+                other.prompt_parts = accepted;
+                net.fold(daa, chain(2 + step as u8), &[], &[]);
+                other.fold(daa, chain(2 + step as u8), &[], &[]);
+                assert_eq!(net.ledger.pending, other.ledger.pending);
+            }
+            assert_eq!(cohort(&net, &RH).len(), SERVICE_DRAW_MINERS);
+        }
+
+        /// One producer at H19 from `gate`.
+        fn tier_net(gate: u64) -> Net {
+            let mut net = draw_net(1);
+            net.own_shape = true;
+            net.prompt_len = Some(1_000);
+            net.ledger.set_h18_activation(0);
+            net.ledger.set_h19_activation(gate);
+            net
+        }
+
+        /// Asks `rh` on `tier` at `at`; folds until the request is judged. The misses, and the daa
+        /// of the judgement.
+        fn tier_miss(net: &mut Net, at: u64, rh: [u8; 32], tier: u8) -> (Vec<ServiceMiss>, u64) {
+            net.tier = tier;
+            net.reward = 1_000_000;
+            net.fold(at, chain(1), &[(rh, 256)], &[]);
+            for daa in at + 1..at + 400_000 {
+                let out = net.fold(daa, chain((daa % 200) as u8 + 2), &[], &[]);
+                if !out.misses.is_empty() || net.ledger.pending_len() == 0 {
+                    return (out.misses, daa);
+                }
+            }
+            panic!("never judged");
+        }
+
+        /// Asks `rh` on `tier` at `at`; the producer answers once drawn.
+        fn tier_serve(net: &mut Net, at: u64, rh: [u8; 32], tier: u8) -> FoldOutcome {
+            net.tier = tier;
+            net.reward = 1_000_000;
+            net.fold(at, chain(1), &[(rh, 256)], &[]);
+            net.fold(at + 1, chain(2), &[], &[]);
+            net.fold(at + 11, chain(3), &[], &[]);
+            assert_eq!(cohort(net, &rh), vec![id(1)]);
+            net.fold(at + 12, chain(4), &[], &[(rh, id(1), None)])
+        }
+
+        #[test]
+        fn strikes_are_kept_per_tier_from_the_gate() {
+            let a = id(1);
+            let (k0, k3) = (strike_key(&a, 0), strike_key(&a, 3));
+            assert!(k0 != k3 && k0 != a && k3 != a);
+            // the vector the miner and the explorer pin too
+            assert_eq!(strike_key(&Hash::from_bytes([1u8; 32]), 3).to_string(), "1797eaf32ff9d286377bd555d415438beb94b93f114cb1251d160f1e07dbf71f");
+            let mut net = tier_net(0);
+            let (misses, at) = tier_miss(&mut net, 100, [1u8; 32], 3);
+            assert_eq!((misses[0].miner, misses[0].strike_id, misses[0].consecutive_misses), (a, k3, 1));
+            assert_eq!(net.ledger.strike_entries(), vec![(k3, 1, at)]);
+
+            // a response on another tier leaves the streak of tier 3 alone
+            let far = at + 4 * SERVICE_LEDGER_HORIZON_DAA;
+            assert!(tier_serve(&mut net, far, [2u8; 32], 0).resets.is_empty());
+            assert_eq!(net.ledger.consecutive_misses(&k3), 1);
+
+            // a response on tier 3 resets it
+            let far = far + 4 * SERVICE_LEDGER_HORIZON_DAA;
+            assert_eq!(tier_serve(&mut net, far, [3u8; 32], 3).resets.iter().map(|r| r.0).collect::<Vec<_>>(), vec![k3]);
+            assert!(net.ledger.strike_entries().is_empty());
+        }
+
+        #[test]
+        fn a_miss_on_another_tier_strikes_inside_the_interval() {
+            let a = id(1);
+            let mut net = tier_net(0);
+            let (first, at3) = tier_miss(&mut net, 100, [1u8; 32], 3);
+            let (second, at0) = tier_miss(&mut net, at3 + 1, [2u8; 32], 0);
+            assert!(at0 < at3 + SERVICE_STRIKE_INTERVAL_DAA);
+            assert_eq!((first[0].strike_id, first[0].consecutive_misses), (strike_key(&a, 3), 1));
+            assert_eq!((second[0].strike_id, second[0].consecutive_misses), (strike_key(&a, 0), 1));
+            // the same tier stays covered by its own interval
+            let (third, again) = tier_miss(&mut net, at0 + 1, [3u8; 32], 0);
+            assert!(again < at0 + SERVICE_STRIKE_INTERVAL_DAA && third.is_empty(), "{at0} {again} {third:?}");
+            assert_eq!(net.ledger.consecutive_misses(&strike_key(&a, 0)), 1);
+        }
+
+        #[test]
+        fn a_streak_from_before_the_gate_does_not_carry_over() {
+            let a = id(1);
+            let mut net = tier_net(u64::MAX);
+            let (misses, at) = tier_miss(&mut net, 100, [1u8; 32], 3);
+            assert_eq!((misses[0].strike_id, misses[0].consecutive_misses), (a, 1));
+            let gate = at + 4 * SERVICE_LEDGER_HORIZON_DAA;
+            net.ledger.set_h19_activation(gate);
+            let (misses, _) = tier_miss(&mut net, gate + 100, [2u8; 32], 3);
+            assert_eq!((misses[0].strike_id, misses[0].consecutive_misses), (strike_key(&a, 3), 1));
+        }
+
+        /// A net at H19 whose request of DAA 100 seals 1 000 bytes and announces `tokens`.
+        fn sized_net(miners: u8, tokens: u32) -> Net {
+            let mut net = draw_net(miners);
+            net.own_shape = true;
+            net.prompt_len = Some(1_000);
+            net.prompt_tokens = if tokens > 0 { vec![(RH, tokens)] } else { Vec::new() };
+            net.reward = 1_000_000;
+            net.ledger.set_h18_activation(0);
+            net.ledger.set_h19_activation(0);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net
+        }
+
+        #[test]
+        fn the_window_follows_the_announced_tokens() {
+            let overhead = crate::config::params::CONTEXT_OVERHEAD_TOKENS;
+            let floor = crate::config::params::context_floor(0, Lineup::H19).unwrap();
+            for (tokens, counted) in [(0, 10_000), (2_000, 2_000 + overhead), (50_000, 50_000 + overhead), (u32::MAX, floor - 256)] {
+                let mut net = sized_net(2, tokens);
+                net.fold(101, chain(2), &[], &[]);
+                assert_eq!(net.window_end(&RH), 101 + service_window_daa_v3(0, counted, 256, Lineup::H19), "{tokens}");
+                let req = net.ledger.pending.get(&RH).unwrap();
+                assert_eq!(req.may_exceed_context(Lineup::H19), tokens > floor - 256 - overhead);
+            }
+        }
+
+        #[test]
+        fn an_answer_reads_no_more_than_the_announced_tokens() {
+            let overhead = crate::config::params::CONTEXT_OVERHEAD_TOKENS;
+            let shape = |n_prompt| TraceShape { n_prompt, n_pos: n_prompt + 5, answer_len: 10 };
+            let ok = |net: &Net, n, lineup| trace_shape_ok(net.ledger.pending.get(&RH).unwrap(), &shape(n), None, lineup);
+            // 1 000 sealed bytes take 62 positions at least, unless fewer tokens are announced.
+            let (plain, short, long) = (sized_net(2, 0), sized_net(2, 20), sized_net(2, 5_000));
+            assert!(ok(&plain, 62, Lineup::H19) && !ok(&plain, 61, Lineup::H19));
+            assert!(ok(&short, 20, Lineup::H19) && !ok(&short, 19, Lineup::H19));
+            assert!(ok(&long, 5_000 + overhead, Lineup::H19) && !ok(&long, 5_001 + overhead, Lineup::H19));
+            assert!(ok(&plain, 262_139, Lineup::H19) && !ok(&plain, 262_140, Lineup::H19));
+            assert!(ok(&plain, 131_067, Lineup::H18) && !ok(&plain, 131_068, Lineup::H18));
+        }
+
+        #[test]
+        fn an_announced_size_resumes_from_a_snapshot() {
+            let net = sized_net(2, 2_000);
+            let reserve = Some(crate::coinbase::TierReserve { reserve: 1, ask_average: 1 });
+            let snap = ServiceLedgerSnapshot { tier_reserve: reserve, ..net.ledger.snapshot() };
+            let bytes = snap.to_bytes();
+            assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS);
+            assert_eq!(ServiceLedgerSnapshot::from_bytes(&bytes).unwrap(), snap);
+            assert_eq!(snap.pending.get(&RH).unwrap().prompt_tokens, 2_000);
+            assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        }
+
+        /// Longest prompt and answer of `tier` at H19; a decision generates nothing.
+        fn longest(tier: u8) -> (u32, u32) {
+            use crate::config::params::{POM_TIERS_H19, context_floor, is_decision_model};
+            let decision = is_decision_model(&POM_TIERS_H19[tier as usize].model_id, Lineup::H19);
+            let g = if decision { 0 } else { max_tokens_cap(tier, Lineup::H19) };
+            (context_floor(tier, Lineup::H19).unwrap() - g, g)
+        }
+
+        /// The whole audit of the longest answer of every tier fits the span, as the deadlines count it.
+        #[test]
+        fn the_longest_audit_fits_the_span() {
+            for tier in 0..crate::config::params::H19_TIER_COUNT as u8 {
+                let (p, g) = longest(tier);
+                let first = TRACE_SEED_DELAY_DAA + first_opening_window_daa(tier, g, g, true, Lineup::H19) + attn_first_prompt_daa(p);
+                let phase = TRACE_SEED_DELAY_DAA + attn_phase_window_daa(tier, g, p, p + g, Lineup::H19);
+                let whole = first + ATTN_PHASES_RESERVED * phase;
+                assert!(whole + 2 * ATTN_PHASE_BASE_DAA < AUDIT_SPAN_DAA, "tier {tier}: {whole}");
+            }
+        }
+
+        #[test]
+        fn from_h19_an_audit_follows_the_tokens_generated() {
+            let (h18, h19) = (Lineup::H18, Lineup::H19);
+            assert_eq!(first_opening_window_daa(2, 4_096, 100, true, h18), service_window_daa_at(2, 4_096, true));
+            assert_eq!(first_opening_window_daa(2, 4_096, 100, true, h19), 3_000 + 3 * 85);
+            assert_eq!(first_opening_window_daa(2, 50, 100, true, h19), 3_000 + 3 * 43);
+            assert_eq!(attn_phase_window_daa(2, 4_096, 1_000, 1_100, h19), 3_000 + 100 + 2 * 85);
+            assert_eq!(service_work_daa(5, 0, u32::MAX, h19), 2_868);
+            assert_eq!(service_work_daa(5, 0, u32::MAX, h18), 1_434);
+        }
+
+        #[test]
+        fn the_answer_cap_is_the_same_on_every_tier() {
+            use crate::config::params::{DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID};
+            for model in [INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, [0xEE; 32]] {
+                assert_eq!(model_max_tokens_cap(&model, Lineup::H19), 4_096);
+                assert_eq!(model_max_tokens_cap(&model, Lineup::H18), 4_096);
+            }
+        }
+
+        #[test]
+        fn from_h19_a_compressed_answer_fits_its_trace() {
+            for (h19, kept) in [(true, true), (false, false)] {
+                let mut net = sized_net(2, 2_000);
+                net.ledger.set_h19_activation(if h19 { 0 } else { u64::MAX });
+                net.fold(101, chain(2), &[], &[]);
+                let ev = |answer_len| {
+                    let n = net.ledger.early_shapes.len();
+                    let event = TraceResponseEvent {
+                        response_txid: [n as u8; 32],
+                        request_hash: RH,
+                        responder: id(1),
+                        escrow_pubkey: [0; 32],
+                        trace_root: [1; 32],
+                        n_prompt: 100,
+                        n_pos: 300,
+                        answer_len,
+                        stage: 1,
+                        tokens: true,
+                        tokens_root: None,
+                    };
+                    let unsized_len = if net.ledger.lineup_at(100) == Lineup::H19 { 0 } else { u32::MAX };
+                    let len = keryx_verifiable_inference::answer::text_len(event.answer_len, 200).unwrap_or(unsized_len);
+                    let shape = TraceShape { n_prompt: 100, n_pos: 300, answer_len: len };
+                    trace_shape_ok(net.ledger.pending.get(&RH).unwrap(), &shape, None, Lineup::H19)
+                };
+                assert_eq!(ev(500), kept, "200 tokens in 500 bytes");
+                assert!(ev(1_608), "uncompressed");
+                assert!(!ev(20_000), "far more text than its tokens");
+            }
+        }
+
+        #[test]
+        fn a_miner_whose_audits_leave_no_room_is_not_drawn() {
+            let mut net = sized_net(4, 0);
+            let room = 110 + AUDIT_SPAN_DAA;
+            for m in 1..=2 {
+                open_audit(&mut net, m, id(m), room);
+                net.ledger.trace_audits.get_mut(&[m; 32]).unwrap().chain_start = room;
+            }
+            open_audit(&mut net, 3, id(3), 10_000);
+            net.ledger.trace_audits.get_mut(&[3; 32]).unwrap().chain_start = 10_000;
+            net.fold(101, chain(2), &[], &[]);
+            net.fold(110, chain(3), &[], &[]);
+            assert_eq!(cohort(&net, &RH), vec![id(3), id(4)]);
+        }
+
+        #[test]
+        fn a_request_waits_while_every_miner_is_audit_bound() {
+            let mut net = sized_net(2, 0);
+            for m in 1..=2 {
+                open_audit(&mut net, m, id(m), 100 + AUDIT_SPAN_DAA);
+                net.ledger.trace_audits.get_mut(&[m; 32]).unwrap().chain_start = 100 + AUDIT_SPAN_DAA;
+            }
+            net.fold(101, chain(2), &[], &[]);
+            net.fold(200, chain(3), &[], &[]);
+            assert!(cohort(&net, &RH).is_empty() && net.ledger.pending_len() == 1);
+            net.ledger.trace_audits.clear();
+            net.fold(201, chain(4), &[], &[]);
+            assert_eq!(cohort(&net, &RH), net.cohort);
+        }
+
+        #[test]
+        fn the_answer_is_paid_and_the_silence_is_a_miss() {
+            let mut net = draw_net(2);
+            net.prompt_len = Some(1_000);
+            net.ledger.set_h18_activation(0);
+            net.ledger.set_h19_activation(0);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            let end = net.window_end(&RH);
+            let mut paid = net.fold(102, chain(3), &[], &[(RH, id(1), Some((100, 300)))]).rewards;
+            let out = net.fold(end + 1, chain(4), &[], &[]);
+            assert_eq!(Net::struck(&out), vec![id(2)]);
+            paid.extend(out.rewards);
+            assert_eq!(paid.iter().map(|r| (r.winner, r.amount)).collect::<Vec<_>>(), vec![(id(1), REWARD)]);
+        }
+
+        #[test]
+        fn a_small_cohort_is_drawn_whole_at_once() {
+            let mut net = draw_net(SERVICE_DRAW_MINERS as u8);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            assert_eq!(cohort(&net, &RH), net.cohort);
+            let end = net.window_end(&RH);
+            assert_eq!(Net::struck(&net.fold(end + 1, chain(3), &[], &[])), net.cohort);
+            net.fold(end + 2, chain(4), &[], &[]);
+            assert_eq!(net.ledger.pending_len(), 0, "nobody is left to draw");
+        }
+
+        #[test]
+        fn a_silent_round_is_relayed_to_other_miners_three_times_at_most() {
+            let mut net = draw_net(20);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            let mut daa = 110;
+            let mut seen: Vec<Hash> = Vec::new();
+            for round in 1..=SERVICE_DRAW_ROUNDS {
+                net.fold(daa, chain(daa as u8), &[], &[]);
+                let drawn = cohort(&net, &RH);
+                assert_eq!(drawn.len(), SERVICE_DRAW_MINERS);
+                assert!(drawn.iter().all(|m| !seen.contains(m)));
+                seen.extend(drawn.iter().copied());
+                assert_eq!(net.ledger.pending.get(&RH).unwrap().service_draw.as_ref().unwrap().round, round);
+                let end = net.window_end(&RH);
+                let out = net.fold(end + 1, chain(3), &[], &[]);
+                assert_eq!(Net::struck(&out), drawn);
+                assert!(out.rewards.is_empty());
+                daa = end + 2;
+            }
+            assert_eq!(net.ledger.pending_len(), 0);
+            assert!(daa < 100 + SERVICE_LEDGER_HORIZON_DAA);
+        }
+
+        #[test]
+        fn a_relayed_request_pays_the_miner_that_answers_it() {
+            let mut net = draw_net(20);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            net.fold(110, chain(3), &[], &[]);
+            let end = net.window_end(&RH);
+            net.fold(end + 1, chain(4), &[], &[]);
+            net.fold(end + 2, chain(5), &[], &[]);
+            let drawn = cohort(&net, &RH);
+            net.fold(end + 3, chain(6), &[], &[(RH, drawn[1], None)]);
+            let end = net.window_end(&RH);
+            let out = net.fold(end + 1, chain(7), &[], &[]);
+            assert_eq!(out.rewards.iter().map(|r| (r.winner, r.amount)).collect::<Vec<_>>(), vec![(drawn[1], REWARD)]);
+            assert_eq!(Net::struck(&out), vec![drawn[0], drawn[2]]);
+            assert_eq!(net.ledger.pending_len(), 0);
+        }
+
+        #[test]
+        fn a_relay_the_horizon_would_cut_is_not_asked() {
+            let mut net = draw_net(20);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            net.fold(110, chain(3), &[], &[]);
+            let late = 100 + SERVICE_LEDGER_HORIZON_DAA - 5;
+            assert_eq!(net.fold(late, chain(4), &[], &[]).misses.len(), SERVICE_DRAW_MINERS);
+            assert!(net.fold(late + 1, chain(5), &[], &[]).misses.is_empty());
+            assert_eq!(net.ledger.pending_len(), 0);
+        }
+
+        #[test]
+        fn a_miner_owing_two_answers_is_drawn_last() {
+            let mut net = draw_net(5);
+            let request = |i: u8| [i; 32];
+            for i in 1..=4u8 {
+                net.fold(100 + i as u64, chain(i), &[(request(i), 256)], &[]);
+            }
+            for daa in 105..=114 {
+                net.fold(daa, chain(daa as u8), &[], &[]);
+            }
+            let mut owed: std::collections::BTreeMap<Hash, usize> = Default::default();
+            for i in 1..=4u8 {
+                let drawn = cohort(&net, &request(i));
+                let free: Vec<Hash> =
+                    net.cohort.iter().filter(|m| owed.get(m).copied().unwrap_or(0) < SERVICE_DRAW_BUSY_REQUESTS).copied().collect();
+                let expected = free.len().min(SERVICE_DRAW_MINERS);
+                assert_eq!(drawn.iter().filter(|m| free.contains(m)).count(), expected, "request {i}");
+                drawn.iter().for_each(|m| *owed.entry(*m).or_default() += 1);
+            }
+        }
+
+        #[test]
+        fn a_private_request_is_drawn_among_its_recipients() {
+            let mut net = draw_net(12);
+            net.recipients = (1..=10).map(id).collect();
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            net.cohort = (3..=14).map(id).collect();
+            net.fold(110, chain(3), &[], &[]);
+            let drawn = cohort(&net, &RH);
+            assert_eq!(drawn.len(), SERVICE_DRAW_MINERS);
+            assert!(drawn.iter().all(|m| (3..=10).map(id).any(|r| r == *m)), "sealed to it and still eligible");
+
+            let mut net = draw_net(12);
+            net.recipients = (1..=8).map(id).collect();
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            assert!(net.fold(101, chain(2), &[], &[]).misses.is_empty());
+            assert_eq!(net.ledger.pending_len(), 0, "more members left out than the tolerance");
+        }
+
+        #[test]
+        fn a_miner_learns_whether_it_is_drawn() {
+            let keys: Vec<[u8; 32]> = (1..=8u8).map(|i| [0x40 + i; 32]).collect();
+            let mut net = draw_net(0);
+            net.cohort = keys.iter().map(escrow_miner_key).collect();
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            assert!(net.ledger.request_is_drawn(&RH));
+            for k in &keys {
+                assert_eq!(net.ledger.request_await_status(&RH, k), Some(RequestAwait::Undrawn));
+                assert!(!net.ledger.response_admissible(&RH, k), "not before the draw");
+            }
+            net.fold(101, chain(2), &[], &[]);
+            net.fold(110, chain(3), &[], &[]);
+            let drawn = cohort(&net, &RH);
+            let window_end_daa = net.window_end(&RH);
+            let is_drawn = |k: &[u8; 32]| drawn.contains(&escrow_miner_key(k));
+            for k in &keys {
+                let expected = if is_drawn(k) { RequestAwait::Awaited { window_end_daa } } else { RequestAwait::Undrawn };
+                assert_eq!(net.ledger.request_await_status(&RH, k), Some(expected));
+                assert_eq!(net.ledger.response_admissible(&RH, k), is_drawn(k));
+            }
+            net.fold(111, chain(4), &[], &[(RH, drawn[0], None)]);
+            for k in &keys {
+                let waits = is_drawn(k) && escrow_miner_key(k) != drawn[0];
+                let expected = if waits { RequestAwait::Awaited { window_end_daa } } else { RequestAwait::Closed };
+                assert_eq!(net.ledger.request_await_status(&RH, k), Some(expected));
+            }
+        }
+
+        #[test]
+        fn a_request_from_before_the_draw_rule_keeps_its_whole_cohort() {
+            let mut net = draw_net(10);
+            net.service_draw = None;
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.service_draw = Some(1);
+            net.fold(101, chain(2), &[], &[]);
+            assert_eq!(cohort(&net, &RH), net.cohort);
+            assert!(net.ledger.snapshot().to_bytes()[0] < SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW);
+            let end = net.window_end(&RH);
+            assert_eq!(Net::struck(&net.fold(end + 1, chain(3), &[], &[])), net.cohort);
+            assert_eq!(net.ledger.pending_len(), 0, "never relayed");
+        }
+
+        #[test]
+        fn a_service_draw_resumes_from_a_snapshot_at_every_step() {
+            let reserve = Some(crate::coinbase::TierReserve { reserve: 1, ask_average: 1 });
+            let mut net = draw_net(20);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            let mut other = draw_net(20);
+            let mut daa = 100;
+            for step in 0..24u8 {
+                let snap = ServiceLedgerSnapshot { tier_reserve: reserve, ..net.ledger.snapshot() };
+                let bytes = snap.to_bytes();
+                let parsed = ServiceLedgerSnapshot::from_bytes(&bytes).unwrap();
+                assert_eq!(parsed, snap);
+                if net.ledger.pending_len() > 0 {
+                    assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW);
+                    assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+                    let mut older = bytes.clone();
+                    older[0] = SNAPSHOT_ENCODING_VERSION_SEL_PARTS;
+                    assert!(ServiceLedgerSnapshot::from_bytes(&older).is_err());
+                }
+                other.ledger.restore_snapshot(&parsed);
+                daa = net.ledger.pending.get(&RH).and_then(|r| r.audit.as_ref()).map_or(daa + 4, |a| a.window_end_daa + 1);
+                let (a, b) = (net.fold(daa, chain(step), &[], &[]), other.fold(daa, chain(step), &[], &[]));
+                assert_eq!(Net::struck(&a), Net::struck(&b));
+                assert_eq!(net.ledger.pending, other.ledger.pending);
+            }
+            assert_eq!(net.ledger.pending_len(), 0);
+        }
+
+        #[test]
+        fn a_warmup_fold_draws_the_same_miners() {
+            let (mut live, mut warm) = (draw_net(20), draw_net(20));
+            let mut daa = 100;
+            for step in 0..24u8 {
+                let requests: &[([u8; 32], u32)] = if step == 0 { &[(RH, 256)] } else { &[] };
+                live.fold(daa, chain(step), requests, &[]);
+                warm.fold_with(daa, chain(step), requests, &[], true);
+                assert_eq!(live.ledger.pending, warm.ledger.pending);
+                daa = live.ledger.pending.get(&RH).and_then(|r| r.audit.as_ref()).map_or(daa + 4, |a| a.window_end_daa + 1);
+            }
+            assert_eq!(live.ledger.pending_len(), 0);
         }
 
         /// The same traced response accepted twice by one chain block, as an input-less
@@ -7234,13 +8718,13 @@ mod tests {
             let mut net = Net::new(false, false, vec![a]);
             assert_eq!(net.ledger.request_await_status(&RH, &pk), None);
             net.fold(100, chain(0), &[(RH, 256)], &[]);
-            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(Some(0)));
+            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(RequestAwait::Awaited { window_end_daa: 0 }));
             net.fold(101, chain(0), &[], &[]);
             let end = net.window_end(&RH);
-            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(Some(end)));
-            assert_eq!(net.ledger.request_await_status(&RH, &[0x5Cu8; 32]), Some(None));
+            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(RequestAwait::Awaited { window_end_daa: end }));
+            assert_eq!(net.ledger.request_await_status(&RH, &[0x5Cu8; 32]), Some(RequestAwait::Closed));
             net.fold(102, chain(0), &[], &[(RH, a, None)]);
-            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(None));
+            assert_eq!(net.ledger.request_await_status(&RH, &pk), Some(RequestAwait::Closed));
         }
 
         #[test]
@@ -7264,6 +8748,18 @@ mod tests {
             assert_eq!(service_window_daa_v3(4, 5_000, 2_048, Lineup::H14), 150 + 100 + 717);
             assert_eq!(reward_draw_window_daa(4, 5_000, 2_048, Lineup::H14), 484);
             assert_eq!(service_work_daa(1, 0, 4_096, Lineup::H14), service_work_daa(1, 0, 10_000, Lineup::H14));
+            assert_eq!(service_work_daa(2, 5_000, 2_048, Lineup::H19), 250 + 1_741);
+            assert_eq!(service_work_daa(2, 5_000, 2_048, Lineup::H18), 100 + 1_741);
+            assert_eq!(super::super::prompt_tokens_bound(3, 500, Lineup::H18), 500);
+            assert_eq!(super::super::prompt_tokens_bound(3, 500, Lineup::H19), 5_000);
+            assert_eq!(super::super::prompt_tokens_bound(3, 66_000, Lineup::H19), 65_536);
+            assert_eq!(super::super::prompt_tokens_bound(3, 0, Lineup::H19), 0);
+            // Three rounds at full context and budget fit the ledger horizon.
+            for tier in 0..crate::config::params::H19_TIER_COUNT as u8 {
+                let (p, g) = longest(tier);
+                let rounds = 3 * (service_window_daa_v3(tier, p, g, Lineup::H19) + SERVICE_DRAW_DELAY_DAA);
+                assert!(PROMPT_PARTS_WINDOW_DAA + rounds < SERVICE_LEDGER_HORIZON_DAA, "tier {tier}");
+            }
         }
 
         #[test]
@@ -7589,7 +9085,7 @@ mod tests {
             net.fold(100, chain(0), &[(RH, 256)], &[]);
             net.fold(101, chain(0), &[], &[]);
             net.fold(102, chain(0), &[], &[(RH, a, Some((10, 100_000))), (RH, b, Some((10, 110)))]);
-            assert_eq!(net.ledger.pending.get(&RH).unwrap().reference_shape(), (10, 256));
+            assert_eq!(net.ledger.pending.get(&RH).unwrap().reference_shape(Lineup::H14), (10, 256));
         }
 
         /// One member with a strike, audit rule on: `(answer with the request, answer later)`.

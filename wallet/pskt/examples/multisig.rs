@@ -1,3 +1,4 @@
+#![allow(clippy::arithmetic_side_effects)]
 use keryx_consensus_core::config::params::TESTNET_PARAMS;
 use keryx_consensus_core::{
     hashing::sighash::{SigHashReusedValuesUnsync, calc_schnorr_signature_hash},
@@ -28,6 +29,7 @@ fn main() {
             block_daa_score: 36151168,
             effective_daa: 36151168,
             is_coinbase: false,
+            covenant_id: Default::default(),
         })
         .previous_outpoint(TransactionOutpoint {
             transaction_id: TransactionId::from_str("63020db736215f8b1105a9281f7bcbb6473d965ecc45bb2fb5da59bd35e6ff84").unwrap(),

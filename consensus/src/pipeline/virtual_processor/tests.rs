@@ -13,7 +13,11 @@ use keryx_consensus_core::{
     blockhash,
     blockstatus::BlockStatus,
     coinbase::MinerData,
-    config::{ConfigBuilder, params::MAINNET_PARAMS},
+    config::{
+        ConfigBuilder,
+        params::{ForkActivation, MAINNET_PARAMS},
+    },
+    constants::{BLOCK_VERSION, TOCCATA_BLOCK_VERSION},
     subnets::SUBNETWORK_ID_AI_RESPONSE,
     tx::{ScriptPublicKey, ScriptVec, Transaction},
 };
@@ -195,6 +199,41 @@ async fn template_mining_sanity_test() {
             .assert_virtual_parents_subset()
             .assert_valid_utxo_tip();
     }
+}
+
+#[tokio::test]
+async fn block_template_version_changes_to_v2_upon_activation() {
+    let activation = MAINNET_PARAMS.genesis.daa_score + 10;
+    let config = ConfigBuilder::new(MAINNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| p.toccata_activation = ForkActivation::new(activation))
+        .build();
+    let consensus = TestConsensus::new(&config);
+    let join_handles = consensus.init();
+    let miner_data = new_miner_data();
+
+    let mut saw_pre_activation_template = false;
+    loop {
+        let template = consensus
+            .build_block_template(
+                miner_data.clone(),
+                Box::new(OnetimeTxSelector::new(Default::default())),
+                TemplateBuildMode::Standard,
+            )
+            .unwrap();
+        if template.block.header.daa_score >= activation {
+            assert!(saw_pre_activation_template);
+            assert_eq!(template.block.header.version, TOCCATA_BLOCK_VERSION);
+            break;
+        }
+
+        saw_pre_activation_template = true;
+        assert_eq!(template.block.header.version, BLOCK_VERSION);
+        let status = consensus.validate_and_insert_block(template.block.to_immutable()).virtual_state_task.await.unwrap();
+        assert!(status.has_block_body());
+    }
+
+    consensus.shutdown(join_handles);
 }
 
 #[tokio::test]
@@ -715,10 +754,10 @@ async fn burned_escrow_outpoint_spend_is_rejected() {
     // accepted. A node holding the row while replaying below it (fresh sync / restart catch-up)
     // must reach the same verdict.
     let finality = vp.finality_depth;
-    let at_edge = vp.validate_transaction_in_utxo_context(&tx, &UtxoCollection::default(), finality, TxValidationFlags::Full);
+    let at_edge = vp.validate_transaction_in_utxo_context(&tx, &UtxoCollection::default(), finality, finality, TxValidationFlags::Full, Default::default());
     assert!(matches!(at_edge, Err(TxRuleError::MissingTxOutpoints)), "burn must not bind at the flush edge");
 
-    let res = vp.validate_transaction_in_utxo_context(&tx, &UtxoCollection::default(), finality + 1, TxValidationFlags::Full);
+    let res = vp.validate_transaction_in_utxo_context(&tx, &UtxoCollection::default(), finality + 1, finality + 1, TxValidationFlags::Full, Default::default());
     assert!(matches!(res, Err(TxRuleError::SpendOfBurnedEscrow(_))));
 
     // An untouched outpoint still fails only on the missing entry, proving the set is selective.
@@ -732,7 +771,7 @@ async fn burned_escrow_outpoint_spend_is_rejected() {
         0,
         vec![],
     );
-    let res2 = vp.validate_transaction_in_utxo_context(&tx2, &UtxoCollection::default(), 1, TxValidationFlags::Full);
+    let res2 = vp.validate_transaction_in_utxo_context(&tx2, &UtxoCollection::default(), 1, 1, TxValidationFlags::Full, Default::default());
     assert!(matches!(res2, Err(TxRuleError::MissingTxOutpoints)));
 
     tc.shutdown(handles);
@@ -810,6 +849,11 @@ async fn service_cohort_from_recent_tier_producers() {
     assert!(vp.service_eligible_miners(seed, 4).is_empty());
 
 
+    {
+        let (own_pp, sc) = vp.retained_pruning_point_and_chain();
+        assert_eq!(vp.service_weighted_miners_in(&*sc, seed, 0, 100, own_pp), vec![(id1, e1, 2)], "b1 and b4");
+    }
+
     // A 1-DAA window covers b5 alone, whose only merged blue is b4 (m1, tier 0).
     assert_eq!(vp.service_eligible_miners_windowed(seed, 0, 1), vec![(id1, e1)]);
     assert!(vp.service_eligible_miners_windowed(seed, 1, 1).is_empty());
@@ -823,6 +867,353 @@ async fn service_cohort_from_recent_tier_producers() {
     let claims = vp.service_vault_claims(&id1);
     assert_eq!(claims.len(), 2);
     assert!(claims.iter().all(|c| c.value > 0));
+
+    tc.shutdown(handles);
+}
+
+/// Parameters with every request rule of H19 active, the chain starting at `daa_score`.
+fn h19_params_at(daa_score: u64) -> keryx_consensus_core::config::params::Params {
+    let mut params = MAINNET_PARAMS;
+    params.genesis.daa_score = daa_score;
+    params.model_cap_enforcement_activation = ForkActivation::always();
+    params.pom_v3_activation = ForkActivation::always();
+    params.reward_routing_activation = ForkActivation::always();
+    params.private_inference_activation = ForkActivation::always();
+    params.h18_activation = ForkActivation::always();
+    params.h19_activation = ForkActivation::always();
+    params.blockrate.coinbase_maturity = 1;
+    params
+}
+
+/// The KRX rate published on chain prices the requests of the next hours, per chain branch; only
+/// the publications of its address count.
+#[tokio::test]
+async fn a_published_krx_rate_prices_the_requests() {
+    use super::utxo_validation::RequestPrice;
+    use crate::model::stores::krx_rates::KrxRatesStoreReader;
+    use keryx_addresses::{Address, Prefix, Version};
+    use keryx_consensus_core::api::args::TransactionValidationArgs;
+    use keryx_consensus_core::config::params::KRX_RATE_INITIAL;
+    use keryx_consensus_core::krx_rate::{RATE_HOUR_DAA, encode_publication};
+    use keryx_consensus_core::subnets::SUBNETWORK_ID_KRX_RATE;
+    use keryx_consensus_core::tx::{MutableTransaction, TransactionInput, TransactionOutpoint, TransactionOutput};
+
+    const HOUR: u64 = 199;
+    const RATE: u64 = KRX_RATE_INITIAL / 2;
+    let pair = |secret: u8| secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &[secret; 32]).unwrap();
+    let spk = |secret: u8| keryx_txscript::pay_to_address_script(&Address::new(Prefix::Mainnet, Version::PubKey, &pair(secret).x_only_public_key().0.serialize()));
+    let mut params = h19_params_at(HOUR * RATE_HOUR_DAA + 5);
+    params.krx_rate_key = Hash::from_bytes(pair(1).x_only_public_key().0.serialize());
+    let config = ConfigBuilder::new(params).skip_proof_of_work().build();
+    let tc = TestConsensus::new(&config);
+    let handles = tc.init();
+    let vp = tc.virtual_processor().clone();
+
+    let mine = async |hash: u64, parent: Hash, secret: u8, txs: Vec<Transaction>| {
+        let miner = MinerData::new(spk(secret), keryx_inference::gen_opoi_extra_data(0));
+        let block = tc.build_utxo_valid_block_with_parents(hash.into(), vec![parent], miner, txs);
+        assert_eq!(tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap(), BlockStatus::StatusUTXOValid);
+        Hash::from(hash)
+    };
+    let mut tip = config.genesis.hash;
+    for n in 1..=8u64 {
+        tip = mine(n, tip, 1 + (n % 2) as u8, vec![]).await;
+    }
+    let utxos = tc.get_virtual_utxos(None, 1_000, false);
+    let publish = |secret: u8, rate: u64| {
+        let (outpoint, entry): &(TransactionOutpoint, _) = utxos.iter().find(|(_, e)| e.script_public_key == spk(secret)).expect("mined coins");
+        let outputs = vec![TransactionOutput::new(entry.amount - 1_000_000, spk(secret))];
+        let tx = Transaction::new(TX_VERSION, vec![TransactionInput::new(*outpoint, vec![], 0, 1)], outputs, 0, SUBNETWORK_ID_KRX_RATE, 0, encode_publication(rate).to_vec());
+        let mtx = MutableTransaction::with_entries(tx, vec![entry.clone()]);
+        mtx.tx.set_storage_mass(tc.calculate_transaction_contextual_masses(&MutableTransaction::with_entries(std::sync::Arc::new(mtx.tx.clone()), vec![entry.clone()])).unwrap().storage_mass);
+        keryx_consensus_core::sign::sign(mtx, pair(secret)).tx
+    };
+    let admitted = |tx: &Transaction| tc.validate_mempool_transaction(&mut MutableTransaction::from_tx(tx.clone()), &TransactionValidationArgs::new(None));
+    let (ours, theirs) = (publish(1, RATE), publish(2, 9 * KRX_RATE_INITIAL));
+    admitted(&ours).expect("the address publishes");
+    assert!(admitted(&theirs).unwrap_err().to_string().contains("without effect"));
+    assert!(admitted(&publish(1, 0)).unwrap_err().to_string().contains("without effect"), "out of bounds");
+
+    // A block carrying both is valid; the rate counts once a chain block accepts it.
+    let fork = tip;
+    let carrier = mine(10, fork, 1, vec![theirs, ours]).await;
+    assert!(vp.krx_rates_store.get(carrier).unwrap().hours().is_empty());
+    let accepting = mine(11, carrier, 1, vec![]).await;
+    assert_eq!(vp.krx_rates_store.get(accepting).unwrap().hours(), [(HOUR, RATE)]);
+    let later = mine(12, accepting, 1, vec![]).await;
+    assert_eq!(vp.krx_rates_store.get(later).unwrap().hours(), [(HOUR, RATE)]);
+    let price = |hour: u64, parent: Hash| vp.ai_request_price(hour * RATE_HOUR_DAA, parent);
+    let at = |rate: u64| RequestPrice::AtRate(rate);
+    assert_eq!([0, 1, 2, 500].map(|h| price(HOUR + h, later)), [at(KRX_RATE_INITIAL), at(KRX_RATE_INITIAL), at(RATE), at(RATE)]);
+
+    // Another branch of the same chain never saw it, even once it is the heavier one.
+    let mut side = fork;
+    for n in 20..=24u64 {
+        let miner = MinerData::new(spk(2), keryx_inference::gen_opoi_extra_data(0));
+        let block = tc.build_utxo_valid_block_with_parents(n.into(), vec![side], miner, vec![]);
+        tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap();
+        side = n.into();
+    }
+    assert_eq!(tc.get_sink(), side);
+    assert_eq!(price(HOUR + 2, side), at(KRX_RATE_INITIAL));
+    assert_eq!(price(HOUR + 2, later), at(RATE));
+    tc.shutdown(handles);
+}
+
+/// The snapshot of a pruning sample brings the KRX rates to a node that never saw the publications,
+/// and a snapshot without them is refused.
+#[tokio::test]
+async fn the_krx_rates_come_with_the_snapshot() {
+    use crate::model::stores::krx_rates::KrxRatesStoreReader;
+    use keryx_consensus_core::collateral::ServiceLedgerSnapshot;
+    use keryx_consensus_core::config::params::KRX_RATE_INITIAL;
+    use keryx_consensus_core::krx_rate::{KrxRates, RATE_HOUR_DAA};
+
+    use keryx_database::prelude::ConnBuilder;
+
+    const HOUR: u64 = 400;
+    let mut params = h19_params_at(HOUR * RATE_HOUR_DAA - 25);
+    params.blockrate.finality_depth = 10;
+    let config = ConfigBuilder::new(params).skip_proof_of_work().build();
+    let (db_lifetime, db) = keryx_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+    let (dummy_sender, _receiver) = async_channel::unbounded();
+    let tc = TestConsensus::with_db(db.clone(), &config, dummy_sender);
+    std::mem::forget(db_lifetime);
+    let handles = tc.init();
+    let vp = tc.virtual_processor().clone();
+    let block = |n: u64| Hash::from(9_000_000 + n);
+    let mut parent = config.genesis.hash;
+    let mut published = KrxRates::default();
+    (1..=30).rev().for_each(|back| { published.record((HOUR - back) * RATE_HOUR_DAA, KRX_RATE_INITIAL + back * 1_000); });
+    for n in 1..=45u64 {
+        assert_eq!(tc.add_utxo_valid_block_with_parents(block(n), vec![parent], vec![]).await.unwrap(), BlockStatus::StatusUTXOValid);
+        if n == 2 {
+            vp.krx_rates_store.set(block(n), published.clone()).unwrap();
+        }
+        parent = block(n);
+    }
+    let samples: Vec<Hash> = (3..=45u64).map(block).filter(|h| vp.is_pruning_sample_block(*h)).collect();
+    assert!(samples.len() >= 3);
+    for sample in samples {
+        let bytes = vp.service_ledger_snapshot_store.get(sample).unwrap().expect("a sample carries its snapshot");
+        let snapshot = ServiceLedgerSnapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(snapshot.krx_rates.as_ref(), Some(&published));
+        let daa = config.genesis.daa_score + 60;
+        let price = vp.ai_request_price(daa, sample);
+
+        // A node without the history: the rates of the sample are missing until the import.
+        let mut batch = rocksdb::WriteBatch::default();
+        vp.krx_rates_store.delete_batch(&mut batch, sample).unwrap();
+        db.write(batch).unwrap();
+        assert!(vp.krx_rates_store.get(sample).is_err());
+        let mut without = snapshot.clone();
+        without.krx_rates = None;
+        assert!(vp.install_service_ledger_snapshot(sample, without.to_bytes(), without).is_err());
+        assert!(vp.krx_rates_store.get(sample).is_err());
+        vp.install_service_ledger_snapshot(sample, bytes, snapshot).unwrap();
+        assert_eq!(vp.krx_rates_store.get(sample).unwrap(), published);
+        assert_eq!(vp.ai_request_price(daa, sample), price);
+    }
+    tc.shutdown(handles);
+}
+
+/// A request admitted at one price leaves the templates once the price rises past it.
+#[tokio::test]
+async fn a_template_drops_a_request_the_price_outran() {
+    use crate::model::stores::krx_rates::KrxRatesStoreReader;
+    use keryx_consensus_core::api::args::TransactionValidationArgs;
+    use keryx_consensus_core::config::params::{GEMMA_4_26B_A4B_SMALL_MODEL_ID, KRX_RATE_INITIAL, inference_price_h19};
+    use keryx_consensus_core::krx_rate::{KrxRates, RATE_HOUR_DAA};
+    use keryx_consensus_core::subnets::SUBNETWORK_ID_AI_REQUEST;
+    use keryx_consensus_core::tx::{MutableTransaction, TransactionInput, TransactionOutput};
+
+    const HOUR: u64 = 300;
+    let config = ConfigBuilder::new(h19_params_at(HOUR * RATE_HOUR_DAA)).skip_proof_of_work().build();
+    let tc = TestConsensus::new(&config);
+    let handles = tc.init();
+    let spk = ScriptPublicKey::new(0, ScriptVec::from_slice(&[0x51]));
+    let miner = MinerData::new(spk.clone(), keryx_inference::gen_opoi_extra_data(0));
+    let mut tip = config.genesis.hash;
+    for n in 1..=6u64 {
+        let block = tc.build_utxo_valid_block_with_parents(n.into(), vec![tip], miner.clone(), vec![]);
+        tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap();
+        tip = n.into();
+    }
+    let (outpoint, entry) = tc.get_virtual_utxos(None, 1_000, false).into_iter().find(|(_, e)| e.script_public_key == spk).unwrap();
+    let prompt = [b'p'; 1_000];
+    let (reward, fee) = inference_price_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, prompt.len(), 1_000, 256, KRX_RATE_INITIAL).unwrap();
+    let keys = [keryx_inference::escrow_pubkey_of(&[7; 32]).unwrap()];
+    let payload = keryx_inference::seal_request_h19(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 256, reward, fee, &prompt, 1_000, &keys).unwrap().0;
+    let vault = ScriptPublicKey::new(0, ScriptVec::from_slice(&keryx_inference::INFERENCE_VAULT_SCRIPT[..]));
+    let outputs = vec![TransactionOutput::new(entry.amount - reward - fee, spk.clone()), TransactionOutput::new(reward, vault)];
+    let tx = Transaction::new(TX_VERSION, vec![TransactionInput::new(outpoint, vec![], 0, 0)], outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.serialize());
+    let mut mtx = MutableTransaction::from_tx(tx);
+    tc.validate_mempool_transaction(&mut mtx, &TransactionValidationArgs::new(None)).unwrap();
+
+    let store = tc.virtual_processor().krx_rates_store.clone();
+    assert!(store.get(tip).unwrap().hours().is_empty());
+    // The same tip with the rates of the two days before: unchanged, then a KRX worth one part in 3.8M less.
+    for (rate, kept) in [(KRX_RATE_INITIAL, true), (KRX_RATE_INITIAL - 1, false)] {
+        let mut rates = KrxRates::default();
+        (1..=48).rev().for_each(|back| { rates.record((HOUR - back) * RATE_HOUR_DAA, rate); });
+        store.set(tip, rates).unwrap();
+        let selector = RejectAwareSelector { txs: Some(vec![mtx.tx.as_ref().clone()]), rejected: 0 };
+        let block = tc.build_block_template(miner.clone(), Box::new(selector), TemplateBuildMode::Infallible).unwrap().block;
+        assert_eq!(block.transactions.iter().any(|t| t.id() == mtx.tx.id()), kept, "rate {rate}");
+        assert_eq!(tc.validate_mempool_transaction(&mut MutableTransaction::from_tx(mtx.tx.as_ref().clone()), &TransactionValidationArgs::new(None)).is_ok(), kept);
+    }
+    tc.shutdown(handles);
+}
+
+/// From H19 an underpaid request is neither valid in a chain block nor accepted from a merged one.
+#[tokio::test]
+async fn an_underpaid_request_is_not_accepted_from_a_merged_block() {
+    use crate::model::stores::acceptance_data::AcceptanceDataStoreReader;
+    use keryx_consensus_core::api::args::TransactionValidationArgs;
+    use keryx_consensus_core::config::params::{GEMMA_4_26B_A4B_SMALL_MODEL_ID, KRX_RATE_INITIAL, inference_price_h19};
+    use keryx_consensus_core::merkle::calc_hash_merkle_root;
+    use keryx_consensus_core::subnets::SUBNETWORK_ID_AI_REQUEST;
+    use keryx_consensus_core::tx::{MutableTransaction, TransactionInput, TransactionOutpoint, TransactionOutput};
+
+    const MAX_TOKENS: u32 = 256;
+    let prompt = vec![b'p'; 1_000];
+    let (reward, fee) = inference_price_h19(&GEMMA_4_26B_A4B_SMALL_MODEL_ID, prompt.len(), 1_000, MAX_TOKENS, KRX_RATE_INITIAL).unwrap();
+    let keys = [keryx_inference::escrow_pubkey_of(&[7; 32]).unwrap()];
+
+    let mut seen = Vec::new();
+    for merged in [false, true] {
+        for paid in [true, false] {
+            let config = ConfigBuilder::new(h19_params_at(0)).skip_proof_of_work().build();
+            let tc = TestConsensus::new(&config);
+            let handles = tc.init();
+
+            // OP_TRUE: the mined coins are spent without a signature.
+            let spk = ScriptPublicKey::new(0, ScriptVec::from_slice(&[0x51]));
+            let miner = MinerData::new(spk.clone(), keryx_inference::gen_opoi_extra_data(0));
+            let mut tip = config.genesis.hash;
+            for n in 1..=6u64 {
+                let block = tc.build_utxo_valid_block_with_parents(n.into(), vec![tip], miner.clone(), vec![]);
+                assert_eq!(tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap(), BlockStatus::StatusUTXOValid);
+                tip = n.into();
+            }
+            let coinbase = tc.get_block(4u64.into()).unwrap().transactions[0].clone();
+            let index = coinbase.outputs.iter().position(|o| o.script_public_key == spk).expect("a spendable miner output");
+            let coins = coinbase.outputs[index].value;
+            let request = |reward: u64, fee: u64| {
+                let payload = keryx_inference::seal_request_h19(GEMMA_4_26B_A4B_SMALL_MODEL_ID, MAX_TOKENS, reward, fee, &prompt, 1_000, &keys).unwrap().0;
+                let input = TransactionInput::new(TransactionOutpoint::new(coinbase.id(), index as u32), vec![], 0, 0);
+                let vault = ScriptPublicKey::new(0, ScriptVec::from_slice(&keryx_inference::INFERENCE_VAULT_SCRIPT[..]));
+                let outputs = vec![TransactionOutput::new(coins - reward - fee, spk.clone()), TransactionOutput::new(reward, vault)];
+                Transaction::new(TX_VERSION, vec![input], outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.serialize())
+            };
+            let mut honest = MutableTransaction::from_tx(request(reward, fee));
+            tc.validate_mempool_transaction(&mut honest, &TransactionValidationArgs::new(None)).expect("a paid request is admitted");
+            let tx = if paid {
+                honest.tx
+            } else {
+                let mut cheap = MutableTransaction::from_tx(request(reward / 100, fee / 100));
+                let refusal = tc.validate_mempool_transaction(&mut cheap, &TransactionValidationArgs::new(None)).unwrap_err().to_string();
+                assert!(refusal.contains("inference_reward"), "{refusal}");
+                let cheap = MutableTransaction::with_entries(cheap.tx, honest.entries.iter().map(|e| e.clone().unwrap()).collect());
+                cheap.tx.set_storage_mass(tc.calculate_transaction_contextual_masses(&cheap).unwrap().storage_mass);
+                cheap.tx
+            };
+            let id = tx.id();
+
+            // The block commits to the state before its own transactions: the request is added to a valid block.
+            let mut block = tc.build_utxo_valid_block_with_parents(10u64.into(), vec![tip], miner.clone(), vec![]);
+            block.transactions.push(tx.as_ref().clone());
+            block.header.hash_merkle_root = calc_hash_merkle_root(block.transactions.iter());
+
+            let accepting: Hash = if merged {
+                // A longer branch is selected first, then a block merges the one with the request.
+                for (n, parent) in [(21u64, tip), (22, 21u64.into())] {
+                    let b = tc.build_utxo_valid_block_with_parents(n.into(), vec![parent], miner.clone(), vec![]);
+                    tc.validate_and_insert_block(b.to_immutable()).virtual_state_task.await.unwrap();
+                }
+                tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap();
+                assert_eq!(tc.get_block_status(10u64.into()), Some(BlockStatus::StatusUTXOPendingVerification), "off the chain");
+                let b = tc.build_utxo_valid_block_with_parents(30u64.into(), vec![22u64.into(), 10u64.into()], miner.clone(), vec![]);
+                tc.validate_and_insert_block(b.to_immutable()).virtual_state_task.await.unwrap();
+                30u64.into()
+            } else {
+                tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap();
+                let b = tc.build_utxo_valid_block_with_parents(30u64.into(), vec![tc.get_sink()], miner.clone(), vec![]);
+                tc.validate_and_insert_block(b.to_immutable()).virtual_state_task.await.unwrap();
+                30u64.into()
+            };
+            assert_eq!(tc.get_block_status(accepting), Some(BlockStatus::StatusUTXOValid));
+            let acceptance = tc.virtual_processor().acceptance_data_store.get(accepting).unwrap();
+            let accepted = acceptance.iter().any(|m| m.accepted_transactions.iter().any(|t| t.transaction_id == id));
+            eprintln!("REQUEST merged={merged} paid={paid}: block {:?}, accepted {accepted}", tc.get_block_status(10u64.into()).unwrap());
+            seen.push((merged, paid, accepted));
+            tc.shutdown(handles);
+        }
+    }
+    assert_eq!(seen, [(false, true, true), (false, false, false), (true, true, true), (true, false, false)]);
+}
+
+/// A block merged across the H19 gate keeps the tier of its own lineup.
+#[tokio::test]
+async fn a_block_merged_across_the_h19_gate_keeps_its_old_tier() {
+    use crate::model::stores::daa::DaaStoreReader;
+    use crate::model::stores::ghostdag::GhostdagStoreReader;
+    use keryx_consensus_core::collateral::{escrow_miner_key, miner_key};
+    use keryx_consensus_core::config::params::{ForkActivation, TIER_REWARD_BPS_H18, TIER_REWARD_BPS_H19};
+    use keryx_consensus_core::pom::PomProof;
+
+    let mut params = MAINNET_PARAMS;
+    params.pom_activation = ForkActivation::always();
+    params.pom_v3_activation = ForkActivation::always();
+    params.h18_activation = ForkActivation::always();
+    params.h19_activation = ForkActivation::new(2);
+    let config = ConfigBuilder::new(params).skip_proof_of_work().build();
+    let tc = TestConsensus::new(&config);
+    let handles = tc.init();
+
+    let miner = |secret: u8| {
+        let key = keryx_inference::escrow_pubkey_of(&[secret; 32]).unwrap();
+        let mut data = new_miner_data();
+        data.extra_data.extend_from_slice(format!("/escrow:{}", key.iter().map(|b| format!("{b:02x}")).collect::<String>()).as_bytes());
+        let ids = (miner_key(&data.script_public_key), escrow_miner_key(&key));
+        (data, ids)
+    };
+    let (old, _) = miner(1);
+    let (new, new_ids) = miner(2);
+    let mut parent = config.genesis.hash;
+    for (n, data, tier) in [(1u64, &old, 5u8), (2, &old, 5), (3, &new, 5), (4, &new, 0), (5, &new, 0)] {
+        let mut mutable = tc.build_utxo_valid_block_with_parents(n.into(), vec![parent], data.clone(), vec![]);
+        assert_eq!(mutable.header.daa_score, n - 1);
+        mutable.header.pom_tier = tier;
+        let proof = PomProof {
+            tier,
+            trace_root: [0; 32],
+            pow_value: [0; 32],
+            final_state: 0,
+            initial_trace_path: vec![],
+            final_trace_path: vec![],
+            openings: vec![],
+            steps_v2: None,
+            v3: None,
+            v4: None,
+            task: None,
+        };
+        tc.validate_and_insert_block(mutable.to_immutable().with_pom_proof(proof)).virtual_state_task.await.unwrap();
+        parent = n.into();
+    }
+
+    let vp = tc.virtual_processor().clone();
+    assert!(vp.service_producers_of_chain_block(3u64.into()).is_empty(), "block 2 is from before the gate");
+    assert_eq!(vp.service_producers_of_chain_block(4u64.into()), vec![(new_ids.0, 5, new_ids.1)]);
+    assert_eq!(vp.service_eligible_miners(5u64.into(), 5), vec![new_ids]);
+
+    // Both miners are in probation: each earns the floor of its own schedule.
+    for (merging, blue, bps) in [(3u64, 2u64, TIER_REWARD_BPS_H18[0]), (4, 3, TIER_REWARD_BPS_H19[0])] {
+        let ghostdag = vp.ghostdag_store.get_data(merging.into()).unwrap();
+        let non_daa = vp.daa_excluded_store.get_mergeset_non_daa(merging.into()).unwrap();
+        let map = vp.tier_bps_by_block(&ghostdag, &non_daa, merging - 1);
+        assert_eq!(map.get(&Hash::from(blue)), Some(&bps), "block {blue} merged by {merging}");
+    }
 
     tc.shutdown(handles);
 }
@@ -1135,6 +1526,7 @@ async fn coin_age_maturation_choreography_adversarial() {
                     block_daa_score: *eda,
                     is_coinbase: true,
                     effective_daa: *eda,
+                    covenant_id: None,
                 };
                 diff.add.insert(op(*id), e.clone());
                 shadow.insert(op(*id), e);
@@ -2146,6 +2538,34 @@ async fn suspension_in_force_at_the_selected_parent_burns_the_cut() {
     assert_eq!(ctx.consensus.block_status(hash), BlockStatus::StatusUTXOValid);
 }
 
+/// A suspension of the per-tier strike rule burns the cut of the blocks of its tier only.
+#[tokio::test]
+async fn a_tier_suspension_burns_the_cut_of_its_tier_only() {
+    use crate::model::stores::headers::HeaderStoreReader;
+    use keryx_consensus_core::collateral::{SERVICE_SUSPENSION_DAA, miner_key, strike_key};
+
+    let (mut ctx, template, miner_spk) = suspension_fixture(true).await;
+    let parent = template.block.header.direct_parents()[0];
+    let vp = ctx.consensus.virtual_processor().clone();
+    let parent_daa = vp.headers_store.get_daa_score(parent).unwrap();
+    let tier = vp.headers_store.get_header(parent).unwrap().pom_tier;
+    let id = miner_key(&miner_spk);
+    let until = vec![parent_daa + SERVICE_SUSPENSION_DAA];
+
+    vp.service_suspended.write().insert(strike_key(&id, tier + 1), until.clone());
+    ctx.simulated_time += ctx.consensus.params().target_time_per_block();
+    let paid = ctx.build_block_template(1, ctx.simulated_time);
+    assert!(pays(&paid, &miner_spk), "a suspension on another tier leaves the block paid");
+
+    vp.service_suspended.write().insert(strike_key(&id, tier), until);
+    ctx.simulated_time += ctx.consensus.params().target_time_per_block();
+    let burning = ctx.build_block_template(1, ctx.simulated_time);
+    assert!(!pays(&burning, &miner_spk), "the identity suspended on this tier is still paid");
+    let hash = burning.block.header.hash;
+    ctx.validate_and_insert_block(burning.block.to_immutable()).await;
+    assert_eq!(ctx.consensus.block_status(hash), BlockStatus::StatusUTXOValid);
+}
+
 /// A second suspension does not erase the first one past the gate; before it only the latest counts.
 #[tokio::test]
 async fn second_suspension_keeps_the_first_window_past_the_gate() {
@@ -2163,6 +2583,23 @@ async fn second_suspension_keeps_the_first_window_past_the_gate() {
     assert!(!vp.is_producer_suspended(&id, only_first, false));
     assert!(vp.is_producer_suspended(&id, second - 1, true));
     assert!(!vp.is_producer_suspended(&id, second, true));
+}
+
+/// A suspension covers the length its network sets, up to its deadline.
+#[tokio::test]
+async fn a_suspension_lasts_what_its_network_sets() {
+    use keryx_consensus_core::config::params::{SIMNET_PARAMS, TESTNET_PARAMS};
+
+    let id = Hash::from_bytes([7; 32]);
+    for length in [TESTNET_PARAMS.service_suspension_daa, SIMNET_PARAMS.service_suspension_daa] {
+        let config = ConfigBuilder::new(SIMNET_PARAMS).edit_consensus_params(|p| p.service_suspension_daa = length).build();
+        let tc = TestConsensus::new(&config);
+        let vp = tc.virtual_processor().clone();
+        let until = 2_000_000;
+        vp.service_suspended.write().insert(id, vec![until]);
+        let covered = [until - length - 1, until - length, until - 1, until].map(|daa| vp.is_producer_suspended(&id, daa, true));
+        assert_eq!(covered, [false, true, true, false], "{length}");
+    }
 }
 
 /// A node catching up in one batch across a suspension's start reaches the verdicts of the node
@@ -2949,4 +3386,84 @@ async fn coin_age_selfcheck_runs_in_background_and_requests_rebuild() {
     assert_eq!(generation(), after_manual, "a stale request does not trigger another rebuild");
 
     tc.shutdown(handles);
+}
+
+fn inactivity_shortcut_config() -> keryx_consensus_core::config::Config {
+    ConfigBuilder::new(MAINNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| {
+            p.finality_depth = 2;
+            p.toccata_activation = ForkActivation::always();
+        })
+        .build()
+}
+
+/// Blocks with `bs <= finality_depth` have no resolvable shortcut yet;
+/// the recorded `inactivity_shortcut_block` clamps to genesis, which folds
+/// to `ZERO_HASH` via `inactivity_shortcut()` and seeds forward walks
+/// correctly once descendants cross `bs = finality_depth + 1`.
+#[tokio::test]
+async fn inactivity_shortcut_block_clamps_to_genesis_within_finality_depth() {
+    let config = inactivity_shortcut_config();
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+    let finality_depth = config.finality_depth();
+    assert_eq!(finality_depth, 2);
+
+    let mut chain = vec![config.genesis.hash];
+    for _ in 0..2 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+        chain.push(ctx.consensus.get_sink());
+    }
+
+    for hash in chain.iter().copied().skip(1) {
+        let header = ctx.consensus.get_header(hash).unwrap();
+        assert!(header.blue_score <= finality_depth);
+        let meta = ctx.consensus.smt_block_metadata(hash);
+        assert_eq!(meta.inactivity_shortcut_block(), config.genesis.hash, "bs={}", header.blue_score);
+    }
+}
+
+/// Tip at `bs = finality_depth + 4` records the chain block at
+/// `bs = target_bs = tip_bs - finality_depth - 1` as its
+/// inactivity_shortcut block hash.
+#[tokio::test]
+async fn inactivity_shortcut_resolves_to_chain_block_at_target_bs() {
+    let config = inactivity_shortcut_config();
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+    let finality_depth = config.finality_depth();
+
+    let mut chain = Vec::new();
+    for _ in 0..6 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+        chain.push(ctx.consensus.get_sink());
+    }
+
+    let tip = *chain.last().unwrap();
+    let tip_header = ctx.consensus.get_header(tip).unwrap();
+    assert_eq!(tip_header.blue_score, 6);
+    let target_bs = tip_header.blue_score - finality_depth - 1; // = 3
+
+    let expected_block = *chain.iter().find(|h| ctx.consensus.get_header(**h).unwrap().blue_score == target_bs).unwrap();
+    let recorded = ctx.consensus.smt_block_metadata(tip).inactivity_shortcut_block();
+    assert_eq!(recorded, expected_block);
+}
+
+/// Consecutive chain blocks: the inactivity_shortcut advances by one chain
+/// block per parent-to-child step, since `target_bs` grows in lockstep with
+/// `blue_score` on a no-merge chain.
+#[tokio::test]
+async fn inactivity_shortcut_advances_one_block_per_chain_step() {
+    let config = inactivity_shortcut_config();
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+
+    let mut chain = vec![config.genesis.hash];
+    for _ in 0..6 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+        chain.push(ctx.consensus.get_sink());
+    }
+
+    for (i, hash) in chain.iter().copied().enumerate().skip(4) {
+        let expected = chain[i - 3];
+        assert_eq!(ctx.consensus.smt_block_metadata(hash).inactivity_shortcut_block(), expected, "block index {i}");
+    }
 }

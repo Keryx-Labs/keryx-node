@@ -31,6 +31,7 @@ convert_case.workspace = true
 dashmap.workspace = true
 downcast.workspace = true
 faster-hex.workspace = true
+flate2.workspace = true
 futures.workspace = true
 js-sys.workspace = true
 hex.workspace = true
@@ -44,6 +45,7 @@ keryx-inference.workspace = true
 keryx-metrics-core.workspace = true
 keryx-rpc-core.workspace = true
 keryx-utils.workspace = true
+keryx-verifiable-inference.workspace = true
 keryx-wallet-core.workspace = true
 keryx-wallet-keys.workspace = true
 keryx-wallet-pskt.workspace = true
@@ -82,7 +84,8 @@ features = [
 ]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
 
 [lints]
 workspace = true

@@ -1,28 +1,32 @@
 use super::VirtualStateProcessor;
+use crate::model::stores::krx_rates::KrxRatesStoreReader;
 use crate::model::stores::tier_reserve::TierReserveStoreReader;
 use crate::processes::service_commit;
 use crate::model::stores::{
     acceptance_data::AcceptanceDataStoreReader, block_transactions::BlockTransactionsStoreReader, daa::DaaStoreReader,
     ghostdag::GhostdagStoreReader, headers::HeaderStoreReader, pruning::PruningStoreReader,
-    selected_chain::SelectedChainStoreReader,
+    selected_chain::SelectedChainStoreReader, utxo_diffs::UtxoDiffsStoreReader,
 };
+use keryx_addresses::{Address, Prefix, Version};
 use keryx_consensus_core::collateral::{
-    eligible_pairs, escrow_miner_key, miner_key, private_cohort_seed, private_target_cohort, verify_responder_signature, EscrowClaim,
+    RequestAwait, escrow_miner_key, is_valid_escrow_pubkey, miner_key, private_cohort_seed, sealable_private_cohort,
+    verify_responder_signature, weighted_pairs, EscrowClaim,
     FoldOutcome, PrivateCohortSeed, RewardEntry, ServiceLedger,
     ProductionIndexSnapshot, ServiceLedgerSnapshot,
     ServiceMiss, ServicePenalty, ServiceProvider, ServiceProvidersSnapshot, ServiceReward, ServiceStrikesSnapshot, StrikeEntry,
-    MAX_SERVICE_PROVIDERS_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA_V2, SERVICE_SUSPENSION_DAA,
-    TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature,
+    MAX_SERVICE_PROVIDERS_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA_V2,
+    PromptPartEvent, RequestPrompt, TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature,
 };
 use keryx_consensus_core::config::params::{Lineup, POM_TIERS_H6, POM_TIERS_H14, lineup_tier_replaced, service_tiers, trace_rules};
-use keryx_consensus_core::tx::{ScriptPublicKey, TransactionOutpoint};
+use keryx_consensus_core::tx::{ScriptPublicKey, Transaction, TransactionOutpoint, TransactionOutput};
+use keryx_consensus_core::utxo::utxo_collection::UtxoCollection;
 use keryx_consensus_core::ChainPath;
 use keryx_consensus_core::blockhash::BlockHashExtensions;
 use keryx_core::{error, info, warn};
 use keryx_hashes::Hash;
 use keryx_inference::private::PRIVATE_TAG_LEN;
-use keryx_inference::{AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, PrivateResponseEnvelope};
-use keryx_txscript::script_class::ScriptClass;
+use keryx_inference::{AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, PrivateResponseEnvelope, part_hash};
+use keryx_txscript::{pay_to_address_script, script_class::ScriptClass};
 
 const _: () = assert!(keryx_consensus_core::collateral::PRIVATE_COHORT_TARGET == keryx_inference::private::MAX_PRIVATE_RECIPIENTS);
 
@@ -34,6 +38,25 @@ fn csv_escrow_pubkey(script: &[u8]) -> Option<[u8; 32]> {
     }
     let seq_len = script[0] as usize;
     script[seq_len + 3..seq_len + 35].try_into().ok()
+}
+
+/// For each `(payout script, escrow key)` of the paid blues of a coinbase, in order, the output
+/// locking its escrow. `paid_first` requires the payout of the same blue right before it: a blue
+/// whose escrow cut burned has neither output.
+fn pair_escrow_outputs(outputs: &[TransactionOutput], blues: &[(ScriptPublicKey, [u8; 32])], paid_first: bool) -> Vec<Option<usize>> {
+    let mut cursor = 0usize;
+    blues
+        .iter()
+        .map(|(payout, key)| {
+            let found = (cursor..outputs.len()).find(|&i| {
+                outputs[i].value > 0
+                    && csv_escrow_pubkey(outputs[i].script_public_key.script()) == Some(*key)
+                    && (!paid_first || i > 0 && outputs[i - 1].script_public_key == *payout)
+            })?;
+            cursor = found + 1;
+            Some(found)
+        })
+        .collect()
 }
 
 /// The authenticated responder key of a V2 response: its escrow pubkey, iff the schnorr
@@ -112,12 +135,12 @@ impl StandingIndex {
             .collect()
     }
 
-    /// Whether the identity is in standing at `pov`: sighted at or before the lagged anchor.
+    /// Whether the identity is in standing at `pov`: sighted at or before the anchor `lag` behind.
     /// Before `service_bond_v2_activation` (`v2` false) a non-zero strike count as of that
     /// anchor also revokes standing; at and after it, standing is probation-only — strikes
     /// already carry their own penalty and no longer demote the reward rate.
-    fn standing(&self, id: &Hash, pov: u64, v2: bool) -> bool {
-        let anchor = pov.saturating_sub(keryx_consensus_core::collateral::SERVICE_STANDING_LAG_DAA);
+    fn standing(&self, id: &Hash, pov: u64, lag: u64, v2: bool) -> bool {
+        let anchor = pov.saturating_sub(lag);
         if self.first_seen.get(id).is_none_or(|&f| f > anchor) {
             return false;
         }
@@ -217,12 +240,17 @@ impl VirtualStateProcessor {
     pub(super) fn service_producers_of_chain_block(&self, hash: Hash) -> Vec<(Hash, u8, Hash)> {
         let ghostdag_data = self.ghostdag_store.get_data(hash).unwrap();
         let non_daa = self.daa_excluded_store.get_mergeset_non_daa(hash).unwrap();
+        let h19 = self.h19_activation.is_active(self.headers_store.get_daa_score(hash).unwrap());
         ghostdag_data
             .mergeset_blues
             .iter()
             .filter(|b| !non_daa.contains(b))
             .filter_map(|b| {
-                let tier = self.headers_store.get_header(*b).unwrap().pom_tier;
+                let header = self.headers_store.get_header(*b).unwrap();
+                let tier = header.pom_tier;
+                if h19 && !self.h19_activation.is_active(header.daa_score) && lineup_tier_replaced(tier, Lineup::H18, Lineup::H19) {
+                    return None;
+                }
                 let txs = self.block_transactions_store.get(*b).unwrap();
                 let coinbase = self.coinbase_manager.deserialize_coinbase_payload(&txs[0].payload).unwrap();
                 let pubkey = crate::processes::coinbase::parse_escrow_pubkey_from_extra_data(coinbase.miner_data.extra_data)?;
@@ -250,6 +278,18 @@ impl VirtualStateProcessor {
         window_daa: u64,
         own_pp: Hash,
     ) -> Vec<(Hash, Hash)> {
+        self.service_weighted_miners_in(sc, seed, target_tier, window_daa, own_pp).into_iter().map(|(id, escrow, _)| (id, escrow)).collect()
+    }
+
+    /// [`Self::service_eligible_miners_in`] with the number of blocks each pair produced.
+    pub(super) fn service_weighted_miners_in(
+        &self,
+        sc: &impl SelectedChainStoreReader,
+        seed: Hash,
+        target_tier: u8,
+        window_daa: u64,
+        own_pp: Hash,
+    ) -> Vec<(Hash, Hash, u64)> {
         let Ok(seed_idx) = sc.get_by_hash(seed) else {
             log_empty_cohort(seed, target_tier, "seed is not on the retained selected chain");
             return vec![];
@@ -265,6 +305,9 @@ impl VirtualStateProcessor {
         }
         if self.h18_activation.is_active(seed_header.daa_score) && lineup_tier_replaced(target_tier, Lineup::H14, Lineup::H18) {
             daa_bound = daa_bound.max(self.h18_activation.daa_score().saturating_sub(1));
+        }
+        if self.h19_activation.is_active(seed_header.daa_score) && lineup_tier_replaced(target_tier, Lineup::H18, Lineup::H19) {
+            daa_bound = daa_bound.max(self.h19_activation.daa_score().saturating_sub(1));
         }
         // A window crossing below retained history only happens while re-validating blocks near
         // the local pruning point (fresh IBD / restart catch-up). Past the ledger gate the part
@@ -301,7 +344,10 @@ impl VirtualStateProcessor {
         for i in (bottom + 1)..=seed_idx {
             recent.extend(self.service_producers_of_chain_block(sc.get_by_index(i).unwrap()));
         }
-        let set = eligible_pairs(&recent, target_tier);
+        let mut set = weighted_pairs(&recent, target_tier);
+        if self.h19_activation.is_active(seed_header.daa_score) {
+            set.retain(|(_, escrow, _)| is_valid_escrow_pubkey(&escrow.as_bytes()));
+        }
         if set.is_empty() {
             if recent.is_empty() {
                 log_empty_cohort(seed, target_tier, "no bonded producer in the window");
@@ -323,11 +369,16 @@ impl VirtualStateProcessor {
     /// responder signature yields `None` (a volunteer — never serves the assignment). With
     /// `private` set, a request sealed to named responders also yields its recipient set.
     #[allow(clippy::type_complexity)]
-    fn service_events_of_chain_block(&self, hash: Hash, txid_identity: bool, private: bool, h18: bool) -> ServiceEvents {
+    fn service_events_of_chain_block(&self, hash: Hash, txid_identity: bool, private: bool, lineup: Lineup) -> ServiceEvents {
+        let h19 = lineup == Lineup::H19;
         let mut requests = Vec::new();
         let mut request_rewards = Vec::new();
         let mut request_recipients = Vec::new();
         let mut request_prompt_lens = Vec::new();
+        let mut control = Vec::new();
+        let mut split_prompts = Vec::new();
+        let mut prompt_parts = Vec::new();
+        let mut prompt_tokens = Vec::new();
         let mut responses = Vec::new();
         let acceptance = self.acceptance_data_store.get(hash).unwrap();
         for mbad in acceptance.iter() {
@@ -336,7 +387,7 @@ impl VirtualStateProcessor {
                 let tx = &txs[entry.index_within_block as usize];
                 if tx.is_ai_request() {
                     if let Some(req) = AiRequestPayload::deserialize(&tx.payload)
-                        && let Some(tier) = service_tiers(private, h18).iter().position(|t| t.model_id == req.model_id)
+                        && let Some(tier) = service_tiers(private, lineup).iter().position(|t| t.model_id == req.model_id)
                     {
                         // Past the gate a request is identified by its transaction id.
                         let mut request_hash = [0u8; 32];
@@ -348,6 +399,9 @@ impl VirtualStateProcessor {
                         }
                         requests.push((request_hash, tier as u8, req.max_tokens));
                         request_rewards.push((request_hash, req.inference_reward));
+                        if h19 && is_paid_by(tx, &self.utxo_diffs_store.get(hash).unwrap().remove, &self.service_control_key) {
+                            control.push(request_hash);
+                        }
                         request_prompt_lens.push((request_hash, plaintext_prompt_len(&req.prompt)));
                         // Past the private-inference gate the envelope names the responders
                         // obligated for (and paid by) this request. A plaintext request from a
@@ -361,7 +415,22 @@ impl VirtualStateProcessor {
                             recipients.sort_unstable();
                             recipients.dedup();
                             request_recipients.push((request_hash, private_cohort_seed(&first.previous_outpoint), recipients));
+                            if let Some(tokens) = envelope.prompt_tokens {
+                                prompt_tokens.push((request_hash, tokens));
+                            }
+                            if let Some(split) = envelope.split {
+                                split_prompts.push((request_hash, split.parts));
+                            }
                         }
+                    }
+                } else if tx.is_ai_request_part() {
+                    if let Some(part) = AiRequestPart::deserialize(&tx.payload) {
+                        prompt_parts.push(PromptPartEvent {
+                            request_hash: part.request_txid,
+                            index: part.index,
+                            part_hash: part_hash(&part.data),
+                            block: mbad.block_hash,
+                        });
                     }
                 } else if tx.is_ai_response()
                     && let Some(resp) = AiResponsePayload::deserialize(&tx.payload)
@@ -370,7 +439,7 @@ impl VirtualStateProcessor {
                 }
             }
         }
-        ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, responses }
+        ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, responses }
     }
 
     /// Traced responses with a verified responder, and correctly signed openings, accepted by
@@ -479,7 +548,7 @@ impl VirtualStateProcessor {
             .iter()
             .filter_map(|(m, deadlines)| {
                 let considered = if every_window { &deadlines[..] } else { &deadlines[deadlines.len().saturating_sub(1)..] };
-                considered.iter().rev().find(|&&until| suspension_covers(until, virtual_daa_score)).map(|&until| (*m, until))
+                considered.iter().rev().find(|&&until| suspension_covers(until, self.service_suspension_daa, virtual_daa_score)).map(|&until| (*m, until))
             })
             .collect();
         snapshot.suspended.sort_unstable();
@@ -507,7 +576,7 @@ impl VirtualStateProcessor {
         escrow_pubkey: &[u8; 32],
         request_hashes: &[[u8; 32]],
         virtual_daa_score: u64,
-    ) -> Option<Vec<([u8; 32], Option<u64>)>> {
+    ) -> Option<Vec<([u8; 32], RequestAwait)>> {
         if !self.trace_sanction_activation.is_active(virtual_daa_score) {
             return None;
         }
@@ -536,7 +605,7 @@ impl VirtualStateProcessor {
             self.trace_audit_activation.is_active(at),
             self.trace_chain_activation.is_active(at),
             self.attention_activation.is_active(at),
-            Lineup::at(self.h18_activation, at),
+            Lineup::at(self.h18_activation, self.h19_activation, at),
         );
         keryx_consensus_core::collateral::required_pieces(rules.as_ref())
     }
@@ -588,6 +657,42 @@ impl VirtualStateProcessor {
         Some(escrow_pubkey.is_some_and(|e| self.service_ledger.lock().ledger.response_admissible(request_hash, e)))
     }
 
+    pub(crate) fn ai_request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {
+        self.service_ledger.lock().ledger.request_is_drawn(request_hash)
+    }
+
+    pub(crate) fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
+        self.service_ledger.lock().ledger.prompt_part_awaited(request_hash, index, part_hash)
+    }
+
+    /// Whether the request part `tx` is one the ledger still misses.
+    pub(crate) fn request_part_awaited(&self, tx: &Transaction) -> bool {
+        AiRequestPart::deserialize(&tx.payload)
+            .is_some_and(|p| self.prompt_part_awaited(&p.request_txid, p.index, &part_hash(&p.data)) == Some(true))
+    }
+
+    /// The sealed prompt of a pending request sent in parts, read back from the blocks that
+    /// carried them; empty while one is missing.
+    pub(crate) fn request_prompt(&self, request_hash: &[u8; 32]) -> Option<RequestPrompt> {
+        let blocks = self.service_ledger.lock().ledger.prompt_part_blocks(request_hash)?;
+        let parts_total = blocks.len() as u32;
+        let parts_accepted = blocks.iter().flatten().count() as u32;
+        let mut prompt = RequestPrompt { parts_total, parts_accepted, sealed: Vec::new() };
+        if parts_accepted < parts_total {
+            return Some(prompt);
+        }
+        for (index, block) in blocks.into_iter().flatten().enumerate() {
+            let txs = self.block_transactions_store.get(block).ok()?;
+            let part = txs
+                .iter()
+                .filter(|tx| tx.is_ai_request_part())
+                .filter_map(|tx| AiRequestPart::deserialize(&tx.payload))
+                .find(|p| p.request_txid == *request_hash && p.index as usize == index)?;
+            prompt.sealed.extend_from_slice(&part.data);
+        }
+        Some(prompt)
+    }
+
     pub(crate) fn private_request_recipients(&self, request_hash: &[u8; 32]) -> Option<Vec<[u8; 32]>> {
         let sync = self.service_ledger.lock();
         sync.ledger.private_recipients(request_hash).map(|keys| keys.iter().map(|k| k.as_bytes()).collect())
@@ -619,12 +724,15 @@ impl VirtualStateProcessor {
         };
         for (tier, model) in service_tiers(
             self.private_inference_activation.is_active(virtual_daa_score),
-            self.h18_activation.is_active(virtual_daa_score),
+            Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score),
         )
         .iter()
         .enumerate()
         {
             for (identity, escrow) in self.service_eligible_miners_in(&*sc, sink, tier as u8, window, own_pp) {
+                if !is_valid_escrow_pubkey(&escrow.as_bytes()) {
+                    continue;
+                }
                 providers.push(ServiceProvider { tier: tier as u8, model_id: model.model_id, identity, escrow_pubkey: escrow.as_bytes() });
             }
         }
@@ -634,7 +742,7 @@ impl VirtualStateProcessor {
 
     /// The escrow keys a private AiRequest for `model_id` seeded with `seed` must be sealed to at
     /// the chain tip: the target cohort of the cohort its tier would arm with now. `None` before
-    /// the private-inference activation or for a model outside the tier set.
+    /// the private-inference activation or for a model outside the tier set. Not a consensus rule.
     pub(crate) fn private_cohort_escrows(
         &self,
         virtual_daa_score: u64,
@@ -645,7 +753,7 @@ impl VirtualStateProcessor {
             return None;
         }
         let tier =
-            service_tiers(true, self.h18_activation.is_active(virtual_daa_score)).iter().position(|t| t.model_id == *model_id)? as u8;
+            service_tiers(true, Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score)).iter().position(|t| t.model_id == *model_id)? as u8;
         let (own_pp, sc) = self.retained_pruning_point_and_chain();
         let sink = sc.get_tip().ok()?.1;
         let cohort: Vec<Hash> = self
@@ -653,7 +761,7 @@ impl VirtualStateProcessor {
             .into_iter()
             .map(|(_, escrow)| escrow)
             .collect();
-        Some(private_target_cohort(seed, &cohort).into_iter().map(|k| k.as_bytes()).collect())
+        Some(sealable_private_cohort(seed, &cohort).into_iter().map(|k| k.as_bytes()).collect())
     }
 
     /// Escrow claims created by committed chain block `hash`'s coinbase, keyed by producing miner:
@@ -666,13 +774,12 @@ impl VirtualStateProcessor {
         let txs = self.block_transactions_store.get(hash).unwrap();
         let coinbase = &txs[0];
         let coinbase_id = coinbase.id();
-        let mut claims = Vec::new();
+        let mut blues = Vec::new();
         // Walk the coinbase outputs in lockstep with the paid blues, matching each blue to the CSV
         // output locking its own announced escrow key. Keying on that key rather than on the
         // position after the miner payout keeps the pairing exact when the payout output is absent
         // (a suspended producer's burned cut emits none). The cursor keeps two blues of the same
         // miner in chain order.
-        let mut cursor = 0usize;
         for blue in ghostdag_data.mergeset_blues.iter().filter(|b| !non_daa.contains(b)) {
             let blue_txs = self.block_transactions_store.get(*blue).unwrap();
             let blue_coinbase = self.coinbase_manager.deserialize_coinbase_payload(&blue_txs[0].payload).unwrap();
@@ -683,22 +790,22 @@ impl VirtualStateProcessor {
             else {
                 continue;
             };
-            let Some(escrow_idx) = (cursor..coinbase.outputs.len()).find(|&i| {
-                coinbase.outputs[i].value > 0 && csv_escrow_pubkey(coinbase.outputs[i].script_public_key.script()) == Some(pubkey)
-            }) else {
-                continue;
-            };
-            cursor = escrow_idx + 1;
-            claims.push((
-                miner_key(&blue_coinbase.miner_data.script_public_key),
-                EscrowClaim {
-                    outpoint: TransactionOutpoint::new(coinbase_id, escrow_idx as u32),
-                    value: coinbase.outputs[escrow_idx].value,
-                    daa,
-                },
-            ));
+            blues.push((blue_coinbase.miner_data.script_public_key, pubkey));
         }
-        claims
+        let paired = pair_escrow_outputs(&coinbase.outputs, &blues, self.h19_activation.is_active(daa));
+        blues
+            .iter()
+            .zip(paired)
+            .filter_map(|((payout, _), index)| {
+                let index = index?;
+                let claim = EscrowClaim {
+                    outpoint: TransactionOutpoint::new(coinbase_id, index as u32),
+                    value: coinbase.outputs[index].value,
+                    daa,
+                };
+                Some((miner_key(payout), claim))
+            })
+            .collect()
     }
 
     /// Folds one committed chain block into `ledger` and returns its outcome. No-op before
@@ -722,13 +829,15 @@ impl VirtualStateProcessor {
         ledger.set_window_v2_activation(self.service_bond_v2_activation.daa_score());
         ledger.set_reward_routing_activation(self.reward_routing_activation.daa_score());
         ledger.set_h18_activation(self.h18_activation.daa_score());
+        ledger.set_h19_activation(self.h19_activation.daa_score());
         ledger.set_burnable_window(self.service_burnable_window_daa);
-        let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, responses } = self
+        ledger.set_strike_interval(self.service_strike_interval_daa);
+        let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, responses } = self
             .service_events_of_chain_block(
                 hash,
                 self.reward_routing_activation.is_active(daa),
                 self.private_inference_activation.is_active(daa),
-                self.h18_activation.is_active(daa),
+                Lineup::at(self.h18_activation, self.h19_activation, daa),
             );
         let producers =
             if self.reward_routing_activation.is_active(daa) { self.service_producer_spks_of_chain_block(hash) } else { Vec::new() };
@@ -763,6 +872,13 @@ impl VirtualStateProcessor {
             }
             set
         };
+        let drawable = |tier: u8| {
+            let set = self.service_weighted_miners_in(sc, hash, tier, eligibility_window, own_pp);
+            if live {
+                info!("service-bond: draw at daa {}, tier {}, eligible {}", daa, tier, set.len());
+            }
+            set
+        };
         if self.verifiable_inference_activation.is_active(daa) {
             let (trace_responses, trace_openings) = self.trace_events_of_chain_block(hash);
             let h14 = self.private_inference_activation.is_active(daa);
@@ -772,7 +888,8 @@ impl VirtualStateProcessor {
             let attn_at = |at: u64| self.attention_activation.is_active(at);
             let tier = |t: u8, at: u64| {
                 if h14 {
-                    trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at), Lineup::at(self.h18_activation, at))
+                    trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at), Lineup::at(self.h18_activation, self.h19_activation, at))
+                        .map(|rules| rules.with_h19(self.h19_activation.is_active(at)))
                 } else {
                     None
                 }
@@ -795,6 +912,11 @@ impl VirtualStateProcessor {
                 one_miss: self.one_miss_per_request_activation.is_active(daa),
                 uniform_strikes: self.uniform_strike_activation.is_active(daa),
                 audit_queue: self.audit_queue_activation.is_active(daa),
+                service_draw: self.h19_activation.is_active(daa).then_some(&drawable as &dyn Fn(u8) -> Vec<(Hash, Hash, u64)>),
+                control: &control,
+                split_prompts: &split_prompts,
+                prompt_parts: &prompt_parts,
+                prompt_tokens: &prompt_tokens,
             };
             if warmup {
                 let burned = self.service_burned.read();
@@ -830,7 +952,7 @@ impl VirtualStateProcessor {
                 }
                 for (rh, miner) in outcome.excused.iter() {
                     info!(
-                        "service-bond: silence of miner {} on request {} excused (prompt may exceed the tier context floor)",
+                        "service-bond: silence of miner {} on request {} excused (prompt may exceed the tier context floor, or price below the guaranteed one)",
                         miner,
                         hex::encode(rh)
                     );
@@ -889,7 +1011,7 @@ impl VirtualStateProcessor {
     /// strike-free there too before the v2 gate. Pure function of finality-flushed rows plus
     /// the POV daa; identical on every node at every POV.
     pub(super) fn service_standing_at(&self, identity: &Hash, pov_daa: u64) -> bool {
-        self.service_standing.read().standing(identity, pov_daa, self.service_bond_v2_activation.is_active(pov_daa))
+        self.service_standing.read().standing(identity, pov_daa, self.service_standing_lag_daa, self.service_bond_v2_activation.is_active(pov_daa))
     }
 
     /// Highest chain index whose daa is at or below `bound_daa`, searched down to `floor_idx`
@@ -1010,6 +1132,7 @@ impl VirtualStateProcessor {
                 let mut snapshot = ledger.snapshot();
                 snapshot.recent_producers = self.recent_producers_below(sc, i, daa, pruning_point);
                 snapshot.tier_reserve = self.tier_reserve_at_sample(hash);
+                snapshot.krx_rates = self.krx_rates_at_sample(hash);
                 let bytes = snapshot.to_bytes();
                 let snapshot_hash = ServiceLedgerSnapshot::hash_of_bytes(&bytes);
                 self.service_ledger_hashes.write().insert(hash, snapshot_hash);
@@ -1130,6 +1253,7 @@ impl VirtualStateProcessor {
                 let mut snapshot = sync.ledger.snapshot();
                 snapshot.recent_producers = self.recent_producers_below(&*sc, idx, daa, pruning_point);
                 snapshot.tier_reserve = self.tier_reserve_at_sample(*h);
+                snapshot.krx_rates = self.krx_rates_at_sample(*h);
                 let bytes = snapshot.to_bytes();
                 self.service_ledger_hashes.write().insert(*h, ServiceLedgerSnapshot::hash_of_bytes(&bytes));
                 self.service_ledger_snapshot_store.set(*h, bytes).unwrap();
@@ -1208,17 +1332,17 @@ impl VirtualStateProcessor {
                     } else {
                         StrikeEntry { count: miss.consecutive_misses, last_daa: daa }
                     };
-                    if self.service_standing.write().record_strike(miss.miner, daa, record.count, record.last_daa) {
-                        self.service_strike_store.set(daa, miss.miner, record).unwrap();
-                        self.service_commit_index.add_row(&service_commit::strike_row_bytes(daa, miss.miner, record.count, record.last_daa));
+                    if self.service_standing.write().record_strike(miss.strike_id, daa, record.count, record.last_daa) {
+                        self.service_strike_store.set(daa, miss.strike_id, record).unwrap();
+                        self.service_commit_index.add_row(&service_commit::strike_row_bytes(daa, miss.strike_id, record.count, record.last_daa));
                     }
                     // A third strike, now reorg-immune, suspends the miner's production. The
                     // deadline is derived from the miss's own daa (deterministic), and the full
                     // window bites from finalization:
-                    // [daa + finality, daa + finality + SERVICE_SUSPENSION_DAA].
+                    // [daa + finality, daa + finality + service_suspension_daa].
                     if miss.penalty == ServicePenalty::Suspend {
-                        let until = daa + self.finality_depth + SERVICE_SUSPENSION_DAA;
-                        record_suspension(&mut self.service_suspended.write(), miss.miner, until);
+                        let until = daa + self.finality_depth + self.service_suspension_daa;
+                        record_suspension(&mut self.service_suspended.write(), miss.strike_id, until);
                         info!("service-bond: SUSPENSION FINAL for miner {} until daa {} (miss daa {})", miss.miner, until, daa);
                     }
                 }
@@ -1517,8 +1641,16 @@ impl VirtualStateProcessor {
                 "ledger snapshot tier reserve does not match the gate at its sample",
             ));
         }
+        if self.h19_activation.is_active(sample_daa) != snapshot.krx_rates.is_some() {
+            return Err(keryx_consensus_core::errors::consensus::ConsensusError::General(
+                "ledger snapshot KRX rates do not match the gate at its sample",
+            ));
+        }
         if let Some(reserve) = snapshot.tier_reserve {
             self.tier_reserve_store.set(sample, reserve).unwrap();
+        }
+        if let Some(rates) = snapshot.krx_rates.clone() {
+            self.krx_rates_store.set(sample, rates).unwrap();
         }
         self.service_ledger_hashes.write().insert(sample, ServiceLedgerSnapshot::hash_of_bytes(&bytes));
         self.service_ledger_snapshot_store.set(sample, bytes).unwrap();
@@ -1605,7 +1737,7 @@ impl VirtualStateProcessor {
             // An executed suspension logs `{0, daa}` with `last_daa` equal to its own event daa;
             // a served reset carries a strictly older (or zero) preserved daa.
             if record.count == 0 && record.last_daa == event_daa {
-                record_suspension(&mut suspended, miner, record.last_daa + self.finality_depth + SERVICE_SUSPENSION_DAA);
+                record_suspension(&mut suspended, miner, record.last_daa + self.finality_depth + self.service_suspension_daa);
             }
         }
         drop(suspended);
@@ -1688,6 +1820,14 @@ impl VirtualStateProcessor {
         Some(self.tier_reserve_store.get(hash).unwrap_or_else(|e| panic!("tier reserve of pruning sample {hash} is missing ({e})")))
     }
 
+    /// KRX rates after pruning sample `hash`, required from H19.
+    fn krx_rates_at_sample(&self, hash: Hash) -> Option<keryx_consensus_core::krx_rate::KrxRates> {
+        if !self.h19_activation.is_active(self.headers_store.get_daa_score(hash).unwrap()) {
+            return None;
+        }
+        Some(self.krx_rates_store.get(hash).unwrap_or_else(|e| panic!("KRX rates of pruning sample {hash} are missing ({e})")))
+    }
+
     /// Coinbase mint expectation for a block whose selected parent is `sp`: the reward wins
     /// finalized exactly by `sp`'s fold — event daa in `(parent(sp).daa − finality, sp.daa −
     /// finality]` — in `(daa, request hash)` order. Wins with no payout script stay burned.
@@ -1737,16 +1877,16 @@ impl VirtualStateProcessor {
         let suspended = self.service_suspended.read();
         let Some(deadlines) = suspended.get(producer) else { return false };
         if every_window {
-            deadlines.iter().any(|&until| suspension_covers(until, daa_score))
+            deadlines.iter().any(|&until| suspension_covers(until, self.service_suspension_daa, daa_score))
         } else {
-            deadlines.last().is_some_and(|&until| suspension_covers(until, daa_score))
+            deadlines.last().is_some_and(|&until| suspension_covers(until, self.service_suspension_daa, daa_score))
         }
     }
 }
 
-/// Whether the suspension ending at `until` is in force at `daa_score`.
-fn suspension_covers(until: u64, daa_score: u64) -> bool {
-    until.saturating_sub(SERVICE_SUSPENSION_DAA) <= daa_score && daa_score < until
+/// Whether the suspension of `length` daa ending at `until` is in force at `daa_score`.
+fn suspension_covers(until: u64, length: u64, daa_score: u64) -> bool {
+    until.saturating_sub(length) <= daa_score && daa_score < until
 }
 
 /// Adds a suspension deadline for `miner`, keeping the deadlines ascending and unique.
@@ -1763,13 +1903,24 @@ struct ServiceEvents {
     request_rewards: Vec<([u8; 32], u64)>,
     request_recipients: Vec<([u8; 32], PrivateCohortSeed, Vec<Hash>)>,
     request_prompt_lens: Vec<([u8; 32], u32)>,
+    control: Vec<[u8; 32]>,
+    split_prompts: Vec<([u8; 32], Vec<[u8; 32]>)>,
+    prompt_parts: Vec<PromptPartEvent>,
+    prompt_tokens: Vec<([u8; 32], u32)>,
     responses: Vec<([u8; 32], Option<Hash>)>,
 }
 
+/// Whether `tx` spends an output of the P2PK address of `key`, among the `spent` outputs of its
+/// accepting chain block.
+fn is_paid_by(tx: &Transaction, spent: &UtxoCollection, key: &Hash) -> bool {
+    let script = pay_to_address_script(&Address::new(Prefix::Mainnet, Version::PubKey, key.as_bytes().as_slice()));
+    tx.inputs.iter().any(|input| spent.get(&input.previous_outpoint).is_some_and(|entry| entry.script_public_key == script))
+}
+
 /// Plaintext length of a request prompt: the sealed length without the envelope, else the bytes.
-fn plaintext_prompt_len(prompt: &[u8]) -> u32 {
+pub(super) fn plaintext_prompt_len(prompt: &[u8]) -> u32 {
     match PrivateRequestEnvelope::parse(prompt) {
-        Ok(envelope) => envelope.ciphertext.len().saturating_sub(PRIVATE_TAG_LEN) as u32,
+        Ok(envelope) => envelope.sealed_len().saturating_sub(PRIVATE_TAG_LEN) as u32,
         Err(_) => prompt.len().min(u32::MAX as usize) as u32,
     }
 }
@@ -1787,6 +1938,33 @@ mod tests {
     use super::*;
     use keryx_consensus_core::collateral::RESPONDER_SIG_DOMAIN;
     use keryx_inference::AiResponder;
+
+    #[test]
+    fn a_request_is_a_control_request_when_the_control_address_pays() {
+        use keryx_consensus_core::subnets::SUBNETWORK_ID_AI_REQUEST;
+        use keryx_consensus_core::tx::{TransactionInput, UtxoEntry};
+
+        let (key, other) = (Hash::from_bytes([0x21; 32]), Hash::from_bytes([0x22; 32]));
+        let outpoint = |index| TransactionOutpoint::new(Hash::from_bytes([9; 32]), index);
+        let entry = |version, key: &Hash| {
+            let script = pay_to_address_script(&Address::new(Prefix::Mainnet, version, key.as_bytes().as_slice()));
+            UtxoEntry::new(1, script, 0, false, None)
+        };
+        let spent = UtxoCollection::from_iter([
+            (outpoint(0), entry(Version::PubKey, &key)),
+            (outpoint(1), entry(Version::PubKey, &other)),
+            (outpoint(2), entry(Version::ScriptHash, &key)),
+        ]);
+        let paid_by_control = |inputs: &[u32]| {
+            let inputs = inputs.iter().map(|i| TransactionInput::new(outpoint(*i), vec![], 0, 1)).collect();
+            is_paid_by(&Transaction::new(0, inputs, vec![], 0, SUBNETWORK_ID_AI_REQUEST, 0, vec![]), &spent, &key)
+        };
+        assert!(paid_by_control(&[0]));
+        assert!(paid_by_control(&[1, 0]));
+        assert!(!paid_by_control(&[1]));
+        assert!(!paid_by_control(&[2]), "a script address of the same bytes");
+        assert!(!paid_by_control(&[3]), "not spent by this chain block");
+    }
 
     fn signed_response(seckey: &[u8; 32], tamper: bool) -> AiResponsePayload {
         let keypair = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, seckey).unwrap();
@@ -1815,19 +1993,24 @@ mod tests {
         let pov = SERVICE_STANDING_LAG_DAA + 200;
 
         // Pre-gate a strike at the anchor revokes standing; at the gate it no longer does.
-        assert!(!idx.standing(&a, pov, false));
-        assert!(idx.standing(&a, pov, true));
+        assert!(!idx.standing(&a, pov, SERVICE_STANDING_LAG_DAA, false));
+        assert!(idx.standing(&a, pov, SERVICE_STANDING_LAG_DAA, true));
 
         // The sighting probation is era-independent: a young identity has no standing either way.
         let b = Hash::from_bytes([2u8; 32]);
         idx.record_sighting(b, pov - 10);
-        assert!(!idx.standing(&b, pov, false));
-        assert!(!idx.standing(&b, pov, true));
+        assert!(!idx.standing(&b, pov, SERVICE_STANDING_LAG_DAA, false));
+        assert!(!idx.standing(&b, pov, SERVICE_STANDING_LAG_DAA, true));
 
         // A served reset (count 0) at the anchor restores standing in both eras.
         idx.record_strike(a, 150, 0, 100);
-        assert!(idx.standing(&a, pov, false));
-        assert!(idx.standing(&a, pov, true));
+        assert!(idx.standing(&a, pov, SERVICE_STANDING_LAG_DAA, false));
+        assert!(idx.standing(&a, pov, SERVICE_STANDING_LAG_DAA, true));
+
+        // The probation lasts exactly the lag.
+        let seen = pov - 10;
+        assert!(!idx.standing(&b, seen + 8_999, 9_000, true));
+        assert!(idx.standing(&b, seen + 9_000, 9_000, true));
     }
 
     #[test]
@@ -1849,6 +2032,35 @@ mod tests {
         let mut stolen = signed_response(&seckey, false);
         stolen.responder.as_mut().unwrap().escrow_pubkey = [0x55u8; 32];
         assert_eq!(verified_responder(&stolen), None);
+    }
+
+    /// Two producers sharing an escrow key: when the escrow of the first one burned, the second keeps
+    /// the claim on his own output.
+    #[test]
+    fn a_burned_escrow_is_not_paired_with_the_next_one() {
+        let csv = |key: u8| {
+            let mut s = vec![3u8, 1, 2, 3, keryx_txscript::opcodes::codes::OpCheckSequenceVerify, keryx_txscript::opcodes::codes::OpData32];
+            s.extend_from_slice(&[key; 32]);
+            s.push(keryx_txscript::opcodes::codes::OpCheckSig);
+            ScriptPublicKey::from_vec(0, s)
+        };
+        let payout = |b: u8| ScriptPublicKey::from_vec(0, vec![b]);
+        let out = |spk: ScriptPublicKey| TransactionOutput::new(5, spk);
+        let (x, y, k) = (payout(0xaa), payout(0xbb), [0x11u8; 32]);
+        let blues = [(x.clone(), k), (y.clone(), k)];
+
+        let paid = [out(x.clone()), out(csv(0x11)), out(payout(0xee)), out(y.clone()), out(csv(0x11))];
+        assert_eq!(pair_escrow_outputs(&paid, &blues, true), [Some(1), Some(4)]);
+        assert_eq!(pair_escrow_outputs(&paid, &blues, false), [Some(1), Some(4)]);
+        // x suspended: only y's outputs are left.
+        let burned = [out(y.clone()), out(csv(0x11)), out(payout(0xee))];
+        assert_eq!(pair_escrow_outputs(&burned, &blues, true), [None, Some(1)]);
+        assert_eq!(pair_escrow_outputs(&burned, &blues, false), [Some(1), None]);
+        // y suspended, then both.
+        assert_eq!(pair_escrow_outputs(&[out(x.clone()), out(csv(0x11)), out(payout(0xee))], &blues, true), [Some(1), None]);
+        assert_eq!(pair_escrow_outputs(&[out(payout(0xee))], &blues, true), [None, None]);
+        // One producer on two tiers, the first block suspended: his one output is claimed once.
+        assert_eq!(pair_escrow_outputs(&[out(x.clone()), out(csv(0x11))], &[(x.clone(), k), (x, k)], true), [Some(1), None]);
     }
 
     #[test]
@@ -1873,6 +2085,7 @@ impl VirtualStateProcessor {
         let miss = ServiceMiss {
             request_hash: [0; 32],
             miner,
+            strike_id: miner,
             consecutive_misses: 3,
             penalty: ServicePenalty::Suspend,
             burned: Vec::new(),

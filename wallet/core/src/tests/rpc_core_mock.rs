@@ -223,6 +223,14 @@ impl RpcApi for RpcCoreMock {
         Err(RpcError::NotImplemented)
     }
 
+    async fn get_seq_commit_lane_proof_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetSeqCommitLaneProofRequest,
+    ) -> RpcResult<GetSeqCommitLaneProofResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
     async fn get_subnetwork_call(
         &self,
         _connection: Option<&DynRpcConnection>,
@@ -387,11 +395,27 @@ impl RpcApi for RpcCoreMock {
         Err(RpcError::NotImplemented)
     }
 
+    async fn get_request_prompt_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetRequestPromptRequest,
+    ) -> RpcResult<GetRequestPromptResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
     async fn get_tier_reserve_call(
         &self,
         _connection: Option<&DynRpcConnection>,
         _request: GetTierReserveRequest,
     ) -> RpcResult<GetTierReserveResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
+    async fn get_krx_rate_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetKrxRateRequest,
+    ) -> RpcResult<GetKrxRateResponse> {
         Err(RpcError::NotImplemented)
     }
 
@@ -424,6 +448,14 @@ impl RpcApi for RpcCoreMock {
         _connection: Option<&DynRpcConnection>,
         _request: GetCurrentBlockColorRequest,
     ) -> RpcResult<GetCurrentBlockColorResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
+    async fn get_block_reward_info_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetBlockRewardInfoRequest,
+    ) -> RpcResult<GetBlockRewardInfoResponse> {
         Err(RpcError::NotImplemented)
     }
 

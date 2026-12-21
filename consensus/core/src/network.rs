@@ -244,7 +244,7 @@ impl NetworkId {
             NetworkType::Mainnet => 22111,
             NetworkType::Testnet => match self.suffix {
                 Some(10) => 22211,
-                Some(11) => 22311,
+                Some(12) => 22311,
                 None | Some(_) => 22411,
             },
             NetworkType::Simnet => 22511,

@@ -15,6 +15,7 @@ impl From<&UtxoEntry> for protowire::UtxoEntry {
             // Always sent explicitly (presence-tracked field): pre-H4 it equals block_daa_score
             // (the invariant), post-H4 it carries the FIFO-inherited coin-age anchor.
             effective_daa_score: Some(entry.effective_daa),
+            covenant_id: entry.covenant_id.map(|x| x.into()),
         }
     }
 }

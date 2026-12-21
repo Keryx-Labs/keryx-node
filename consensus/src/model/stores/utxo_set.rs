@@ -104,7 +104,7 @@ pub(crate) struct UtxoEntryPreH4 {
 impl From<UtxoEntryPreH4> for UtxoEntry {
     fn from(e: UtxoEntryPreH4) -> Self {
         // Pre-H4 invariant: the age anchor is the creation score.
-        UtxoEntry::new(e.amount, e.script_public_key, e.block_daa_score, e.is_coinbase)
+        UtxoEntry::new(e.amount, e.script_public_key, e.block_daa_score, e.is_coinbase, None)
     }
 }
 

@@ -15,8 +15,26 @@ pub enum PruningImportError {
     #[error("the proof header {0} is missing known parents at level {1}")]
     PruningProofHeaderWithNoKnownParents(Hash, BlockLevel),
 
+    #[error("the proof header {0} has no parents and isn't genesis")]
+    NonGenesisParentlessHeader(Hash),
+
+    #[error("block {0} has blue score {1} at or above the import limit {2}")]
+    BlueScoreTooLarge(Hash, u64, u64),
+
+    #[error("block {0} has DAA score {1} at or above the import limit {2}")]
+    DaaScoreTooLarge(Hash, u64, u64),
+
     #[error("the proof header {0} at level {1} has blue work inconsistent with its parents")]
     PruningProofInconsistentBlueWork(Hash, BlockLevel),
+
+    #[error("the proof header {0} has parent {1} with equal or greater blue work")]
+    PruningProofNonTopologicalParent(Hash, Hash),
+
+    #[error("the proof header {0} has related or duplicate parents at level {3} (witness blocks: {1} and {2})")]
+    PruningProofInvalidParentsRelation(Hash, Hash, Hash, BlockLevel),
+
+    #[error("reachability failed for proof header {0} at level {1}: {2}")]
+    PruningProofReachabilityError(Hash, BlockLevel, String),
 
     #[error("proof level {0} is missing the block at depth m in level {1}")]
     PruningProofMissingBlockAtDepthMFromNextLevel(BlockLevel, BlockLevel),
@@ -32,6 +50,9 @@ pub enum PruningImportError {
 
     #[error("the pruning proof selected tip {0} at level {1} blue score {2} < 2M and root is not genesis")]
     PruningProofSelectedTipNotEnoughBlueScore(Hash, BlockLevel, u64),
+
+    #[error("the pruning proof last header {0} at level {2} is not the computed selected tip {1}")]
+    PruningProofSelectedTipNotLast(Hash, Hash, BlockLevel),
 
     #[error("provided pruning proof is weaker than local: {0}")]
     ProofWeaknessError(#[from] ProofWeakness),
@@ -56,6 +77,9 @@ pub enum PruningImportError {
 
     #[error("the imported multiset hash was expected to be {0} and was actually {1}")]
     ImportedMultisetHashMismatch(Hash, Hash),
+
+    #[error("expected pruning point {expected}, got {actual}")]
+    UnexpectedPruningPoint { expected: Hash, actual: Hash },
 
     #[error("pruning import data lead to validation rule error")]
     PruningImportRuleError(#[from] RuleError),
@@ -86,6 +110,21 @@ pub enum PruningImportError {
 
     #[error("got trusted block {0} in the future of the pruning point {1}")]
     TrustedBlockInPruningPointFuture(Hash, Hash),
+
+    #[error("missing pruning point selected-parent chain block {0} in trusted data")]
+    MissingPruningPointChainSegment(Hash),
+
+    #[error("unexpected header-only pruning point chain segment block {0}")]
+    UnexpectedPruningPointChainSegmentBlock(Hash),
+
+    #[error("trusted block {0} selected parent {1} is missing from reachability parents")]
+    TrustedBlockSelectedParentMissing(Hash, Hash),
+
+    #[error("SMT root mismatch: expected {expected}, computed {computed}")]
+    SmtRootMismatch { expected: Hash, computed: Hash },
+
+    #[error("SMT store error: {0}")]
+    SmtStoreError(String),
 }
 
 #[derive(Error, Debug, Clone)]

@@ -30,14 +30,14 @@ message TransactionMessage{
   SubnetworkId subnetworkId = 5;
   uint64 gas = 6;
   bytes payload = 8;
-  uint64 mass = 9;
+  uint64 storage_mass = 9;
 }
 
 message TransactionInput{
   Outpoint previousOutpoint = 1;
   bytes signatureScript = 2;
   uint64 sequence = 3;
-  uint32 sigOpCount = 4;
+  uint32 compute_commit = 4;
 }
 
 message Outpoint{
@@ -53,9 +53,15 @@ message ScriptPublicKey {
   uint32 version = 2;
 }
 
+message CovenantBinding{
+  uint32 authorizingInput = 1;
+  Hash covenantId = 2;
+}
+
 message TransactionOutput{
   uint64 value = 1;
   ScriptPublicKey scriptPublicKey = 2;
+  CovenantBinding covenant = 3;
 }
 
 message BlockMessage{
@@ -151,6 +157,13 @@ message DoneHeadersMessage{
 
 message RequestRelayBlocksMessage{
   repeated Hash hashes = 1;
+  // Bit t set: the requester rebuilds PoM proofs of tier t, blocks of that tier may come without
+  // pom_proof and pom_proof_deduped. Peers that do not know the field send the full proof.
+  uint32 rebuildable_tiers = 2;
+}
+
+message BlockNotFoundMessage{
+  Hash hash = 1;
 }
 
 message RequestTransactionsMessage {
@@ -217,6 +230,7 @@ message UtxoEntry {
   // Coin-age (holder-reward v3) anchor. Presence-tracked: absent (old peer) falls back to
   // blockDaaScore — the pre-H4 invariant; present is taken verbatim (a genuine 0 stays 0).
   optional uint64 effectiveDaaScore = 5;
+  Hash covenantId = 6;
 }
 
 message RequestNextPruningPointUtxoSetChunkMessage {
@@ -247,11 +261,6 @@ message RequestBlockBodiesMessage{
 message UnexpectedPruningPointMessage{
 }
 
-message IbdBlockLocatorMessage {
-  Hash targetHash = 1;
-  repeated Hash blockLocatorHashes = 2;
-}
-
 message RequestIBDChainBlockLocatorMessage{
   Hash lowHash = 1;
   Hash highHash = 2;
@@ -267,13 +276,6 @@ message RequestAntipastMessage{
   Hash contextHash = 2;
 }
 
-message IbdBlockLocatorHighestHashMessage {
-  Hash highestHash = 1;
-}
-
-message IbdBlockLocatorHighestHashNotFoundMessage {
-}
-
 message BlockHeadersMessage {
   repeated BlockHeader blockHeaders = 1;
 }
@@ -282,20 +284,6 @@ message RequestPruningPointAndItsAnticoneMessage {
 }
 
 message RequestNextPruningPointAndItsAnticoneBlocksMessage{
-}
-
-// TODO: remove once v4 is obsolete
-message BlockWithTrustedDataMessage {
-  BlockMessage block = 1;
-  uint64 daaScore = 2;
-  repeated DaaBlock daaWindow = 3;
-  repeated BlockGhostdagDataHashPair ghostdagData = 4;
-}
-
-// TODO: rename to `TrustedBlock` once v5 is obsolete
-message DaaBlock {
-  BlockMessage block = 3;
-  GhostdagData ghostdagData = 2;
 }
 
 // TODO: rename to `TrustedHeader` once v5 is obsolete
@@ -338,6 +326,14 @@ message PruningPointProofMessage {
   repeated PruningPointProofHeaderArray headers = 1;
 }
 
+message PruningPointProofChunkMessage {
+  repeated BlockHeader chunk = 1;
+  uint32 level = 2;
+}
+
+message PruningPointProofChunksEndMessage {
+}
+
 message PruningPointProofHeaderArray {
   repeated BlockHeader headers = 1;
 }
@@ -354,6 +350,13 @@ message BlockWithTrustedDataV4Message {
 message TrustedDataMessage {
   repeated DaaBlockV4 daaWindow = 1; // TODO: rename to `trustedSubDag` once v5 is obsolete
   repeated BlockGhostdagDataHashPair ghostdagData = 2; // TODO: remove once v5 is obsolete
+}
+
+message TrustedDataChunkMessage {
+  repeated DaaBlockV4 headers = 1;
+}
+
+message TrustedDataChunksEndMessage {
 }
 
 // H6 sealed service state: a fresh node downloads every finality-flushed service-bond row
@@ -385,4 +388,28 @@ message ProductionIndexSnapshotChunkMessage {
 }
 
 message DoneProductionIndexSnapshotChunksMessage {
+}
+
+// SMT state sync (KIP-21 IBD)
+
+message RequestPruningPointSmtStateMessage {
+  Hash pruningPointHash = 1;
+}
+
+message SmtMetadataMessage {
+  bytes data = 1;                  // 96 bytes: lanes_root || payload_and_ctx_digest || parent_seq_commit
+  uint64 activeLanesCount = 2;     // number of active lanes
+}
+
+message SmtLaneEntry {
+  bytes data = 1;         // 64 bytes: lane_key[32] || lane_tip[32]
+  uint64 blueScore = 2;
+  bytes proof = 3;        // optional: bitmap[32] || terminal_tag[1] || terminal_payload || siblings[N * 32]
+}
+
+message SmtLaneChunkMessage {
+  repeated SmtLaneEntry entries = 1;   // up to SMT_CHUNK_SIZE lane entries per chunk
+}
+
+message RequestNextPruningPointSmtChunkMessage {
 }

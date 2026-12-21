@@ -128,6 +128,13 @@ pub enum DatabaseStorePrefixes {
     UtxoIndexTips = 193,
     CirculatingSupply = 194,
 
+    // ---- SMT Versioned Store ----
+    SmtBranchVersions = 71,
+    SmtLaneVersions = 73,
+    SmtScoreIndex = 74,
+    SmtSyncFlag = 75,
+    SmtSeqCommitMeta = 76,
+
     // ---- PoM possession proof ----
     /// Reserved: PoM possession proofs used to live here (block_hash → bincode(PomProof)); they
     /// now live in the `pom-proofs.ring` file next to the database and this prefix is purged at
@@ -157,6 +164,8 @@ pub enum DatabaseStorePrefixes {
     ProductionImportedWindow = 204,
     /// Tier reserve after each UTXO-valid chain block: block hash → sompi.
     TierReserve = 205,
+    /// KRX rates published up to each UTXO-valid chain block: block hash → rates.
+    KrxRates = 206,
 
     // ---- Separator ----
     /// Reserved as a separator

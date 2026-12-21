@@ -1,0 +1,38 @@
+[package]
+name = "keryx-smt-store"
+description = "SMT versioned store — persistent fork-aware DB layer"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+include.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+keryx-consensus-core.workspace = true
+keryx-core.workspace = true
+keryx-database.workspace = true
+keryx-hashes = { workspace = true, features = ["zerocopy"] }
+keryx-seq-commit.workspace = true
+keryx-smt.workspace = true
+keryx-utils.workspace = true
+log = { workspace = true, features = ["kv_std"] }
+parking_lot.workspace = true
+rayon.workspace = true
+rocksdb.workspace = true
+self_cell.workspace = true
+zerocopy = { workspace = true }
+
+[dev-dependencies]
+keryx-database.workspace = true
+keryx-hashes = { workspace = true, features = ["zerocopy"] }
+keryx-seq-commit.workspace = true
+keryx-smt = { workspace = true, features = ["test-utils"] }
+rand.workspace = true
+
+[features]
+test-smt-pruning-diagnostics = []
+
+[lints]
+workspace = true

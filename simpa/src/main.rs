@@ -1,3 +1,4 @@
+#![allow(clippy::arithmetic_side_effects)]
 use async_channel::unbounded;
 use clap::Parser;
 use futures::{Future, future::try_join_all};
@@ -31,11 +32,10 @@ use keryx_database::{create_temp_db, load_existing_db};
 use keryx_hashes::Hash;
 use keryx_perf_monitor::{builder::Builder, counters::CountersSnapshot};
 use keryx_utils::fd_budget;
-use simulator::network::KaspaNetworkSimulator;
+use simpa::simulator::network::KaspaNetworkSimulator;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 mod blocks_json;
-pub mod simulator;
 
 /// Kaspa Network Simulator
 #[derive(Parser, Debug)]
@@ -394,11 +394,16 @@ fn apply_args_to_consensus_params(args: &Args, params: &mut Params) {
         params.timestamp_deviation_tolerance = 16;
         params.difficulty_window_size = params.difficulty_window_size.min(32);
 
-        params.ghostdag_k = 20;
+        params.ghostdag_k = 60; // the pre-H3 coinbase cap is K + 2
         params.finality_depth = 100 * 2;
         params.merge_depth = 64 * 2;
         params.mergeset_size_limit = 32 * 2;
         params.pruning_depth = 100 * 2 * 2 + 50;
+        params.ratio_reward_window = 100;
+        params.ratio_reward_window_daa = 100;
+        params.service_burnable_window_daa = 100;
+
+        params.toccata_activation = ForkActivation::new(1000);
 
         info!("Setting pruning depth to {:?}", params.pruning_depth());
     }

@@ -26,10 +26,11 @@ keryx-consensus-core.workspace = true
 keryx-mining-errors.workspace = true
 keryx-hashes.workspace = true
 keryx-math.workspace = true
-keryx-utils.workspace = true
+keryx-utils = { workspace = true, features = ["peer-id"] }
 keryx-utils-tower.workspace = true
 
 borsh.workspace = true
+bytes.workspace = true
 ctrlc.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 h2.workspace = true
@@ -37,17 +38,22 @@ itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
+prost-types.workspace = true
 rand.workspace = true
 seqlock.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [ "rt-multi-thread", "macros", "signal" ] }
 tokio-stream = { workspace = true, features = ["net"] }
-tonic = { workspace = true, features = ["tls", "gzip"] }
+tonic = { workspace = true, features = ["gzip"] }
+tonic-prost.workspace = true
 uuid.workspace = true
 
 [build-dependencies]
-tonic-build = { workspace = true, features = ["prost"] }
+heck = "0.5.0"
+prost.workspace = true
+prost-types.workspace = true
+tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
 hex.workspace = true

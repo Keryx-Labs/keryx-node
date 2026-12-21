@@ -5,13 +5,15 @@ use crate::pb::{
 };
 use crate::{ConnectionInitializer, Router};
 use futures::FutureExt;
-use keryx_core::{debug, info};
+use keryx_core::{debug, info, warn};
 use keryx_utils::networking::NetAddress;
 use keryx_utils_tower::{
     counters::TowerConnectionCounters,
-    middleware::{BodyExt, CountBytesBody, MapRequestBodyLayer, MapResponseBodyLayer, ServiceBuilder},
+    middleware::{CountBytesBody, MapRequestBodyLayer, MapResponseBodyLayer, ServiceBuilder},
 };
-use std::net::ToSocketAddrs;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,7 +44,68 @@ pub enum ConnectionError {
 }
 
 /// Maximum P2P decoded gRPC message size to send and receive
-const P2P_MAX_MESSAGE_SIZE: usize = 1024 * 1024 * 1024; // 1GB
+const P2P_MAX_MESSAGE_SIZE: usize = 40 * 1024 * 1024; // 40 MiB
+
+fn p2p_server<T: ProtoP2p>(service: T) -> ProtoP2pServer<T> {
+    ProtoP2pServer::new(service)
+        .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+        .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+        .max_decoding_message_size(P2P_MAX_MESSAGE_SIZE)
+}
+
+const MAX_PENDING_INBOUND_HANDSHAKES: usize = 32;
+const MAX_PENDING_INBOUND_HANDSHAKES_PER_IP: usize = 2;
+
+#[derive(Debug, Default)]
+struct PendingInboundHandshakes {
+    total: usize,
+    by_ip: HashMap<IpAddr, usize>,
+}
+
+impl PendingInboundHandshakes {
+    fn try_reserve(&mut self, ip: IpAddr) -> bool {
+        let ip_count = self.by_ip.get(&ip).copied().unwrap_or_default();
+        if self.total >= MAX_PENDING_INBOUND_HANDSHAKES || ip_count >= MAX_PENDING_INBOUND_HANDSHAKES_PER_IP {
+            return false;
+        }
+
+        #[allow(clippy::arithmetic_side_effects, reason = "The preceding checks bound these values by 32 and 2.")]
+        {
+            self.total += 1;
+            self.by_ip.insert(ip, ip_count + 1);
+        }
+        true
+    }
+
+    fn release(&mut self, ip: IpAddr) {
+        self.total = self.total.checked_sub(1).expect("a pending inbound handshake reservation must exist");
+        let remove = {
+            let count = self.by_ip.get_mut(&ip).expect("a pending inbound handshake IP reservation must exist");
+            *count = count.checked_sub(1).expect("a pending inbound handshake IP reservation must exist");
+            *count == 0
+        };
+        if remove {
+            self.by_ip.remove(&ip);
+        }
+    }
+}
+
+struct PendingInboundHandshakeGuard {
+    pending: Arc<Mutex<PendingInboundHandshakes>>,
+    ip: IpAddr,
+}
+
+impl PendingInboundHandshakeGuard {
+    fn try_new(pending: Arc<Mutex<PendingInboundHandshakes>>, ip: IpAddr) -> Option<Self> {
+        if pending.lock().try_reserve(ip) { Some(Self { pending, ip }) } else { None }
+    }
+}
+
+impl Drop for PendingInboundHandshakeGuard {
+    fn drop(&mut self) {
+        self.pending.lock().release(self.ip);
+    }
+}
 
 /// Handles Router creation for both server and client-side new connections
 #[derive(Clone)]
@@ -51,6 +114,7 @@ pub struct ConnectionHandler {
     hub_sender: MpscSender<HubEvent>,
     initializer: Arc<dyn ConnectionInitializer>,
     counters: Arc<TowerConnectionCounters>,
+    pending_inbound_handshakes: Arc<Mutex<PendingInboundHandshakes>>,
 }
 
 impl ConnectionHandler {
@@ -59,7 +123,7 @@ impl ConnectionHandler {
         initializer: Arc<dyn ConnectionInitializer>,
         counters: Arc<TowerConnectionCounters>,
     ) -> Self {
-        Self { hub_sender, initializer, counters }
+        Self { hub_sender, initializer, counters, pending_inbound_handshakes: Default::default() }
     }
 
     /// Launches a P2P server listener loop
@@ -72,10 +136,7 @@ impl ConnectionHandler {
         let bytes_rx = self.counters.bytes_rx.clone();
 
         tokio::spawn(async move {
-            let proto_server = ProtoP2pServer::new(connection_handler)
-                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-                .send_compressed(tonic::codec::CompressionEncoding::Gzip)
-                .max_decoding_message_size(P2P_MAX_MESSAGE_SIZE);
+            let proto_server = p2p_server(connection_handler);
 
             // Inbound connections had no keepalive at all, so a NAT or firewall dropping its state
             // left a half-open connection that only the 30s ping flow would eventually notice —
@@ -86,8 +147,8 @@ impl ConnectionHandler {
                 .tcp_keepalive(Some(Duration::from_millis(Self::keep_alive())))
                 .http2_keepalive_interval(Some(Duration::from_millis(Self::http2_keep_alive_interval())))
                 .http2_keepalive_timeout(Some(Duration::from_millis(Self::http2_keep_alive_timeout())))
-                .layer(MapRequestBodyLayer::new(move |body| CountBytesBody::new(body, bytes_rx.clone()).boxed_unsync()))
-                .layer(MapResponseBodyLayer::new(move |body| CountBytesBody::new(body, bytes_tx.clone())))
+                .layer(MapRequestBodyLayer::new(move |body| tonic::body::Body::new(CountBytesBody::new(body, bytes_rx.clone()))))
+                .layer(MapResponseBodyLayer::new(move |body| tonic::body::Body::new(CountBytesBody::new(body, bytes_tx.clone()))))
                 .add_service(proto_server)
                 .serve_with_shutdown(serve_address.into(), termination_receiver.map(drop))
                 .await;
@@ -118,8 +179,12 @@ impl ConnectionHandler {
             .await?;
 
         let channel = ServiceBuilder::new()
-            .layer(MapResponseBodyLayer::new(move |body| CountBytesBody::new(body, self.counters.bytes_rx.clone())))
-            .layer(MapRequestBodyLayer::new(move |body| CountBytesBody::new(body, self.counters.bytes_tx.clone()).boxed_unsync()))
+            .layer(MapResponseBodyLayer::new(move |body| {
+                tonic::body::Body::new(CountBytesBody::new(body, self.counters.bytes_rx.clone()))
+            }))
+            .layer(MapRequestBodyLayer::new(move |body| {
+                tonic::body::Body::new(CountBytesBody::new(body, self.counters.bytes_tx.clone()))
+            }))
             .service(channel);
 
         let mut client = ProtoP2pClient::new(channel)
@@ -127,8 +192,10 @@ impl ConnectionHandler {
             .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
             .max_decoding_message_size(P2P_MAX_MESSAGE_SIZE);
 
-        let (outgoing_route, outgoing_receiver) = mpsc_channel(Self::outgoing_network_channel_size());
-        let incoming_stream = client.message_stream(ReceiverStream::new(outgoing_receiver)).await?.into_inner();
+        let (outgoing_route, outgoing_receiver) = mpsc_channel::<super::router::QueuedMessage>(Self::outgoing_network_channel_size());
+        // Polling the outgoing stream takes a queued message and drops its memory permit.
+        let incoming_stream =
+            client.message_stream(ReceiverStream::new(outgoing_receiver).map(|queued| queued.into_message())).await?.into_inner();
 
         let router = Router::new(socket_address, true, self.hub_sender.clone(), incoming_stream, outgoing_route).await;
 
@@ -158,9 +225,7 @@ impl ConnectionHandler {
         retry_attempts: u8,
         retry_interval: Duration,
     ) -> Result<Arc<Router>, ConnectionError> {
-        let mut counter = 0;
-        loop {
-            counter += 1;
+        for counter in 1u16.. {
             match self.connect(address.clone()).await {
                 Ok(router) => {
                     debug!("P2P, Client connected, peer: {:?}", address);
@@ -173,7 +238,7 @@ impl ConnectionHandler {
                 }
                 Err(err) => {
                     debug!("P2P, connect retry #{} failed with error {:?}, peer: {:?}", counter, err, address);
-                    if counter < retry_attempts {
+                    if counter < retry_attempts as u16 {
                         // Await `retry_interval` time before retrying
                         tokio::time::sleep(retry_interval).await;
                     } else {
@@ -183,6 +248,7 @@ impl ConnectionHandler {
                 }
             }
         }
+        unreachable!()
     }
 
     // TODO: revisit the below constants
@@ -236,17 +302,165 @@ impl ProtoP2p for ConnectionHandler {
             return Err(TonicStatus::new(tonic::Code::InvalidArgument, "Incoming connection opening request has no remote address"));
         };
 
+        // Bound pending handshakes globally and per source IP before allocating the router and its channels.
+        let inbound_handshake_guard =
+            PendingInboundHandshakeGuard::try_new(self.pending_inbound_handshakes.clone(), remote_address.ip().to_canonical())
+                .ok_or_else(|| TonicStatus::resource_exhausted("too many pending inbound handshakes"))?;
+
         // Build the in/out pipes
-        let (outgoing_route, outgoing_receiver) = mpsc_channel(Self::outgoing_network_channel_size());
+        let (outgoing_route, outgoing_receiver) = mpsc_channel::<super::router::QueuedMessage>(Self::outgoing_network_channel_size());
         let incoming_stream = request.into_inner();
 
         // Build the router object
         let router = Router::new(remote_address, false, self.hub_sender.clone(), incoming_stream, outgoing_route).await;
 
-        // Notify the central Hub about the new peer
-        self.hub_sender.send(HubEvent::NewPeer(router)).await.expect("hub receiver should never drop before senders");
+        let initializer = self.initializer.clone();
+        let hub_sender = self.hub_sender.clone();
+        tokio::spawn(async move {
+            // Hold the reservation until initialization and any failure cleanup complete.
+            let _inbound_handshake_guard = inbound_handshake_guard;
+            match initializer.initialize_connection(router.clone()).await {
+                Ok(()) => {
+                    hub_sender.send(HubEvent::NewPeer(router)).await.expect("hub receiver should never drop before senders");
+                }
+                Err(err) => {
+                    router.try_sending_reject_message(&err).await;
+                    router.close().await;
+
+                    match err {
+                        ProtocolError::LoopbackConnection(_)
+                        | ProtocolError::PeerAlreadyExists(_)
+                        | ProtocolError::VersionMismatch(_, ..=6)
+                        | ProtocolError::IgnorableReject(_) => {
+                            debug!("P2P, handshake failed for inbound peer {}: {}", router, err);
+                        }
+                        _ => {
+                            warn!("P2P, handshake failed for inbound peer {}: {}", router, err);
+                        }
+                    }
+                }
+            }
+        });
 
         // Give tonic a receiver stream (messages sent to it will be forwarded to the network peer)
-        Ok(Response::new(Box::pin(ReceiverStream::new(outgoing_receiver).map(Ok)) as Self::MessageStreamStream))
+        // Polling this stream takes a queued message and drops its memory permit.
+        Ok(Response::new(
+            Box::pin(ReceiverStream::new(outgoing_receiver).map(|queued| Ok(queued.into_message()))) as Self::MessageStreamStream
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    struct DecodeOne;
+
+    #[tonic::async_trait]
+    impl ProtoP2p for DecodeOne {
+        type MessageStreamStream = ReceiverStream<Result<KaspadMessage, TonicStatus>>;
+
+        async fn message_stream(
+            &self,
+            request: Request<Streaming<KaspadMessage>>,
+        ) -> Result<Response<Self::MessageStreamStream>, TonicStatus> {
+            let mut incoming = request.into_inner();
+            incoming.message().await?;
+            let (_sender, receiver) = mpsc_channel(1);
+            Ok(Response::new(ReceiverStream::new(receiver)))
+        }
+    }
+
+    async fn send_gzip_message(message: KaspadMessage) -> Result<(), TonicStatus> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_sender, shutdown_receiver) = oneshot_channel();
+        let server = tokio::spawn(async move {
+            TonicServer::builder()
+                .add_service(p2p_server(DecodeOne))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move { shutdown_receiver.await.unwrap() })
+                .await
+                .unwrap();
+        });
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap().connect().await.unwrap();
+        let mut client = ProtoP2pClient::new(channel)
+            .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+            .max_encoding_message_size(P2P_MAX_MESSAGE_SIZE + 1024);
+        let result = client.message_stream(tokio_stream::once(message)).await.map(drop);
+        shutdown_sender.send(()).unwrap();
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn gzip_repeated_headers_are_rejected_before_decode() {
+        let count = crate::codec::P2P_MAX_ESTIMATED_DECODED_ALLOCATION_BYTES / std::mem::size_of::<crate::pb::BlockHeader>() + 1;
+        let message = KaspadMessage {
+            payload: Some(crate::pb::kaspad_message::Payload::BlockHeaders(crate::pb::BlockHeadersMessage {
+                block_headers: vec![Default::default(); count],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(send_gzip_message(message).await.unwrap_err().code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[tokio::test]
+    async fn gzip_small_version_message_is_accepted() {
+        let message =
+            KaspadMessage { payload: Some(crate::pb::kaspad_message::Payload::Version(Default::default())), ..Default::default() };
+        assert!(send_gzip_message(message).await.is_ok());
+    }
+
+    #[test]
+    fn pending_inbound_handshake_limits_and_reuses_slots() {
+        let pending = Arc::new(Mutex::new(PendingInboundHandshakes::default()));
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let first = PendingInboundHandshakeGuard::try_new(pending.clone(), ip).unwrap();
+        let second = PendingInboundHandshakeGuard::try_new(pending.clone(), ip).unwrap();
+        assert!(PendingInboundHandshakeGuard::try_new(pending.clone(), ip).is_none());
+
+        drop(first);
+        let replacement = PendingInboundHandshakeGuard::try_new(pending.clone(), ip).unwrap();
+        drop((second, replacement));
+
+        let mut guards = Vec::with_capacity(MAX_PENDING_INBOUND_HANDSHAKES);
+        for i in 0..MAX_PENDING_INBOUND_HANDSHAKES {
+            let ip = IpAddr::V6(Ipv6Addr::from(u128::try_from(i).unwrap()));
+            guards.push(PendingInboundHandshakeGuard::try_new(pending.clone(), ip).unwrap());
+        }
+        let next_ip = IpAddr::V6(Ipv6Addr::from(u128::try_from(MAX_PENDING_INBOUND_HANDSHAKES).unwrap()));
+        assert!(PendingInboundHandshakeGuard::try_new(pending.clone(), next_ip).is_none());
+
+        drop(guards);
+        let pending = pending.lock();
+        assert_eq!(pending.total, 0);
+        assert!(pending.by_ip.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_inbound_handshake_is_released_on_task_abort() {
+        let pending = Arc::new(Mutex::new(PendingInboundHandshakes::default()));
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let guard = PendingInboundHandshakeGuard::try_new(pending.clone(), ip).unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            started_tx.send(()).unwrap();
+            futures::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let pending = pending.lock();
+        assert_eq!(pending.total, 0);
+        assert!(pending.by_ip.is_empty());
     }
 }

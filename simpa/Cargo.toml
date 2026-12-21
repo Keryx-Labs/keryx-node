@@ -42,6 +42,9 @@ serde.workspace = true
 faster-hex.workspace = true
 keryx-testing-integration.workspace = true
 
+[dev-dependencies]
+keryx-consensus = { workspace = true, features = ["test-smt-pruning-diagnostics"] }
+keryx-smt-store = { workspace = true, features = ["test-smt-pruning-diagnostics"] }
 
 [features]
 heap = ["dhat", "keryx-alloc/heap"]

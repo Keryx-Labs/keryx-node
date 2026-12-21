@@ -494,11 +494,15 @@ from!(item: RpcResult<&keryx_rpc_core::GetAwaitedOpeningsResponse>, protowire::G
             .collect(),
         closed_requests: item.closed_requests.iter().map(|h| h.to_string()).collect(),
         requests_checked: item.requests_checked,
+        undrawn_requests: item.undrawn_requests.iter().map(|h| h.to_string()).collect(),
         error: None,
     }
 });
 
 from!(item: &keryx_rpc_core::GetTierReserveRequest, protowire::GetTierReserveRequestMessage, {
+    Self { block_hash: item.block_hash.map(|h| h.to_string()).unwrap_or_default() }
+});
+from!(item: &keryx_rpc_core::GetKrxRateRequest, protowire::GetKrxRateRequestMessage, {
     Self { block_hash: item.block_hash.map(|h| h.to_string()).unwrap_or_default() }
 });
 from!(item: RpcResult<&keryx_rpc_core::GetTierReserveResponse>, protowire::GetTierReserveResponseMessage, {
@@ -508,6 +512,28 @@ from!(item: RpcResult<&keryx_rpc_core::GetTierReserveResponse>, protowire::GetTi
         active: item.active,
         reserve: item.reserve,
         ask_average: item.ask_average,
+        error: None,
+    }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetKrxRateResponse>, protowire::GetKrxRateResponseMessage, {
+    Self {
+        block_hash: item.block_hash.to_string(),
+        daa_score: item.daa_score,
+        active: item.active,
+        rate: item.rate,
+        accepted_rate: item.accepted_rate,
+        error: None,
+    }
+});
+
+from!(item: &keryx_rpc_core::GetRequestPromptRequest, protowire::GetRequestPromptRequestMessage, {
+    Self { request_hash: item.request_hash.to_string() }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetRequestPromptResponse>, protowire::GetRequestPromptResponseMessage, {
+    Self {
+        parts_total: item.parts_total,
+        parts_accepted: item.parts_accepted,
+        sealed_prompt: item.sealed_prompt.clone(),
         error: None,
     }
 });
@@ -547,6 +573,22 @@ from!(item: &keryx_rpc_core::GetCurrentBlockColorRequest, protowire::GetCurrentB
 });
 from!(item: RpcResult<&keryx_rpc_core::GetCurrentBlockColorResponse>, protowire::GetCurrentBlockColorResponseMessage, {
     Self { blue: item.blue, error: None }
+});
+
+from!(item: &keryx_rpc_core::GetBlockRewardInfoRequest, protowire::GetBlockRewardInfoRequestMessage, {
+    Self {
+        hash: item.hash.to_string()
+    }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetBlockRewardInfoResponse>, protowire::GetBlockRewardInfoResponseMessage, {
+    Self {
+        header: Some((&item.header).into()),
+        block_color: item.block_color.into(),
+        confirmation_count: item.confirmation_count,
+        merging_chain_block_hash: item.merging_chain_block_hash.as_ref().map(|x| x.to_string()),
+        reward_amount: item.reward_amount,
+        error: None,
+    }
 });
 
 from!(item: &keryx_rpc_core::GetUtxoReturnAddressRequest, protowire::GetUtxoReturnAddressRequestMessage, {
@@ -694,6 +736,21 @@ from!(item: &keryx_rpc_core::NotifySinkBlueScoreChangedRequest, protowire::Notif
     Self { command: item.command.into() }
 });
 from!(RpcResult<&keryx_rpc_core::NotifySinkBlueScoreChangedResponse>, protowire::NotifySinkBlueScoreChangedResponseMessage);
+
+from!(item: &keryx_rpc_core::GetSeqCommitLaneProofRequest, protowire::GetSeqCommitLaneProofRequestMessage, {
+    Self { block_hash: item.block_hash.as_bytes().to_vec(), lane_key: item.lane_key.as_bytes().to_vec() }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetSeqCommitLaneProofResponse>, protowire::GetSeqCommitLaneProofResponseMessage, {
+    Self {
+        smt_proof: item.smt_proof.clone(),
+        lane_tip: item.lane.as_ref().map(|l| l.tip.as_bytes().to_vec()),
+        lane_blue_score: item.lane.as_ref().map(|l| l.blue_score),
+        payload_and_ctx_digest: item.payload_and_ctx_digest.as_bytes().to_vec(),
+        parent_seq_commit: item.parent_seq_commit.as_bytes().to_vec(),
+        inactivity_shortcut: item.inactivity_shortcut.as_bytes().to_vec(),
+        error: None,
+    }
+});
 
 // ----------------------------------------------------------------------------
 // protowire to rpc_core
@@ -1149,10 +1206,14 @@ try_from!(item: &protowire::GetAwaitedOpeningsResponseMessage, RpcResult<keryx_r
             .collect::<RpcResult<Vec<_>>>()?,
         closed_requests: item.closed_requests.iter().map(|h| RpcHash::from_str(h)).collect::<Result<Vec<_>, _>>()?,
         requests_checked: item.requests_checked,
+        undrawn_requests: item.undrawn_requests.iter().map(|h| RpcHash::from_str(h)).collect::<Result<Vec<_>, _>>()?,
     }
 });
 
 try_from!(item: &protowire::GetTierReserveRequestMessage, keryx_rpc_core::GetTierReserveRequest, {
+    Self { block_hash: if item.block_hash.is_empty() { None } else { Some(RpcHash::from_str(&item.block_hash)?) } }
+});
+try_from!(item: &protowire::GetKrxRateRequestMessage, keryx_rpc_core::GetKrxRateRequest, {
     Self { block_hash: if item.block_hash.is_empty() { None } else { Some(RpcHash::from_str(&item.block_hash)?) } }
 });
 try_from!(item: &protowire::GetTierReserveResponseMessage, RpcResult<keryx_rpc_core::GetTierReserveResponse>, {
@@ -1163,6 +1224,22 @@ try_from!(item: &protowire::GetTierReserveResponseMessage, RpcResult<keryx_rpc_c
         reserve: item.reserve,
         ask_average: item.ask_average,
     }
+});
+try_from!(item: &protowire::GetKrxRateResponseMessage, RpcResult<keryx_rpc_core::GetKrxRateResponse>, {
+    Self {
+        block_hash: RpcHash::from_str(&item.block_hash)?,
+        daa_score: item.daa_score,
+        active: item.active,
+        rate: item.rate,
+        accepted_rate: item.accepted_rate,
+    }
+});
+
+try_from!(item: &protowire::GetRequestPromptRequestMessage, keryx_rpc_core::GetRequestPromptRequest, {
+    Self { request_hash: RpcHash::from_str(&item.request_hash)? }
+});
+try_from!(item: &protowire::GetRequestPromptResponseMessage, RpcResult<keryx_rpc_core::GetRequestPromptResponse>, {
+    Self { parts_total: item.parts_total, parts_accepted: item.parts_accepted, sealed_prompt: item.sealed_prompt.clone() }
 });
 
 try_from!(item: &protowire::GetDaaScoreTimestampEstimateRequestMessage, keryx_rpc_core::GetDaaScoreTimestampEstimateRequest , {
@@ -1206,6 +1283,24 @@ try_from!(item: &protowire::GetCurrentBlockColorRequestMessage, keryx_rpc_core::
 try_from!(item: &protowire::GetCurrentBlockColorResponseMessage, RpcResult<keryx_rpc_core::GetCurrentBlockColorResponse>, {
     Self {
         blue: item.blue
+    }
+});
+try_from!(item: &protowire::GetBlockRewardInfoRequestMessage, keryx_rpc_core::GetBlockRewardInfoRequest, {
+    Self {
+        hash: RpcHash::from_str(&item.hash)?
+    }
+});
+try_from!(item: &protowire::GetBlockRewardInfoResponseMessage, RpcResult<keryx_rpc_core::GetBlockRewardInfoResponse>, {
+    Self {
+        header: item
+            .header
+            .as_ref()
+            .ok_or_else(|| RpcError::MissingRpcFieldError("GetBlockRewardInfoResponseMessage".to_string(), "header".to_string()))?
+            .try_into()?,
+        block_color: item.block_color.into(),
+        confirmation_count: item.confirmation_count,
+        merging_chain_block_hash: item.merging_chain_block_hash.as_ref().map(|x| RpcHash::from_str(x)).transpose()?,
+        reward_amount: item.reward_amount,
     }
 });
 try_from!(item: &protowire::GetUtxoReturnAddressRequestMessage, keryx_rpc_core::GetUtxoReturnAddressRequest , {
@@ -1341,6 +1436,29 @@ try_from!(item: &protowire::NotifySinkBlueScoreChangedRequestMessage, keryx_rpc_
     Self { command: item.command.into() }
 });
 try_from!(&protowire::NotifySinkBlueScoreChangedResponseMessage, RpcResult<keryx_rpc_core::NotifySinkBlueScoreChangedResponse>);
+
+try_from!(item: &protowire::GetSeqCommitLaneProofRequestMessage, keryx_rpc_core::GetSeqCommitLaneProofRequest, {
+    Self { block_hash: hash_from_bytes(&item.block_hash)?, lane_key: hash_from_bytes(&item.lane_key)? }
+});
+try_from!(item: &protowire::GetSeqCommitLaneProofResponseMessage, RpcResult<keryx_rpc_core::GetSeqCommitLaneProofResponse>, {
+    Self {
+        smt_proof: item.smt_proof.clone(),
+        lane: if let (Some(tip), Some(blue_score)) = (item.lane_tip.as_ref(), item.lane_blue_score) {
+            Some(keryx_rpc_core::RpcLaneEntry { tip: hash_from_bytes(tip)?, blue_score })
+        } else {
+            None
+        },
+        payload_and_ctx_digest: hash_from_bytes(&item.payload_and_ctx_digest)?,
+        parent_seq_commit: hash_from_bytes(&item.parent_seq_commit)?,
+        inactivity_shortcut: hash_from_bytes(&item.inactivity_shortcut)?,
+    }
+});
+
+fn hash_from_bytes(bytes: &[u8]) -> RpcResult<RpcHash> {
+    <[u8; 32]>::try_from(bytes)
+        .map(RpcHash::from_bytes)
+        .map_err(|_| RpcError::General(format!("expected 32-byte hash, got {} bytes", bytes.len())))
+}
 
 // ----------------------------------------------------------------------------
 // Unit tests

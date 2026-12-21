@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    sync::Arc,
+};
 
 use super::BlockBodyProcessor;
 use crate::errors::{BlockProcessResult, RuleError};
@@ -24,8 +27,10 @@ use keryx_consensus_core::{
     pom_v3::verify_pom_proof_v3_container,
     pom_v4::verify_pom_proof_v4_container,
     pom_v5::{v5_pad_seed, verify_pom_proof_v5_container},
+    subnets::SubnetworkId,
     tx::TransactionOutpoint,
 };
+use keryx_consensus_core::config::params::ForkActivation;
 use keryx_database::prelude::StoreError;
 use keryx_hashes::Hash;
 use keryx_math::Uint256;
@@ -101,7 +106,7 @@ impl BlockBodyProcessor {
             false,
             true,
             false,
-            keryx_consensus_core::config::params::Lineup::at(self.h18_activation, block.header.daa_score),
+            keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, block.header.daa_score),
         )
             .ok_or(RuleError::BadBlockTask(Fail::Manifest))?;
         let (Some(chain), Some(prefix)) = (rules.chain.as_ref(), rules.prefix.as_ref()) else {
@@ -194,24 +199,35 @@ impl BlockBodyProcessor {
     }
 
     /// AI transactions must match the private-inference era of the block, trusted blocks included.
+    /// A block carries at most one request part.
     fn check_private_inference_era(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
+        let mut parts = 0usize;
         for tx in block.transactions.iter().skip(1) {
-            if let Err(v) = check_private_inference_era(tx, block.header.daa_score, self.private_inference_activation) {
+            if let Err(v) = check_private_inference_era(tx, block.header.daa_score, self.private_inference_activation, self.h19_activation) {
                 return Err(match v {
-                    PrivateEraViolation::RequestTooLongBeforeActivation(len) => RuleError::AiRequestTooLongBeforeActivation(tx.id(), len),
+                    PrivateEraViolation::RequestTooLongBeforeActivation(len) | PrivateEraViolation::RequestTooLongBeforeH19(len) => RuleError::AiRequestTooLongBeforeActivation(tx.id(), len),
                     PrivateEraViolation::ResponseBodyBeforeActivation(_) => RuleError::AiResponseBodyBeforeActivation(tx.id()),
+                    PrivateEraViolation::ResponseBodyTooLongBeforeH19(len) => RuleError::AiResponseBodyTooLong(tx.id(), len),
                     PrivateEraViolation::RequestNotPrivate(e) => RuleError::AiRequestNotPrivate(tx.id(), e),
                     PrivateEraViolation::ResponseWithoutBody => RuleError::AiResponseWithoutPrivateBody(tx.id()),
+                    PrivateEraViolation::RateBeforeH19 => RuleError::KrxRateBeforeActivation(tx.id()),
+                    PrivateEraViolation::BadRequestPart(e) => RuleError::BadAiRequestPart(tx.id(), e.to_string()),
                 });
             }
+            parts += tx.is_ai_request_part() as usize;
+        }
+        if parts > 1 {
+            return Err(RuleError::TooManyAiRequestParts(parts));
         }
         Ok(())
     }
 
     fn check_block_mass(self: &Arc<Self>, block: &Block) -> BlockProcessResult<Mass> {
+        let block_mass_limits = self.block_mass_limits.get(block.header.daa_score);
         let mut total_compute_mass: u64 = 0;
         let mut total_transient_mass: u64 = 0;
         let mut total_storage_mass: u64 = 0;
+        let mut lanes = HashMap::<SubnetworkId, u64>::new();
         for tx in block.transactions.iter() {
             // Calculate the non-contextual masses
             let NonContextualMasses { compute_mass, transient_mass } = self.mass_calculator.calc_non_contextual_masses(tx);
@@ -219,25 +235,50 @@ impl BlockBodyProcessor {
             // Read the storage mass commitment. This value cannot be computed here w/o UTXO context
             // so we use the commitment. Later on, when the transaction is verified in context, we use
             // the context to calculate the expected storage mass and verify it matches this commitment
-            let storage_mass_commitment = tx.mass();
+            let storage_mass_commitment = tx.storage_mass();
 
             // Sum over the various masses separately
             total_compute_mass = total_compute_mass.saturating_add(compute_mass);
             total_transient_mass = total_transient_mass.saturating_add(transient_mass);
             total_storage_mass = total_storage_mass.saturating_add(storage_mass_commitment);
 
-            // Verify all limits
-            if total_compute_mass > self.max_block_mass {
-                return Err(RuleError::ExceedsComputeMassLimit(total_compute_mass, self.max_block_mass));
+            // Verify each dimension against its own limit
+            if total_compute_mass > block_mass_limits.compute {
+                return Err(RuleError::ExceedsComputeMassLimit(total_compute_mass, block_mass_limits.compute));
             }
-            if total_transient_mass > self.max_block_mass {
-                return Err(RuleError::ExceedsTransientMassLimit(total_transient_mass, self.max_block_mass));
+            if total_transient_mass > block_mass_limits.transient {
+                return Err(RuleError::ExceedsTransientMassLimit(total_transient_mass, block_mass_limits.transient));
             }
-            if total_storage_mass > self.max_block_mass {
-                return Err(RuleError::ExceedsStorageMassLimit(total_storage_mass, self.max_block_mass));
+            if total_storage_mass > block_mass_limits.storage {
+                return Err(RuleError::ExceedsStorageMassLimit(total_storage_mass, block_mass_limits.storage));
+            }
+
+            // Pre-Toccata valid blocks contain only native non-coinbase txs with zero gas,
+            // so applying these lane/gas limits unconditionally is harmless before activation.
+            if !tx.is_coinbase() {
+                let occupied_lanes = lanes.len();
+                let gas = match lanes.entry(tx.subnetwork_id) {
+                    Entry::Occupied(mut entry) => {
+                        let gas = entry.get_mut();
+                        *gas = gas.saturating_add(tx.gas);
+                        *gas
+                    }
+                    Entry::Vacant(entry) => {
+                        if occupied_lanes >= self.block_lane_limits.lanes_per_block {
+                            return Err(RuleError::ExceedsLanesPerBlockLimit(
+                                occupied_lanes + 1,
+                                self.block_lane_limits.lanes_per_block,
+                            ));
+                        }
+                        *entry.insert(tx.gas)
+                    }
+                };
+                if gas > self.block_lane_limits.gas_per_lane {
+                    return Err(RuleError::ExceedsGasPerLaneLimit(tx.subnetwork_id, gas, self.block_lane_limits.gas_per_lane));
+                }
             }
         }
-        Ok((NonContextualMasses::new(total_compute_mass, total_transient_mass), ContextualMasses::new(total_storage_mass)))
+        Ok(Mass::new(NonContextualMasses::new(total_compute_mass, total_transient_mass), ContextualMasses::new(total_storage_mass)))
     }
 
     fn check_block_double_spends(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
@@ -268,7 +309,8 @@ impl BlockBodyProcessor {
 
     /// H6: every block must announce an escrow key AND a valid delegation cert — a schnorr
     /// signature by the payout key over the escrow key. There is no opt-out: a coinbase without
-    /// both is invalid past the gate. Skipped alongside PoW (simnet / tests).
+    /// both is invalid past the gate. From H19 the escrow key is also a valid public key. Skipped
+    /// alongside PoW (simnet / tests).
     fn check_escrow_delegation(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
         if self.skip_opoi || !self.pom_v3_activation.is_active(block.header.daa_score) {
             return Ok(());
@@ -281,6 +323,7 @@ impl BlockBodyProcessor {
         ) else {
             return Err(RuleError::MissingEscrowDelegation);
         };
+        check_escrow_key(&escrow_pubkey, block.header.daa_score, self.h19_activation)?;
         let spk = &coinbase.miner_data.script_public_key;
         if !self.coinbase_manager.verify_escrow_delegation_cached(spk.version(), spk.script(), &escrow_pubkey, &esig) {
             return Err(RuleError::BadEscrowDelegation);
@@ -356,7 +399,7 @@ impl BlockBodyProcessor {
         let pom_v3 = self.pom_v3_activation.is_active(header.daa_score);
         let pom_v4 = self.pom_v4_activation.is_active(header.daa_score);
         let tiers = pom_tiers(
-            self.h18_activation.is_active(header.daa_score),
+            keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score),
             self.private_inference_activation.is_active(header.daa_score),
             pom_v3,
             self.h5_activation.is_active(header.daa_score),
@@ -406,7 +449,7 @@ impl BlockBodyProcessor {
             let n_pad = keryx_consensus_core::config::params::pom_v5_pad_tiles(
                 proof.tier,
                 self.pad_margin_activation.is_active(header.daa_score),
-                keryx_consensus_core::config::params::Lineup::at(self.h18_activation, header.daa_score),
+                keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score),
             );
             let pad_seed = v5_pad_seed(proof.tier, &tier.model_id, &tier.root);
             return verify_pom_proof_v5_container(seed, proof, tier.chunks, &tier.root, &pad_seed, n_pad, &target, final_hash)
@@ -467,6 +510,14 @@ impl BlockBodyProcessor {
     }
 }
 
+/// From H19 an announced escrow key must be a valid public key.
+fn check_escrow_key(escrow_pubkey: &[u8; 32], daa_score: u64, h19_activation: ForkActivation) -> BlockProcessResult<()> {
+    if h19_activation.is_active(daa_score) && !keryx_consensus_core::collateral::is_valid_escrow_pubkey(escrow_pubkey) {
+        return Err(RuleError::InvalidEscrowKey);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -478,14 +529,43 @@ mod tests {
     use keryx_consensus_core::{
         api::{BlockValidationFutures, ConsensusApi},
         block::MutableBlock,
+        constants::TX_VERSION_TOCCATA,
         header::Header,
         merkle::calc_hash_merkle_root,
-        subnets::{SUBNETWORK_ID_COINBASE, SUBNETWORK_ID_NATIVE},
-        tx::{ScriptPublicKey, Transaction, TransactionId, TransactionInput, TransactionOutpoint, TransactionOutput, scriptvec},
+        subnets::{SUBNETWORK_ID_COINBASE, SUBNETWORK_ID_NATIVE, SubnetworkId},
+        tx::{
+            ComputeCommit, ScriptPublicKey, Transaction, TransactionId, TransactionInput, TransactionOutpoint, TransactionOutput,
+            scriptvec,
+        },
     };
     use keryx_core::assert_match;
     use keryx_hashes::Hash;
     use keryx_inference;
+
+    fn lane(index: u8) -> SubnetworkId {
+        SubnetworkId::from_namespace([0, 0, 0, index])
+    }
+
+    fn toccata_lane_tx(index: u8, lane: SubnetworkId, gas: u64) -> Transaction {
+        let input = TransactionInput {
+            previous_outpoint: TransactionOutpoint { transaction_id: TransactionId::from_slice(&[index; 32]), index: 0 },
+            signature_script: vec![],
+            sequence: u64::MAX,
+            compute_commit: ComputeCommit::ComputeBudget(0.into()),
+        };
+        let output = TransactionOutput { value: 1, script_public_key: ScriptPublicKey::new(0, scriptvec!(0u8)), covenant: None };
+        Transaction::new(TX_VERSION_TOCCATA, vec![input], vec![output], 0, lane, gas, vec![])
+    }
+
+    #[test]
+    fn escrow_keys_are_checked_from_h19() {
+        let (invalid, valid) = ([0x11u8; 32], [0x22u8; 32]);
+        let gate = super::ForkActivation::new(100);
+        assert!(super::check_escrow_key(&invalid, 99, gate).is_ok());
+        assert!(matches!(super::check_escrow_key(&invalid, 100, gate), Err(super::RuleError::InvalidEscrowKey)));
+        assert!(super::check_escrow_key(&valid, 100, gate).is_ok());
+        assert!(super::check_escrow_key(&invalid, u64::MAX - 1, super::ForkActivation::never()).is_ok());
+    }
 
     #[test]
     fn validate_body_in_isolation_test() {
@@ -514,6 +594,7 @@ mod tests {
                             0xba, 0x30, 0xcd, 0x5a, 0x4b, 0x87
                         ),
                     ),
+                    covenant: None,
                 }],
                 0,
                 SUBNETWORK_ID_COINBASE,
@@ -533,7 +614,7 @@ mod tests {
                             },
                             signature_script: vec![],
                             sequence: u64::MAX,
-                            sig_op_count: 0,
+                            compute_commit: ComputeCommit::SigopCount(0.into()),
                         },
                         TransactionInput {
                             previous_outpoint: TransactionOutpoint {
@@ -545,7 +626,7 @@ mod tests {
                             },
                             signature_script: vec![],
                             sequence: u64::MAX,
-                            sig_op_count: 0,
+                            compute_commit: ComputeCommit::SigopCount(0.into()),
                         },
                     ],
                     vec![],
@@ -578,7 +659,7 @@ mod tests {
                             0x25, 0xf8, 0x7c, 0x16, 0x1b, 0xc6, 0xf8, 0xa6, 0x30, 0x12, 0x1d, 0xf2, 0xb3, 0xd3, // 65-byte pubkey
                         ],
                         sequence: u64::MAX,
-                        sig_op_count: 0,
+                        compute_commit: ComputeCommit::SigopCount(0.into()),
                     }],
                     vec![
                         TransactionOutput {
@@ -594,6 +675,7 @@ mod tests {
                                     0xac  // OP_CHECKSIG
                                 ),
                             ),
+                            covenant: None,
                         },
                         TransactionOutput {
                             value: 0x108e20f00,
@@ -608,6 +690,7 @@ mod tests {
                                     0xac  // OP_CHECKSIG
                                 ),
                             ),
+                            covenant: None,
                         },
                     ],
                     0,
@@ -638,7 +721,7 @@ mod tests {
                             0xa4, 0x63, 0x1e, 0xe3, 0x95, 0x60, 0x63, 0x9d, 0xb4, 0x62, 0xe9, 0xcb, 0x85, 0x0f, // 65-byte pubkey
                         ],
                         sequence: u64::MAX,
-                        sig_op_count: 0,
+                        compute_commit: ComputeCommit::SigopCount(0.into()),
                     }],
                     vec![
                         TransactionOutput {
@@ -654,6 +737,7 @@ mod tests {
                                     0xac  // OP_CHECKSIG
                                 ),
                             ),
+                            covenant: None,
                         },
                         TransactionOutput {
                             value: 0x11d260c0,
@@ -668,6 +752,7 @@ mod tests {
                                     0xac  // OP_CHECKSIG
                                 ),
                             ),
+                            covenant: None,
                         },
                     ],
                     0,
@@ -699,7 +784,7 @@ mod tests {
                             0xaa, 0xd3, 0xe0, 0x63, 0xce, 0x6a, 0xf4, 0xcf, 0xaa, 0xea, 0x4e, 0xa1, 0x4f, 0xbb, // 65-byte pubkey
                         ],
                         sequence: u64::MAX,
-                        sig_op_count: 0,
+                        compute_commit: ComputeCommit::SigopCount(0.into()),
                     }],
                     vec![TransactionOutput {
                         value: 0xf4240,
@@ -714,6 +799,7 @@ mod tests {
                                 0xac  // OP_CHECKSIG
                             ),
                         ),
+                        covenant: None,
                     }],
                     0,
                     SUBNETWORK_ID_NATIVE,
@@ -765,10 +851,29 @@ mod tests {
 
         let mut block = example_block.clone();
         let txs = &mut block.transactions;
-        txs[1].inputs[0].sig_op_count = 255;
-        txs[1].inputs[1].sig_op_count = 255;
+        txs[1].inputs[0].compute_commit = ComputeCommit::SigopCount(255.into());
+        txs[1].inputs[1].compute_commit = ComputeCommit::SigopCount(255.into());
         block.header.hash_merkle_root = calc_hash_merkle_root(txs.iter());
         assert_match!(body_processor.validate_body_in_isolation(&block.to_immutable(), false), Err(RuleError::ExceedsComputeMassLimit(_, _)));
+
+        let mut block = example_block.clone();
+        block.transactions =
+            vec![block.transactions[0].clone(), toccata_lane_tx(1, lane(1), body_processor.block_lane_limits.gas_per_lane + 1)];
+        block.header.hash_merkle_root = calc_hash_merkle_root(block.transactions.iter());
+        assert_match!(
+            body_processor.validate_body_in_isolation(&block.to_immutable(), false),
+            Err(RuleError::ExceedsGasPerLaneLimit(_, _, _))
+        );
+
+        let mut block = example_block.clone();
+        block.transactions = std::iter::once(block.transactions[0].clone())
+            .chain((1..=body_processor.block_lane_limits.lanes_per_block as u8 + 1).map(|i| toccata_lane_tx(i, lane(i), 0)))
+            .collect();
+        block.header.hash_merkle_root = calc_hash_merkle_root(block.transactions.iter());
+        assert_match!(
+            body_processor.validate_body_in_isolation(&block.to_immutable(), false),
+            Err(RuleError::ExceedsLanesPerBlockLimit(_, _))
+        );
 
         let mut block = example_block.clone();
         let txs = &mut block.transactions;

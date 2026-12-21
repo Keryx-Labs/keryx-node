@@ -9,9 +9,9 @@ use keryx_consensus_core::{
     BlockHashSet,
     api::BlockValidationFuture,
     block::Block,
-    config::params::{ForkActivation, POM_PROOF_SERVE_DEPTH_DAA},
+    config::params::{ForkActivation, POM_PROOF_SERVE_DEPTH_DAA, Params},
     header::Header,
-    pruning::{PruningPointProof, PruningPointsList, PruningProofMetadata},
+    pruning::{PruningPointsList, PruningProofMetadata},
     trusted::TrustedBlock,
     tx::Transaction,
 };
@@ -20,6 +20,8 @@ use keryx_core::{debug, info, time::unix_now, warn};
 use keryx_hashes::Hash;
 use keryx_muhash::MuHash;
 use keryx_consensus_core::collateral::{service_commitment_v2, service_commitment_v3, service_commitment_v4, ProductionIndexSnapshot, ServiceLedgerSnapshot};
+use crate::v10::request_pruning_point_smt_state::SMT_STATE_PROTOCOL_VERSION;
+use crate::v7::request_headers::IBD_CHUNKS_PROTOCOL_VERSION;
 use crate::v7::request_service_state::{PRODUCTION_INDEX_SNAPSHOT_PROTOCOL_VERSION, SERVICE_LEDGER_SNAPSHOT_PROTOCOL_VERSION};
 
 /// Upper bound on a transferred ledger snapshot.
@@ -31,7 +33,6 @@ use keryx_p2p_lib::{
     convert::{
         block::decode_pom_proof,
         header::{HeaderFormat, Versioned},
-        model::trusted::TrustedDataPackage,
     },
     dequeue_with_timeout, make_message, make_request,
     pb::{
@@ -88,7 +89,7 @@ impl Flow for IbdFlow {
 }
 
 pub enum IbdType {
-    Sync { highest_known_syncer_chain_hash: Hash, is_utxo_stable: bool, is_pp_anticone_synced: bool },
+    Sync { highest_known_syncer_chain_hash: Hash, is_utxo_stable: bool, is_smt_stable: bool, is_pp_anticone_synced: bool },
     DownloadHeadersProof,
     PruningCatchUp { highest_known_syncer_chain_hash: Hash },
 }
@@ -152,7 +153,7 @@ impl IbdFlow {
         // when one is set (the Sync path updates it from `sync_headers`).
         let mut body_target = negotiation_output.syncer_virtual_selected_parent;
         match ibd_type {
-            IbdType::Sync { highest_known_syncer_chain_hash, is_utxo_stable, is_pp_anticone_synced } => {
+            IbdType::Sync { highest_known_syncer_chain_hash, is_utxo_stable, is_smt_stable, is_pp_anticone_synced } => {
                 let pruning_point = session.async_pruning_point().await;
 
                 info!("syncing ahead from current pruning point");
@@ -166,6 +167,24 @@ impl IbdFlow {
                 if !is_pp_anticone_synced {
                     self.sync_missing_trusted_bodies(&session).await?;
                 }
+                // SMT state and utxoset are gated independently so that a partial-progress state
+                // (e.g. SMT fully synced but utxoset sync interrupted mid-stream) can resume
+                // without re-downloading the SMT lanes. The invariant
+                //     is_utxo_stable => is_smt_stable
+                // is still maintained by set/clear ordering, so skipping SMT when it is already
+                // stable is always safe.
+                if !is_smt_stable {
+                    info!(
+                        "SMT state corresponding to the current pruning point {} is incomplete, attempting to download it from {}",
+                        pruning_point, self.router
+                    );
+                    self.sync_new_smt_state(&session, pruning_point).await?;
+                } else {
+                    // TODO(post-toccata): In pre-Toccata nodes there are some edge cases where the SMT stable flag is wrongly set to false at this point.
+                    // Therefore, the below line can be removed post-Toccata.
+                    session.clone().spawn_blocking(|c| c.set_pruning_smt_stable_flag(true)).await;
+                }
+
                 if !is_utxo_stable
                 // Utxo might not be available even if the pruning point block data is.
                 // Utxo must be synced before all so the node could function
@@ -177,6 +196,7 @@ impl IbdFlow {
 
                     self.sync_new_utxo_set(&session, pruning_point, &relay_block.header).await?;
                 }
+
                 // Once utxo is valid, simply sync missing headers
                 body_target = self
                     .sync_headers(
@@ -188,10 +208,13 @@ impl IbdFlow {
                     .await?;
             }
             IbdType::DownloadHeadersProof => {
+                if self.protocol_version < IBD_CHUNKS_PROTOCOL_VERSION {
+                    return Err(ProtocolError::PruningProofRequiresV11);
+                }
                 drop(session); // Avoid holding the previous consensus throughout the staging IBD
                 let staging = self.ctx.consensus_manager.new_staging_consensus();
                 match self.ibd_with_headers_proof(&staging, negotiation_output.syncer_virtual_selected_parent, &relay_block).await {
-                    Ok(()) => {
+                    Ok(pruning_point) => {
                         spawn_blocking(|| staging.commit()).await.unwrap();
                         info!(
                             "Header download stage of IBD with headers proof completed successfully from {}. Committed staging consensus.",
@@ -203,7 +226,8 @@ impl IbdFlow {
                         // Next, sync a utxoset corresponding to the new pruning point from the syncer.
                         // Note that the new pruning point's anticone need not be downloaded separately as in other IBD types
                         // as it was just downloaded as part of the headers proof.
-                        self.sync_new_utxo_set(&session, negotiation_output.syncer_pruning_point, &relay_block.header).await?;
+                        self.sync_new_smt_state(&session, pruning_point).await?;
+                        self.sync_new_utxo_set(&session, pruning_point, &relay_block.header).await?;
                     }
                     Err(e) => {
                         warn!("IBD with headers proof from {} was unsuccessful ({})", self.router, e);
@@ -215,10 +239,11 @@ impl IbdFlow {
             IbdType::PruningCatchUp { highest_known_syncer_chain_hash } => {
                 info!("catching up to new pruning point {} ", negotiation_output.syncer_pruning_point);
                 match self.pruning_point_catchup(&session, &negotiation_output, &relay_block, highest_known_syncer_chain_hash).await {
-                    Ok(()) => {
+                    Ok(pruning_point) => {
                         info!("header stage of pruning catchup from peer {} completed", self.router);
                         self.sync_missing_trusted_bodies(&session).await?;
-                        self.sync_new_utxo_set(&session, negotiation_output.syncer_pruning_point, &relay_block.header).await?;
+                        self.sync_new_smt_state(&session, pruning_point).await?;
+                        self.sync_new_utxo_set(&session, pruning_point, &relay_block.header).await?;
                         // Note that pruning of old data will only occur once virtual has caught up sufficiently far
                     }
 
@@ -294,13 +319,22 @@ impl IbdFlow {
 
                 let is_utxo_stable = consensus.async_is_pruning_utxoset_stable().await;
                 let is_pp_anticone_synced = consensus.async_is_pruning_point_anticone_fully_synced().await;
+                // The SMT stable flag is only meaningful once Toccata is active at the current
+                // pruning point. Before activation, `sync_new_smt_state` is a no-op and the flag
+                // is never set, so we treat it as stable to preserve pre-activation IBD behavior.
+                let pp_header = consensus.async_get_header(pruning_point).await.unwrap();
+                let is_smt_stable = if self.ctx.config.toccata_activation.is_active(pp_header.daa_score) {
+                    consensus.async_is_pruning_smt_stable().await
+                } else {
+                    true
+                };
 
-                return match (syncer_skew, is_utxo_stable && is_pp_anticone_synced) {
+                return match (syncer_skew, is_utxo_stable && is_smt_stable && is_pp_anticone_synced) {
                     (SyncerSkew::Aligned, _) => {
-                        Ok(IbdType::Sync { highest_known_syncer_chain_hash, is_utxo_stable, is_pp_anticone_synced })
+                        Ok(IbdType::Sync { highest_known_syncer_chain_hash, is_utxo_stable, is_smt_stable, is_pp_anticone_synced })
                     }
                     (SyncerSkew::Lagging, true) => {
-                        Ok(IbdType::Sync { highest_known_syncer_chain_hash, is_utxo_stable, is_pp_anticone_synced })
+                        Ok(IbdType::Sync { highest_known_syncer_chain_hash, is_utxo_stable, is_smt_stable, is_pp_anticone_synced })
                     }
                     (SyncerSkew::Lagging, false) => Err(ProtocolError::Other(
                         "Local node is in a transitional state requiring external data to stabilize, but the syncer lags behind and is unable to provide said data",
@@ -309,7 +343,7 @@ impl IbdFlow {
                         if consensus.async_get_block_status(syncer_pruning_point).await.is_some_and(|b| b.has_block_body()) {
                             // While a leading syncer skew often indicates the need for catchup, in this case
                             // the node is just missing a segment in the future of its current pruning point, that is available to the syncer
-                            Ok(IbdType::Sync { highest_known_syncer_chain_hash, is_utxo_stable, is_pp_anticone_synced })
+                            Ok(IbdType::Sync { highest_known_syncer_chain_hash, is_utxo_stable, is_smt_stable, is_pp_anticone_synced })
                         } else {
                             Ok(IbdType::PruningCatchUp { highest_known_syncer_chain_hash })
                         }
@@ -338,22 +372,30 @@ impl IbdFlow {
         if self.trust_sync_from_tip() {
             let local_sink = consensus.async_get_sink().await;
             let is_utxo_stable = consensus.async_is_pruning_utxoset_stable().await;
+            let is_smt_stable = consensus.async_is_pruning_smt_stable().await;
             let is_pp_anticone_synced = consensus.async_is_pruning_point_anticone_fully_synced().await;
             warn!(
                 "KERYX_TRUST_SYNC_FROM_TIP: no shared chain block with {} (our tip is below its pruning point) — trusting peer, catching up forward from local sink {}",
                 self.router, local_sink
             );
-            return Ok(IbdType::Sync { highest_known_syncer_chain_hash: local_sink, is_utxo_stable, is_pp_anticone_synced });
+            return Ok(IbdType::Sync { highest_known_syncer_chain_hash: local_sink, is_utxo_stable, is_smt_stable, is_pp_anticone_synced });
         }
 
         let hst_header = consensus.async_get_header(consensus.async_get_headers_selected_tip().await).await.unwrap();
         let pruning_depth = self.ctx.config.pruning_depth();
-        if relay_header.blue_score >= hst_header.blue_score + pruning_depth && relay_header.blue_work > hst_header.blue_work {
+        if relay_header.blue_score >= hst_header.blue_score.saturating_add(pruning_depth)
+            && relay_header.blue_work > hst_header.blue_work
+        {
+            let now = unix_now();
             let finality_duration_in_milliseconds = self.ctx.config.finality_duration_in_milliseconds();
-            if unix_now() > consensus.async_creation_timestamp().await + finality_duration_in_milliseconds {
+            if now > consensus.async_creation_timestamp().await.saturating_add(finality_duration_in_milliseconds) {
                 let fp = consensus.async_finality_point().await;
-                let fp_ts = consensus.async_get_header(fp).await?.timestamp;
-                if unix_now() < fp_ts + finality_duration_in_milliseconds * 3 / 2 {
+                let fp_header = consensus.async_get_header(fp).await?;
+                let fp_ts = fp_header.timestamp;
+                let fp_daa_score = fp_header.daa_score;
+
+                #[allow(clippy::arithmetic_side_effects, reason = "finality_duration_in_milliseconds << u64::MAX")]
+                if now < fp_ts.saturating_add(finality_duration_in_milliseconds * 3 / 2) {
                     // We reject the headers proof if the node has a relatively up-to-date finality point and current
                     // consensus has matured for long enough (and not recently synced). This is mostly a spam-protector
                     // since subsequent checks identify these violations as well
@@ -366,6 +408,16 @@ impl IbdFlow {
                     }
                     return Err(ProtocolError::Other(
                         "peer has no known block but local consensus appears to be up to date, this is most likely a spam attempt",
+                    ));
+                }
+
+                // Estimate local consensus recency from the finality point and DAA progress.
+                let sink_daa_score = consensus.async_get_sink_daa_score_timestamp().await.daa_score;
+                let daa_duration = sink_daa_score.saturating_sub(fp_daa_score).saturating_mul(self.ctx.config.target_time_per_block());
+                let rejection_deadline = fp_ts.saturating_add(daa_duration).saturating_add(finality_duration_in_milliseconds / 2);
+                if now < rejection_deadline {
+                    return Err(ProtocolError::Other(
+                        "peer has no known block but local DAA progress appears to be up to date, this is most likely a spam attempt",
                     ));
                 }
             }
@@ -386,7 +438,7 @@ impl IbdFlow {
         negotiation_output: &ChainNegotiationOutput,
         relay_block: &Block,
         highest_known_syncer_chain_hash: Hash,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Hash, ProtocolError> {
         // Before attempting to update to the syncer's pruning point, sync to the latest headers of the syncer,
         // to ensure that we will locally have sufficient headers on top of the syncer's pruning point
         let syncer_pp = negotiation_output.syncer_pruning_point;
@@ -402,9 +454,9 @@ impl IbdFlow {
         // and is the head of a pruning points "chain" leading all the way down to genesis
         // TODO (relaxed): once the catchup functionality has sufficiently matured, consider only doing this test if sanity checks are enabled
         info!("validating pruning points consistency");
-        consensus.async_validate_pruning_points(syncer_sink).await.unwrap();
+        consensus.async_validate_pruning_points(syncer_sink).await?;
         info!("pruning points consistency validated");
-        Ok(())
+        Ok(consensus.async_pruning_point().await)
     }
 
     async fn ibd_with_headers_proof(
@@ -412,7 +464,7 @@ impl IbdFlow {
         staging: &StagingConsensus,
         syncer_virtual_selected_parent: Hash,
         relay_block: &Block,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Hash, ProtocolError> {
         info!("Starting IBD with headers proof with peer {}", self.router);
 
         let staging_session = staging.session().await;
@@ -423,15 +475,32 @@ impl IbdFlow {
         let headers_tip = self.sync_headers(&staging_session, syncer_virtual_selected_parent, pruning_point, relay_block).await?;
         staging_session.async_validate_pruning_points(headers_tip).await?;
         self.validate_staging_timestamps(&self.ctx.consensus().session().await, &staging_session).await?;
-        Ok(())
+        if staging_session.async_pruning_point().await != pruning_point {
+            return Err(ProtocolError::Other("staging pruning point differs from the validated headers proof"));
+        }
+        Ok(pruning_point)
     }
 
     async fn sync_and_validate_pruning_proof(&mut self, staging: &ConsensusProxy, relay_block: &Block) -> Result<Hash, ProtocolError> {
+        // [Toccata] Guard IBD from outdated nodes. P2P flow registration does not protect
+        // fresh IBD peers, and the relay block is usually the syncer sink, so reject an unexpected
+        // block version before requesting the pruning proof. The pruning point itself is
+        // checked below by `validate_pruning_point_freshness_for_toccata`.
+        let expected_relay_block_version = self.ctx.config.block_version().get(relay_block.header.daa_score);
+        if relay_block.header.version != expected_relay_block_version {
+            return Err(ProtocolError::OtherOwned(format!(
+                "peer relayed block {} header version mismatch: got {}, expected {} at DAA score {} (Toccata guard)",
+                relay_block.hash(),
+                relay_block.header.version,
+                expected_relay_block_version,
+                relay_block.header.daa_score
+            )));
+        }
+
         self.router.enqueue(make_message!(Payload::RequestPruningPointProof, RequestPruningPointProofMessage {})).await?;
 
         // Pruning proof generation and communication might take several minutes, so we allow a long 10 minute timeout
-        let msg = dequeue_with_timeout!(self.incoming_route, Payload::PruningPointProof, Duration::from_secs(600))?;
-        let proof: PruningPointProof = Versioned(self.header_format, msg).try_into()?;
+        let proof = super::proof::receive_pruning_point_proof(&mut self.incoming_route, self.header_format).await?;
         info!(
             "Received headers proof with overall {} headers ({} unique)",
             proof.iter().map(|l| l.len()).sum::<usize>(),
@@ -447,7 +516,8 @@ impl IbdFlow {
         let proof =
             consensus.clone().spawn_blocking(move |c| c.validate_pruning_proof(&proof, &proof_metadata).map(|()| proof)).await?;
 
-        let proof_pruning_point = proof[0].last().expect("was just ensured by validation").hash;
+        let proof_pruning_point_header = proof[0].last().expect("was just ensured by validation");
+        let proof_pruning_point = proof_pruning_point_header.hash;
 
         if proof_pruning_point == self.ctx.config.genesis.hash {
             return Err(ProtocolError::Other("the proof pruning point is the genesis block"));
@@ -457,6 +527,15 @@ impl IbdFlow {
             return Err(ProtocolError::Other("the proof pruning point is the same as the current pruning point"));
         }
         drop(consensus);
+
+        // [Toccata] Reject IBD from outdated peers
+        validate_pruning_point_freshness_for_toccata(
+            self.ctx.config.as_ref(),
+            proof_pruning_point_header.hash,
+            proof_pruning_point_header.timestamp,
+            proof_pruning_point_header.daa_score,
+            unix_now(),
+        )?;
 
         self.router
             .enqueue(make_message!(Payload::RequestPruningPointAndItsAnticone, RequestPruningPointAndItsAnticoneMessage {}))
@@ -501,8 +580,8 @@ impl IbdFlow {
         // point and its anticone.
         // The latter, the trusted data entries, each represent a block (with daa) from the anticone of the pruning point
         // (including the PP itself), alongside indexing denoting the respective metadata headers or ghostdag data
-        let msg = dequeue_with_timeout!(self.incoming_route, Payload::TrustedData)?;
-        let pkg: TrustedDataPackage = Versioned(self.header_format, msg).try_into()?;
+        let use_chunks = self.protocol_version >= IBD_CHUNKS_PROTOCOL_VERSION;
+        let pkg = super::trusted_data::receive_trusted_data(&mut self.incoming_route, use_chunks, self.header_format).await?;
         debug!("received trusted data with {} daa entries and {} ghostdag entries", pkg.daa_window.len(), pkg.ghostdag_window.len());
 
         let mut entry_stream = TrustedEntryStream::new(&self.router, &mut self.incoming_route, self.header_format);
@@ -511,15 +590,77 @@ impl IbdFlow {
             return Err(ProtocolError::Other("got `done` message before receiving the pruning point"));
         };
 
+        if pruning_point_entry.block.is_header_only() {
+            return Err(ProtocolError::Other("pruning point entry is header-only"));
+        }
+
         if pruning_point_entry.block.hash() != proof_pruning_point {
             return Err(ProtocolError::Other("the proof pruning point is not equal to the expected trusted entry"));
         }
 
+        // TODO(optimization): this buffering can be heavy on RAM for large chain segments, but is acceptable
+        // since syncee memory usage is still low at this phase.
         let mut entries = vec![pruning_point_entry];
+        let mut header_only_chain_segment = Vec::new();
+        // Each selected-chain block contributes at least one blue score, so F blue-depth back is bounded
+        // by F chain blocks (plus 2K for noise/robustness).
+        #[allow(clippy::arithmetic_side_effects, reason = "ghostdag_k() returns u16; widening first bounds 2 * K + 1 by 131071.")]
+        let max_header_only_chain_segment_len =
+            self.ctx.config.finality_depth().saturating_add(2 * self.ctx.config.ghostdag_k() as u64 + 1);
         while let Some(entry) = entry_stream.next().await? {
-            entries.push(entry);
+            match entry.block.is_header_only() {
+                true => {
+                    if header_only_chain_segment.is_empty() {
+                        #[allow(
+                            clippy::arithmetic_side_effects,
+                            reason = "entries starts with pruning_point_entry and is only appended to."
+                        )]
+                        {
+                            info!("Finished downloading {} blocks from the pruning point anticone", entries.len() - 1);
+                        }
+                        info!("Starting to download the pruning point chain segment");
+                    }
+                    header_only_chain_segment.push(entry.block.header.clone());
+                    if header_only_chain_segment.len().is_multiple_of(1000) {
+                        info!("Downloaded {} headers from the pruning point chain segment", header_only_chain_segment.len());
+
+                        if header_only_chain_segment.len() as u64 > max_header_only_chain_segment_len {
+                            return Err(ProtocolError::OtherOwned(format!(
+                                "pruning point chain segment length {} exceeds maximum {}",
+                                header_only_chain_segment.len(),
+                                max_header_only_chain_segment_len
+                            )));
+                        }
+                    }
+                }
+                // We expect all header-only entries to be sent after all non-header-only entries
+                false if header_only_chain_segment.is_empty() => {
+                    entries.push(entry);
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "entries starts nonempty and the preceding push adds another entry."
+                    )]
+                    if (entries.len() - 1).is_multiple_of(1000) {
+                        info!("Downloaded {} blocks from the pruning point anticone", entries.len() - 1);
+                    }
+                }
+                false => {
+                    return Err(ProtocolError::Other("trusted body entries arrived after header-only trusted entries"));
+                }
+            }
         }
-        // Create a topologically ordered vector of  trusted blocks - the pruning point and its anticone,
+
+        if header_only_chain_segment.is_empty() {
+            // No chain segment means the anticone was not logged yet.
+            #[allow(clippy::arithmetic_side_effects, reason = "entries starts with pruning_point_entry and is only appended to.")]
+            {
+                info!("Finished downloading {} blocks from the pruning point anticone", entries.len() - 1);
+            }
+        } else {
+            info!("Finished downloading {} headers from the pruning point chain segment", header_only_chain_segment.len());
+        }
+
+        // Create a topologically ordered vector of trusted blocks - the pruning point and its anticone,
         // and their daa windows headers
         let mut trusted_set = pkg.build_trusted_subdag(entries)?;
 
@@ -529,7 +670,7 @@ impl IbdFlow {
                 .clone()
                 .spawn_blocking(move |c| {
                     let ref_proof = proof.clone();
-                    c.apply_pruning_proof(proof, &trusted_set)?;
+                    c.apply_pruning_proof(proof, &trusted_set, &header_only_chain_segment)?;
                     c.import_pruning_points(pruning_points)?;
 
                     info!("Building the proof which was just applied (sanity test)");
@@ -560,7 +701,7 @@ impl IbdFlow {
             trusted_set = staging
                 .clone()
                 .spawn_blocking(move |c| {
-                    c.apply_pruning_proof(proof, &trusted_set)?;
+                    c.apply_pruning_proof(proof, &trusted_set, &header_only_chain_segment)?;
                     c.import_pruning_points(pruning_points)?;
                     Result::<_, ProtocolError>::Ok(trusted_set)
                 })
@@ -576,12 +717,24 @@ impl IbdFlow {
             let now = Instant::now();
             let passed = now.duration_since(last_time);
             if passed > Duration::from_secs(1) {
-                info!("Processed {} trusted blocks in the last {:.2}s (total {})", i - last_index, passed.as_secs_f64(), i);
+                #[allow(
+                    clippy::arithmetic_side_effects,
+                    reason = "last_index starts at zero and is assigned only earlier values of i."
+                )]
+                {
+                    info!("Processed {} trusted blocks in the last {:.2}s (total {})", i - last_index, passed.as_secs_f64(), i);
+                }
                 last_time = now;
                 last_index = i;
             }
             // TODO (relaxed): queue and join in batches
             staging.validate_and_insert_trusted_block(tb).virtual_state_task.await?;
+        }
+        if staging.async_get_block_status(relay_block.hash()).await.is_some() {
+            return Err(ProtocolError::OtherOwned(format!(
+                "triggering relay block {} was processed as trusted data",
+                relay_block.hash()
+            )));
         }
         staging.async_clear_body_missing_anticone_set().await;
         info!("Done processing trusted blocks");
@@ -696,6 +849,116 @@ impl IbdFlow {
         Ok(syncer_virtual_selected_parent)
     }
 
+    async fn sync_new_smt_state(&mut self, consensus: &ConsensusProxy, pruning_point: Hash) -> Result<(), ProtocolError> {
+        use super::streams::SmtStream;
+        use keryx_p2p_lib::pb::RequestPruningPointSmtStateMessage;
+        use keryx_seq_commit::verify::{SmtMetadata, verify_smt_metadata};
+
+        let pp_header = consensus.async_get_header(pruning_point).await.unwrap();
+        if !self.ctx.config.toccata_activation.is_active(pp_header.daa_score) {
+            consensus.clone().spawn_blocking(|c| c.set_pruning_smt_stable_flag(true)).await;
+            return Ok(());
+        }
+
+        if self.protocol_version < SMT_STATE_PROTOCOL_VERSION {
+            return Err(ProtocolError::Other("peer cannot serve the SMT state — sync from an upgraded peer"));
+        }
+
+        // The current IBD flow has no per-attempt cancellation path: peer errors
+        // return from the flow. The async clear helper still starts a blocking
+        // task and awaits it, so keep the guard in that task in case a future
+        // caller introduces cancellation. Otherwise cancelling the await would
+        // drop the guard while the clear could still be running, letting a later
+        // attempt start its own clear too early. Return the guard afterward to
+        // hold it through the import and the stable-flag update.
+        let smt_import_guard = self.ctx.smt_import_lock.clone().lock_owned().await;
+        let smt_import_guard = consensus
+            .clone()
+            .spawn_blocking(move |c| {
+                c.clear_pruning_smt_stores();
+                smt_import_guard
+            })
+            .await;
+
+        info!("downloading the pruning point SMT state from {}", self.router);
+
+        self.router
+            .enqueue(make_message!(
+                Payload::RequestPruningPointSmtState,
+                RequestPruningPointSmtStateMessage { pruning_point_hash: Some(pruning_point.into()) }
+            ))
+            .await?;
+
+        let mut stream = SmtStream::new(&self.router, &mut self.incoming_route);
+
+        // Phase 0: receive and verify metadata. Single 96-byte wire.
+        let md = stream.recv_metadata().await?;
+        let parent_header = consensus.async_get_header(pp_header.direct_parents()[0]).await.unwrap();
+
+        // Derive the shortcut block via consensus (uses reachability + headers only; safe at the PP
+        // boundary before the SMT is imported). Then resolve to the seqcommit hash with the same
+        // fold-to-zero rule used by `inactivity_shortcut(block)`.
+        let shortcut_block = consensus
+            .async_inactivity_shortcut_block_for_pov(pruning_point)
+            .await
+            .map_err(|e| ProtocolError::OtherOwned(format!("inactivity_shortcut_block resolution failed: {e}")))?;
+        let shortcut_header = consensus
+            .async_get_header(shortcut_block)
+            .await
+            .map_err(|_| ProtocolError::Other("inactivity_shortcut_block header not found"))?;
+        let inactivity_shortcut = if !self.ctx.config.toccata_activation.is_active(shortcut_header.daa_score) {
+            keryx_hashes::ZERO_HASH
+        } else {
+            shortcut_header.accepted_id_merkle_root
+        };
+
+        verify_smt_metadata(
+            &SmtMetadata {
+                lanes_root: &md.lanes_root,
+                payload_and_ctx_digest: &md.payload_and_ctx_digest,
+                parent_seq_commit: &md.parent_seq_commit,
+            },
+            inactivity_shortcut,
+            pp_header.accepted_id_merkle_root,
+            parent_header.accepted_id_merkle_root,
+        )
+        .map_err(|e| ProtocolError::OtherOwned(format!("SMT metadata verification failed: {e}")))?;
+
+        // Small queue of already-chunked batches: one in flight + one being processed
+        // by the importer is enough headroom; each chunk holds up to SMT_CHUNK_SIZE lanes.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<keryx_consensus_core::api::ImportLane>>(2);
+
+        let consensus_for_import = consensus.clone();
+        let builder_handle = tokio::task::spawn_blocking(move || {
+            let result = consensus_for_import.import_pruning_point_smt(pruning_point, md, shortcut_block, rx);
+            (smt_import_guard, result)
+        });
+
+        let stream_result = async {
+            while let Some(chunk) = stream.next_chunk().await? {
+                tx.send(chunk).await.map_err(|_| ProtocolError::Other("streaming SMT builder stopped unexpectedly"))?;
+            }
+            Ok::<(), ProtocolError>(())
+        }
+        .await;
+        drop(tx);
+
+        let builder_result = builder_handle.await.map_err(|e| ProtocolError::OtherOwned(format!("SMT builder task panicked: {e}")));
+        stream_result?;
+        let (smt_import_guard, import_result) = builder_result?;
+        import_result?;
+        consensus
+            .clone()
+            .spawn_blocking(move |c| {
+                c.set_pruning_smt_stable_flag(true);
+                drop(smt_import_guard);
+            })
+            .await;
+
+        info!("SMT state synced: {} lanes", stream.lane_count());
+        Ok(())
+    }
+
     async fn sync_new_utxo_set(
         &mut self,
         consensus: &ConsensusProxy,
@@ -704,8 +967,18 @@ impl IbdFlow {
     ) -> Result<(), ProtocolError> {
         // A better solution could be to create a copy of the old utxo state for some sort of fallback rather than delete it.
         consensus.async_clear_pruning_utxo_set().await; // this deletes the old pruning utxoset and also sets the pruning utxo as invalidated
+        // The pruning point's state the UTXO import validates against comes first; the import
+        // resets the production index, so that snapshot goes last.
+        let production = self.sync_service_state(consensus, pruning_point, relay_header).await?;
         self.sync_pruning_point_utxoset(consensus, pruning_point).await?;
-        self.sync_service_state(consensus, pruning_point, relay_header).await?;
+        if let Some((bytes, voted)) = production {
+            if !voted {
+                warn!("production-index snapshot at {} is not covered by the chain's commitments yet, importing it unverified", pruning_point);
+            }
+            let len = bytes.len();
+            consensus.clone().spawn_blocking(move |c| c.import_production_index_snapshot(pruning_point, bytes)).await?;
+            info!("imported the production-index snapshot at {} ({} bytes{})", pruning_point, len, if voted { ", verified" } else { "" });
+        }
         // Only if the function has reached here, will the utxo be considered "final"
         consensus.async_set_pruning_utxoset_stable().await;
         // Once a new utxoset is stored, the utxoindex needs to be resynced as well. This happens through the reset handler mechanism.
@@ -753,10 +1026,10 @@ impl IbdFlow {
         consensus: &ConsensusProxy,
         pruning_point: Hash,
         relay_header: &Header,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<(Vec<u8>, bool)>, ProtocolError> {
         let pp_daa = consensus.async_get_header(pruning_point).await?.daa_score;
         if !keryx_consensus_core::pom::service_commit_active(pp_daa) {
-            return Ok(());
+            return Ok(None);
         }
         // Peers below v10 ship only rows at or below the pruning point: the handoff band above
         // it would be silently missing, and the fold cannot re-derive it (its cohort windows
@@ -942,22 +1215,6 @@ impl IbdFlow {
         let handoff_rows = rows.len() - prefix_rows;
         consensus.clone().spawn_blocking(move |c| c.import_service_state(rows)).await?;
         info!("imported {} sealed service-state rows ({} verified, {} handoff)", prefix_rows + handoff_rows, prefix_rows, handoff_rows);
-        if let Some(bytes) = production_bytes {
-            if !production_voted {
-                warn!(
-                    "production-index snapshot at {} is not covered by the chain's commitments yet, importing it unverified",
-                    pruning_point
-                );
-            }
-            let len = bytes.len();
-            consensus.clone().spawn_blocking(move |c| c.import_production_index_snapshot(pruning_point, bytes)).await?;
-            info!(
-                "imported the production-index snapshot at {} ({} bytes{})",
-                pruning_point,
-                len,
-                if production_voted { ", verified" } else { "" }
-            );
-        }
         if let Some(bytes) = snapshot_bytes {
             if !snapshot_voted {
                 warn!("service-ledger snapshot at {} is not covered by the chain's commitments yet, importing it unverified", pruning_point);
@@ -966,7 +1223,7 @@ impl IbdFlow {
             consensus.clone().spawn_blocking(move |c| c.import_service_ledger_snapshot(pruning_point, bytes)).await?;
             info!("imported the service-ledger snapshot at {} ({} bytes{})", pruning_point, len, if snapshot_voted { ", verified" } else { "" });
         }
-        Ok(())
+        Ok(production_bytes.map(|bytes| (bytes, production_voted)))
     }
 
     async fn sync_missing_relay_past_headers(
@@ -1022,7 +1279,7 @@ impl IbdFlow {
         let staging_hst = staging_consensus.async_get_header(staging_consensus.async_get_headers_selected_tip().await).await.unwrap();
         let current_hst = consensus.async_get_header(consensus.async_get_headers_selected_tip().await).await.unwrap();
         // If staging is behind current or within 10 minutes ahead of it, then something is wrong and we reject the IBD
-        if staging_hst.timestamp < current_hst.timestamp || staging_hst.timestamp - current_hst.timestamp < 600_000 {
+        if staging_hst.timestamp < current_hst.timestamp || staging_hst.timestamp.saturating_sub(current_hst.timestamp) < 600_000 {
             Err(ProtocolError::OtherOwned(format!(
                 "The difference between the timestamp of the current selected tip ({}) and the 
 staging selected tip ({}) is too small or negative. Aborting IBD...",
@@ -1380,5 +1637,163 @@ mod proof_window_tests {
         assert!(!ibd_block_needs_proof(gate, high - POM_PROOF_SERVE_DEPTH_DAA - 1, high));
         assert!(!ibd_block_needs_proof(ForkActivation::new(high + 1), high, high));
         assert!(!ibd_block_needs_proof(ForkActivation::never(), high, high));
+    }
+}
+
+/// [Toccata] Fresh nodes cannot easily identify outdated peers after activation, so we guard
+/// against syncers advertising pruning points that are clearly stale.
+///
+/// TODO(post-toccata): remove or adjust this stale pruning-point guard once Toccata is cleaned up.
+fn validate_pruning_point_freshness_for_toccata(
+    params: &Params,
+    pp_hash: Hash,
+    pp_timestamp: u64,
+    pp_daa_score: u64,
+    now: u64,
+) -> Result<(), ProtocolError> {
+    // No activation is expected.
+    if params.toccata_activation == ForkActivation::never() {
+        return Ok(());
+    }
+
+    // If the pruning point is post-activation, its header is validated as part of the pruning proof.
+    if params.toccata_activation.is_active(pp_daa_score) {
+        return Ok(());
+    }
+
+    // Otherwise, protect fresh nodes from outdated syncers with stale pre-activation pruning points.
+
+    let activation_daa_score = params.toccata_activation.daa_score();
+
+    // Reject if:
+    // 1. the syncer's pruning point is still pre-activation;
+    // 2. based on its timestamp and DAA score, activation should have happened long enough ago
+    //    for the syncer to already expose a post-activation pruning point.
+    const ONE_DAY_MILLIS: u64 = 24 * 60 * 60 * 1000;
+    let millis_per_block = params.target_time_per_block();
+
+    let pp_to_activation_blocks = activation_daa_score.saturating_sub(pp_daa_score);
+    let pp_to_activation_millis = pp_to_activation_blocks.saturating_mul(millis_per_block);
+    let estimated_activation_time = pp_timestamp.saturating_add(pp_to_activation_millis);
+
+    let pruning_period_millis = params.pruning_depth().saturating_add(params.finality_depth()).saturating_mul(millis_per_block);
+    // The oldest activation estimate for which a pre-activation pruning point is still tolerated.
+    let stale_activation_time_cutoff = now.saturating_sub(pruning_period_millis).saturating_sub(ONE_DAY_MILLIS);
+
+    // If activation should have happened before this cutoff, the syncer should already
+    // expose a post-activation pruning point.
+    if estimated_activation_time < stale_activation_time_cutoff {
+        return Err(ProtocolError::OtherOwned(format!(
+            "syncer pruning point {} is stale: DAA score {} is below Toccata activation DAA score {}, but based on its timestamp {} a post-activation pruning point is expected by now",
+            pp_hash, pp_daa_score, activation_daa_score, pp_timestamp
+        )));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keryx_consensus_core::config::params::MAINNET_PARAMS;
+
+    fn params_with_toccata_activation(activation_daa_score: u64) -> Params {
+        let mut params = MAINNET_PARAMS.clone();
+        params.toccata_activation = ForkActivation::new(activation_daa_score);
+        params
+    }
+
+    fn params_without_toccata_activation() -> Params {
+        let mut params = MAINNET_PARAMS.clone();
+        params.toccata_activation = ForkActivation::never();
+        params
+    }
+
+    fn pruning_period_millis(params: &Params) -> u64 {
+        params.pruning_depth().saturating_add(params.finality_depth()).saturating_mul(params.target_time_per_block())
+    }
+
+    #[test]
+    fn test_toccata_pruning_point_staleness_guard() {
+        const ONE_DAY_MILLIS: u64 = 24 * 60 * 60 * 1000;
+        let activation_daa_score = 10_000_000;
+        let params = params_with_toccata_activation(activation_daa_score);
+        let blocks_per_day = ONE_DAY_MILLIS / params.target_time_per_block();
+        let pp_hash = Hash::from_u64_word(1);
+        let pp_daa_score = activation_daa_score - 10;
+        let pp_timestamp = 1_000_000_000_000;
+        let pp_to_activation_millis = 10 * params.target_time_per_block();
+        let estimated_activation_time = pp_timestamp + pp_to_activation_millis;
+        let stale_after = estimated_activation_time + pruning_period_millis(&params) + ONE_DAY_MILLIS;
+
+        // No activation is configured:
+        // PP(pre-activation by score) ---- estimated activation ---- pruning period + margin ---- now
+        assert!(
+            validate_pruning_point_freshness_for_toccata(
+                &params_without_toccata_activation(),
+                pp_hash,
+                pp_timestamp,
+                pp_daa_score,
+                stale_after + 1
+            )
+            .is_ok()
+        );
+
+        // Normal pre-activation IBD: activation is still ten days away.
+        // PP/now -------- 10d -------- activation
+        let pp_ten_days_before_activation = activation_daa_score - 10 * blocks_per_day;
+        assert!(
+            validate_pruning_point_freshness_for_toccata(&params, pp_hash, pp_timestamp, pp_ten_days_before_activation, pp_timestamp)
+                .is_ok()
+        );
+
+        // The syncer's pruning point is already post-activation, so the staleness guard is done:
+        // PP(post-activation by score) ----------------------------------------------- now
+        assert!(
+            validate_pruning_point_freshness_for_toccata(&params, pp_hash, pp_timestamp, activation_daa_score, stale_after + 1)
+                .is_ok()
+        );
+
+        // Last tolerated instant for a pre-activation pruning point:
+        // PP ---- estimated activation ---- pruning period + margin == now
+        assert!(validate_pruning_point_freshness_for_toccata(&params, pp_hash, pp_timestamp, pp_daa_score, stale_after).is_ok());
+
+        // One millisecond later, the same pre-activation pruning point is stale:
+        // PP ---- estimated activation ---- pruning period + margin < now
+        assert!(validate_pruning_point_freshness_for_toccata(&params, pp_hash, pp_timestamp, pp_daa_score, stale_after + 1).is_err());
+
+        // Stale IBD: the syncer's pruning point is three days before activation, and now is
+        // six days after that pruning point. Activation should have happened long enough ago
+        // for the syncer to already expose a post-activation pruning point.
+        // PP -------- 3d -------- activation -------- 3d -------- now
+        let pp_three_days_before_activation = activation_daa_score - 3 * blocks_per_day;
+        let now_six_days_after_pp = pp_timestamp + 6 * ONE_DAY_MILLIS;
+        assert!(
+            validate_pruning_point_freshness_for_toccata(
+                &params,
+                pp_hash,
+                pp_timestamp,
+                pp_three_days_before_activation,
+                now_six_days_after_pp
+            )
+            .is_err()
+        );
+
+        // Normal IBD: two days after activation, a pruning point just before activation is
+        // still expected because pruning points trail the live chain by the pruning period.
+        // PP - activation -------- 2d -------- now
+        let pp_just_before_activation = activation_daa_score - 1;
+        let pp_just_before_activation_timestamp = pp_timestamp + 3 * ONE_DAY_MILLIS - params.target_time_per_block();
+        let now_two_days_after_activation = pp_timestamp + 5 * ONE_DAY_MILLIS;
+        assert!(
+            validate_pruning_point_freshness_for_toccata(
+                &params,
+                pp_hash,
+                pp_just_before_activation_timestamp,
+                pp_just_before_activation,
+                now_two_days_after_activation
+            )
+            .is_ok()
+        );
     }
 }

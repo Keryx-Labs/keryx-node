@@ -1,8 +1,11 @@
 pub use crate::cli::KaspaCli;
 
-/// Minimum fee enforced by the Keryx mempool (0.3 KRX). Used as the default
-/// priority fee for all CLI send/transfer/estimate commands.
-pub const MINIMUM_FEE_SOMPI: u64 = 30_000_000;
+/// Minimum fee enforced by the Keryx mempool now. Used as the default priority fee for all CLI
+/// send/transfer/estimate commands.
+pub fn minimum_fee_sompi(ctx: &KaspaCli) -> Result<i64> {
+    let params = keryx_consensus_core::config::params::Params::from(ctx.wallet().network_id()?);
+    Ok(keryx_wallet_core::tx::mass::minimum_flat_fee(&params, ctx.wallet().current_daa_score()) as i64)
+}
 pub use crate::error::Error;
 pub use crate::extensions::*;
 pub(crate) use crate::helpers;

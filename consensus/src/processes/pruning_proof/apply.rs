@@ -8,12 +8,16 @@ use itertools::Itertools;
 use keryx_consensus_core::{
     BlockHashMap, BlockHashSet, HashMapCustomHasher,
     blockhash::{BlockHashes, ORIGIN},
-    errors::pruning::{PruningImportError, PruningImportResult},
+    errors::{
+        block::RuleError,
+        pruning::{PruningImportError, PruningImportResult},
+    },
     header::Header,
     pruning::PruningPointProof,
     trusted::TrustedBlock,
 };
 use keryx_core::{debug, trace};
+use keryx_database::prelude::StoreResultUnitExt;
 use keryx_hashes::Hash;
 use keryx_pow::calc_block_level;
 use keryx_utils::{binary_heap::BinaryHeapExtensions, vec::VecExtensions};
@@ -21,7 +25,7 @@ use rocksdb::WriteBatch;
 
 use crate::{
     model::{
-        services::reachability::ReachabilityService,
+        services::{reachability::ReachabilityService, seq_commit_accessor::seq_commit_within_threshold},
         stores::{
             ghostdag::{GhostdagData, GhostdagStore},
             headers::HeaderStore,
@@ -39,11 +43,43 @@ use crate::{
     },
 };
 
-use super::PruningProofManager;
+use super::{IMPORT_SCORE_LIMIT, PruningProofManager, validate_header_scores};
 
 impl PruningProofManager {
-    pub fn apply_proof(&self, proof: PruningPointProof, trusted_set: &[TrustedBlock]) -> PruningImportResult<()> {
+    pub fn apply_proof(
+        &self,
+        proof: PruningPointProof,
+        trusted_set: &[TrustedBlock],
+        header_only_chain_segment: &[Arc<Header>],
+    ) -> PruningImportResult<()> {
         // Following validation of a pruning proof, various consensus storages must be updated
+
+        for trusted_block in trusted_set {
+            validate_header_scores(&trusted_block.block.header)?;
+            if trusted_block.ghostdag.blue_score >= IMPORT_SCORE_LIMIT {
+                return Err(PruningImportError::BlueScoreTooLarge(
+                    trusted_block.block.hash(),
+                    trusted_block.ghostdag.blue_score,
+                    IMPORT_SCORE_LIMIT,
+                ));
+            }
+        }
+        for header in header_only_chain_segment {
+            validate_header_scores(header)?;
+        }
+
+        for header in
+            proof.iter().flatten().chain(trusted_set.iter().map(|tb| &tb.block.header)).chain(header_only_chain_segment.iter())
+        {
+            self.check_header_direct_parents(header)?;
+        }
+
+        // trusted headers and the chain segment are supplied separately from the validated proof, so they need origin validation here
+        for header in trusted_set.iter().map(|tb| &tb.block.header).chain(header_only_chain_segment.iter()) {
+            if header.parents_by_level.raw().iter().any(|(_, parents)| parents.contains(&ORIGIN)) {
+                return Err(RuleError::OriginParent.into());
+            }
+        }
 
         let pruning_point_header = proof[0].last().unwrap().clone();
         let pruning_point = pruning_point_header.hash;
@@ -58,10 +94,13 @@ impl PruningProofManager {
 
         let mut expanded_proof = proof;
         let mut trusted_gd_map: BlockHashMap<GhostdagData> = BlockHashMap::new();
+        let mut trusted_header_map: BlockHashMap<Arc<Header>> = BlockHashMap::new();
+
         // This loop expands the proof with the headers of the trusted set
         // and creates a hash to ghostdag data map of the trusted set
         for tb in trusted_set.iter() {
             trusted_gd_map.insert(tb.block.hash(), tb.ghostdag.clone().into());
+            trusted_header_map.insert(tb.block.hash(), tb.block.header.clone());
             let tb_block_level = calc_block_level(&tb.block.header, self.max_block_level);
 
             (0..=tb_block_level).for_each(|current_proof_level| {
@@ -73,14 +112,29 @@ impl PruningProofManager {
                 expanded_proof[current_proof_level as usize].push(tb.block.header.clone());
             });
         }
-        // topologically sort every level in the proof
+        for header in header_only_chain_segment.iter() {
+            if let Vacant(entry) = trusted_header_map.entry(header.hash) {
+                entry.insert(header.clone());
+            }
+        }
+
+        // Topologically sort every level in the proof
         expanded_proof.iter_mut().for_each(|level_proof| {
             level_proof.sort_by_key(|a| a.blue_work);
         });
 
-        self.populate_reachability_and_headers(&expanded_proof);
+        // Build selected-parent mapping for the PP chain segment
+        let chain_segment_map = self.verify_and_build_chain_segment_map(
+            pruning_point,
+            &pruning_point_header,
+            &trusted_header_map,
+            header_only_chain_segment,
+        )?;
 
-        // sanity check
+        // Populate headers/reachability (using the PP chain segment mapping)
+        self.populate_reachability_and_headers(&expanded_proof, header_only_chain_segment, &chain_segment_map)?;
+
+        // Sanity check
         {
             let reachability_read = self.reachability_store.read();
             for tb in trusted_set.iter() {
@@ -115,7 +169,22 @@ impl PruningProofManager {
                     .push_if_empty(ORIGIN),
             );
 
-            self.relations_store.write().insert(header.hash, parents.clone()).unwrap();
+            // Level-0 parents are bounded by `max_block_parents`, and `self.reachability_store`
+            // combines edges from all levels and `header_only_chain_segment`, so validate the
+            // antichain directly against reachability for both trusted and non-trusted headers.
+            {
+                let reachability_store = self.reachability_store.read();
+                for (parent_a, parent_b) in parents.iter().copied().tuple_combinations() {
+                    for (ancestor, descendant) in [(parent_a, parent_b), (parent_b, parent_a)] {
+                        if reachability::is_dag_ancestor_of(&*reachability_store, ancestor, descendant)
+                            .map_err(|err| PruningImportError::PruningProofReachabilityError(header.hash, 0, err.to_string()))?
+                        {
+                            return Err(PruningImportError::PruningProofInvalidParentsRelation(header.hash, parent_a, parent_b, 0));
+                        }
+                    }
+                }
+            }
+
             let gd = if let Some(gd) = trusted_gd_map.get(&header.hash) {
                 gd.clone()
             } else {
@@ -130,6 +199,7 @@ impl PruningProofManager {
                     blues_anticone_sizes: calculated_gd.blues_anticone_sizes,
                 }
             };
+            self.relations_store.write().insert(header.hash, parents.clone()).unwrap();
             self.ghostdag_store.insert(header.hash, Arc::new(gd)).unwrap();
 
             ancestors.insert(header.hash);
@@ -161,11 +231,16 @@ impl PruningProofManager {
         Ok(())
     }
 
-    pub fn populate_reachability_and_headers(&self, proof: &PruningPointProof) {
+    pub fn populate_reachability_and_headers(
+        &self,
+        proof: &PruningPointProof,
+        header_only_chain_segment: &[Arc<Header>],
+        chain_segment_map: &BlockHashMap<Hash>,
+    ) -> PruningImportResult<()> {
         let capacity_estimate = self.estimate_proof_unique_size(proof);
         let mut dag = BlockHashMap::with_capacity(capacity_estimate);
         let mut up_heap = BinaryHeap::with_capacity(capacity_estimate);
-        for header in proof.iter().flatten().cloned() {
+        for header in proof.iter().flatten().chain(header_only_chain_segment.iter()).cloned() {
             if let Vacant(e) = dag.entry(header.hash) {
                 // pow passing has already been checked during validation. Use the PoM-aware
                 // level (not the raw kHeavyHash-derived one) because this writes into the SAME
@@ -179,7 +254,7 @@ impl PruningProofManager {
                 // the sibling fix in `import_pruning_points`).
                 let block_level =
                     super::pom_aware_block_level(&header, self.max_block_level, self.pom_activation, self.pom_level_activation, self.pom_maxlevel_v4_activation);
-                self.headers_store.insert(header.hash, header.clone(), block_level).unwrap();
+                self.headers_store.insert(header.hash, header.clone(), block_level).idempotent().unwrap();
 
                 let mut parents = BlockHashSet::with_capacity(header.direct_parents().len() * 2);
                 // We collect all available parent relations in order to maximize reachability information.
@@ -224,6 +299,11 @@ impl PruningProofManager {
             // Find the maximal parent antichain from the possibly redundant set of existing parents
             let mut reachability_parents: Vec<SortableBlock> = Vec::new();
             for parent in parents_in_dag.into_sorted_iter() {
+                // Reject a if entry parents have greater blue work than this entry
+                if parent.blue_work >= dag_entry.header.blue_work {
+                    return Err(PruningImportError::PruningProofNonTopologicalParent(hash, parent.hash));
+                }
+
                 if reachability_read.is_dag_ancestor_of_any(parent.hash, &mut reachability_parents.iter().map(|parent| parent.hash)) {
                     continue;
                 }
@@ -232,7 +312,15 @@ impl PruningProofManager {
             }
             let reachability_parents_hashes =
                 BlockHashes::new(reachability_parents.iter().map(|parent| parent.hash).collect_vec().push_if_empty(ORIGIN));
-            let selected_parent = reachability_parents.iter().max().map(|parent| parent.hash).unwrap_or(ORIGIN);
+
+            // Prefer the specified chain segment parent when provided; otherwise infer as usual.
+            let selected_parent = match chain_segment_map.get(&hash).copied() {
+                Some(specified_parent) if reachability_parents_hashes.contains(&specified_parent) => specified_parent,
+                Some(specified_parent) => {
+                    return Err(PruningImportError::TrustedBlockSelectedParentMissing(hash, specified_parent));
+                }
+                None => reachability_parents.iter().max().map(|parent| parent.hash).unwrap_or(ORIGIN),
+            };
 
             // Prepare batch
             let mut batch = WriteBatch::default();
@@ -261,5 +349,161 @@ impl PruningProofManager {
             drop(reachability_write);
             drop(reachability_relations_write);
         }
+
+        Ok(())
+    }
+
+    /// Verify and build a map from pruning-point chain blocks to their selected parent for reachability seeding.
+    ///
+    /// The map is populated only for Toccata-activated pruning points and only within the seqcommit
+    /// threshold range; it relies on the chain-qualification rule (first direct parent is the selected parent).
+    fn verify_and_build_chain_segment_map(
+        &self,
+        pruning_point: Hash,
+        pruning_point_header: &Arc<Header>,
+        trusted_header_map: &BlockHashMap<Arc<Header>>,
+        header_only_chain_segment: &[Arc<Header>],
+    ) -> PruningImportResult<BlockHashMap<Hash>> {
+        let mut chain_segment_map: BlockHashMap<Hash> = BlockHashMap::new();
+        let mut expected_chain_segment_hashes = BlockHashSet::new();
+
+        if self.toccata_activation.is_active(pruning_point_header.daa_score) {
+            // Pruning point txs are validated with the pruning point selected parent as seqcommit context.
+            // The selected-parent context carries the full threshold range needed for both
+            // seqcommit access and the inactivity shortcut anchor.
+            let sp = pruning_point_header.direct_parents().first().copied().unwrap_or(pruning_point); // In case of genesis, we fall back to genesis itself
+            let context_blue_score =
+                trusted_header_map.get(&sp).ok_or(PruningImportError::MissingPruningPointChainSegment(sp))?.blue_score;
+
+            let threshold = self.finality_depth;
+            let mut current = pruning_point;
+            loop {
+                expected_chain_segment_hashes.insert(current);
+                let current_header =
+                    trusted_header_map.get(&current).ok_or(PruningImportError::MissingPruningPointChainSegment(current))?;
+
+                // pp.sp.bs context: a block failing the check satisfies `current.bs + F <= pp.sp.bs`,
+                // and chain qualification gives pp.sp.bs = pp.bs - 1, so `current.bs <= pp.bs - F - 1`.
+                // `pp.inactivity_shortcut` is defined as the highest chain block with that property
+                // (see `compute_inactivity_shortcut_block`), so its bs is at least the break block's bs
+                // and is reached by the iteration before (or at) the break.
+                if !seq_commit_within_threshold(context_blue_score, current_header.blue_score, threshold) {
+                    break;
+                }
+
+                if !self.toccata_activation.is_active(current_header.daa_score) {
+                    // We cannot demand chain-qualification for blocks below the Toccata activation
+                    // See the chain-qualification check in the utxo validation code for details as well as
+                    // code in SeqCommitAccessor
+                    break;
+                }
+
+                // Walk the selected-parent chain until we cross the threshold or hit genesis.
+                // Relies on the Toccata-activated chain-qualification rule: the first direct parent is the selected parent.
+                match current_header.direct_parents().first().copied() {
+                    Some(selected_parent) => {
+                        chain_segment_map.insert(current, selected_parent);
+                        current = selected_parent;
+                    }
+                    None if current == self.genesis_hash => {
+                        break;
+                    }
+                    None => {
+                        return Err(PruningImportError::MissingPruningPointChainSegment(current));
+                    }
+                }
+            }
+        }
+
+        for header in header_only_chain_segment {
+            if !expected_chain_segment_hashes.contains(&header.hash) {
+                return Err(PruningImportError::UnexpectedPruningPointChainSegmentBlock(header.hash));
+            }
+        }
+
+        Ok(chain_segment_map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::test_consensus::TestConsensus;
+    use keryx_consensus_core::{
+        api::ConsensusApi,
+        block::Block,
+        config::{
+            ConfigBuilder,
+            params::{DEVNET_PARAMS, ForkActivation},
+        },
+        trusted::ExternalGhostdagData,
+    };
+
+    fn make_header(genesis: &Header, parents_by_level: Vec<Vec<Hash>>, blue_score: u64, blue_work: u64, nonce: u64) -> Arc<Header> {
+        let mut header = genesis.clone();
+        header.parents_by_level = parents_by_level.try_into().unwrap();
+        header.blue_score = blue_score;
+        header.blue_work = blue_work.into();
+        header.nonce = nonce;
+        header.finalize();
+        Arc::new(header)
+    }
+
+    #[test]
+    fn apply_proof_rejects_cross_level_and_duplicate_parents_for_non_trusted_headers() {
+        let config = ConfigBuilder::new(DEVNET_PARAMS)
+            .skip_proof_of_work()
+            .skip_adding_genesis()
+            .edit_consensus_params(|p| p.toccata_activation = ForkActivation::always())
+            .build();
+        let genesis = Arc::new(Header::from(&config.params.genesis));
+        let a = make_header(&genesis, vec![vec![genesis.hash]], 1, 1, 1);
+        let p = make_header(&genesis, vec![vec![genesis.hash]], 1, 1, 2);
+        // `b` only reaches `a` via level 1; at level 0 its parent is `p`.
+        let b = make_header(&genesis, vec![vec![p.hash], vec![a.hash]], 2, 2, 3);
+        let s = make_header(&genesis, vec![vec![genesis.hash]], 1, 10, 4);
+        let pp = make_header(&genesis, vec![vec![s.hash]], 2, 12, 6);
+
+        let trusted_pp = TrustedBlock::new(
+            Block::from_header_arc(pp.clone()),
+            ExternalGhostdagData {
+                blue_score: pp.blue_score,
+                blue_work: pp.blue_work,
+                selected_parent: ORIGIN,
+                mergeset_blues: vec![],
+                mergeset_reds: vec![],
+                blues_anticone_sizes: Default::default(),
+            },
+        );
+        let chain_segment = vec![s.clone(), genesis.clone()];
+        let build_proof = |h: Arc<Header>| {
+            let mut proof = vec![vec![genesis.clone()]; config.params.max_block_level as usize + 1];
+            proof[0] = vec![genesis.clone(), a.clone(), p.clone(), b.clone(), s.clone(), h, pp.clone()];
+            proof
+        };
+
+        // Non-trusted header `h` declares [s, b, a]: `a` is an ancestor of `b` in reachability_store
+        // (via level 1) even though no level-0 path from `b` to `a` exists in relations_store.
+        let h_related = make_header(&genesis, vec![vec![s.hash, b.hash, a.hash]], 3, 11, 5);
+        let consensus = TestConsensus::new(&config);
+        assert!(matches!(
+            consensus.apply_pruning_proof(build_proof(h_related.clone()), std::slice::from_ref(&trusted_pp), &chain_segment),
+            Err(PruningImportError::PruningProofInvalidParentsRelation(hash, p1, p2, 0))
+                if hash == h_related.hash && p1 == b.hash && p2 == a.hash
+        ));
+
+        // Duplicate level-0 parents on a non-trusted header are also rejected.
+        let h_duplicate = make_header(&genesis, vec![vec![s.hash, s.hash]], 3, 11, 7);
+        let consensus = TestConsensus::new(&config);
+        assert!(matches!(
+            consensus.apply_pruning_proof(build_proof(h_duplicate.clone()), std::slice::from_ref(&trusted_pp), &chain_segment),
+            Err(PruningImportError::PruningProofInvalidParentsRelation(hash, p1, p2, 0))
+                if hash == h_duplicate.hash && p1 == s.hash && p2 == s.hash
+        ));
+
+        // Replacing [s, b, a] with the valid antichain [s, b] succeeds.
+        let h_valid = make_header(&genesis, vec![vec![s.hash, b.hash]], 3, 11, 8);
+        let consensus = TestConsensus::new(&config);
+        consensus.apply_pruning_proof(build_proof(h_valid), std::slice::from_ref(&trusted_pp), &chain_segment).unwrap();
     }
 }

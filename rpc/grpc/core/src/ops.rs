@@ -75,6 +75,8 @@ pub enum KaspadPayloadOps {
     GetServiceProviders,
     GetAwaitedOpenings,
     GetTierReserve,
+    GetKrxRate,
+    GetRequestPrompt,
     GetBalanceByAddress,
     GetBalancesByAddresses,
     GetSinkBlueScore,
@@ -95,6 +97,8 @@ pub enum KaspadPayloadOps {
     GetCurrentBlockColor,
     GetUtxoReturnAddress,
     GetVirtualChainFromBlockV2,
+    GetBlockRewardInfo,
+    GetSeqCommitLaneProof,
 
     // Subscription commands for starting/stopping notifications
     NotifyBlockAdded,

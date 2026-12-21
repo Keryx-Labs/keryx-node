@@ -8,7 +8,7 @@ use crate::{
             map::MempoolTransactionCollection,
             pool::{Pool, TransactionsEdges},
             tx::{DoubleSpend, MempoolTransaction},
-            utxo_set::MempoolUtxoSet,
+            utxo_set::MempoolOutpointSpenders,
         },
         tx::Priority,
     },
@@ -20,11 +20,12 @@ use keryx_consensus_core::{
 };
 use keryx_core::{debug, time::unix_now, trace};
 use std::{
-    collections::{hash_map::Keys, hash_set::Iter},
+    collections::{HashSet, hash_map::Keys, hash_set::Iter},
     iter::once,
     sync::Arc,
 };
 
+use super::frontier::feerate_key::FeerateTransactionKey;
 use super::frontier::{Frontier, selectors::LeadingSelector};
 
 /// Pool of transactions to be included in a block template
@@ -75,8 +76,8 @@ pub(crate) struct TransactionsPool {
     /// Sum of estimated size for all transactions currently held in `all_transactions`
     estimated_size: usize,
 
-    /// Store of UTXOs
-    utxo_set: MempoolUtxoSet,
+    /// Index of outpoints spent by mempool transactions
+    spenders: MempoolOutpointSpenders,
 }
 
 impl TransactionsPool {
@@ -90,7 +91,7 @@ impl TransactionsPool {
             ready_transactions: Frontier::new(target_time_per_block),
             last_expire_scan_daa_score: 0,
             last_expire_scan_time: unix_now(),
-            utxo_set: MempoolUtxoSet::new(),
+            spenders: MempoolOutpointSpenders::new(),
             estimated_size: 0,
         }
     }
@@ -123,21 +124,22 @@ impl TransactionsPool {
         let parents = self.get_parent_transaction_ids_in_pool(&transaction.mtx);
         self.parent_transactions.insert(id, parents.clone());
         if parents.is_empty() {
-            self.ready_transactions.insert((&transaction).into());
+            let cofactors = self.config.mempool_mass_cofactors.get(transaction.added_at_daa_score);
+            self.ready_transactions.insert(FeerateTransactionKey::from_tx(&transaction, &cofactors));
         }
         for parent_id in parents {
             let entry = self.chained_transactions.entry(parent_id).or_default();
             entry.insert(id);
         }
 
-        self.utxo_set.add_transaction(&transaction.mtx);
-        self.estimated_size += transaction_size;
+        self.spenders.add_transaction(&transaction.mtx);
+        self.estimated_size = self.estimated_size.saturating_add(transaction_size);
         self.all_transactions.insert(id, transaction);
         trace!("Added transaction {}", id);
         Ok(())
     }
 
-    /// Fully removes the transaction from all relational sets, as well as from the UTXO set
+    /// Fully removes the transaction from all relational sets and the outpoint owner index
     pub(crate) fn remove_transaction(&mut self, transaction_id: &TransactionId) -> RuleResult<MempoolTransaction> {
         // Remove all bijective parent/chained relations
         if let Some(parents) = self.parent_transactions.get(transaction_id) {
@@ -153,7 +155,8 @@ impl TransactionsPool {
                     parents.remove(transaction_id);
                     if parents.is_empty() {
                         let tx = self.all_transactions.get(chain).unwrap();
-                        self.ready_transactions.insert(tx.into());
+                        let cofactors = self.config.mempool_mass_cofactors.get(tx.added_at_daa_score);
+                        self.ready_transactions.insert(FeerateTransactionKey::from_tx(tx, &cofactors));
                     }
                 }
             }
@@ -164,17 +167,15 @@ impl TransactionsPool {
         // Remove the transaction itself
         let removed_tx = self.all_transactions.remove(transaction_id).ok_or(RuleError::RejectMissingTransaction(*transaction_id))?;
 
-        self.ready_transactions.remove(&(&removed_tx).into());
+        let cofactors = self.config.mempool_mass_cofactors.get(removed_tx.added_at_daa_score);
+        self.ready_transactions.remove(&FeerateTransactionKey::from_tx(&removed_tx, &cofactors));
 
-        // TODO: consider using `self.parent_transactions.get(transaction_id)`
-        // The tradeoff to consider is whether it might be possible that a parent tx exists in the pool
-        // however its relation as parent is not registered. This can supposedly happen in rare cases where
-        // the parent was removed w/o redeemers and then re-added
-        let parent_ids = self.get_parent_transaction_ids_in_pool(&removed_tx.mtx);
+        self.spenders.remove_transaction(&removed_tx.mtx);
 
-        // Remove the transaction from the mempool UTXO set
-        self.utxo_set.remove_transaction(&removed_tx.mtx, &parent_ids);
-        self.estimated_size -= removed_tx.mtx.mempool_estimated_bytes();
+        #[allow(clippy::arithmetic_side_effects, reason = "removed_tx.mtx.mempool_estimated_bytes() <= self.estimated_size")]
+        {
+            self.estimated_size -= removed_tx.mtx.mempool_estimated_bytes();
+        }
 
         if self.all_transactions.is_empty() {
             assert_eq!(0, self.estimated_size, "Sanity test -- if tx pool is empty, estimated byte size should be zero");
@@ -186,9 +187,15 @@ impl TransactionsPool {
     pub(crate) fn update_revalidated_transaction(&mut self, transaction: MutableTransaction) -> bool {
         if let Some(tx) = self.all_transactions.get_mut(&transaction.id()) {
             // Make sure to update the overall estimated size since the updated transaction might have a different size
-            self.estimated_size -= tx.mtx.mempool_estimated_bytes();
+            #[allow(clippy::arithmetic_side_effects, reason = "We remove an amount that was previously added")]
+            {
+                self.estimated_size -= tx.mtx.mempool_estimated_bytes();
+            }
             tx.mtx = transaction;
-            self.estimated_size += tx.mtx.mempool_estimated_bytes();
+            #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
+            {
+                self.estimated_size += tx.mtx.mempool_estimated_bytes();
+            }
             true
         } else {
             false
@@ -205,13 +212,19 @@ impl TransactionsPool {
 
     /// Dynamically builds a transaction selector based on the specific state of the ready transactions frontier
     pub(crate) fn build_selector(&self) -> Box<dyn TemplateTransactionSelector> {
-        self.ready_transactions.build_selector(&Policy::new(self.config.maximum_mass_per_block))
+        self.ready_transactions
+            // Params::mempool_block_mass_cofactors asserts that the reference mass is stable across activation.
+            .build_selector(&Policy::new(self.config.mempool_mass_cofactors.after().reference, self.config.block_lane_limits))
     }
 
     /// Builds a transaction selector that puts `leads` first and leaves room for their `mass`
     pub(crate) fn build_selector_leading(&self, leads: Vec<Arc<Transaction>>, mass: u64) -> Box<dyn TemplateTransactionSelector> {
         let exclude = leads.iter().map(|tx| tx.id()).collect();
-        let inner = self.ready_transactions.build_selector_excluding(&Policy::new(self.config.maximum_mass_per_block.saturating_sub(mass)), &exclude, mass);
+        let lanes = leads.iter().map(|tx| tx.subnetwork_id).collect::<HashSet<_>>().len();
+        let mut limits = self.config.block_lane_limits;
+        limits.lanes_per_block = limits.lanes_per_block.saturating_sub(lanes);
+        let policy = Policy::new(self.config.mempool_mass_cofactors.after().reference.saturating_sub(mass), limits);
+        let inner = self.ready_transactions.build_selector_excluding(&policy, &exclude, mass);
         Box::new(LeadingSelector::new(leads, inner))
     }
 
@@ -233,17 +246,20 @@ impl TransactionsPool {
         transaction_size: usize,
         awaited: bool,
         is_awaited: impl Fn(&MempoolTransaction) -> bool,
+        virtual_daa_score: u64,
     ) -> RuleResult<Vec<TransactionId>> {
         // No eviction needed -- return
         if self.len() < self.config.maximum_transaction_count
-            && self.estimated_size + transaction_size <= self.config.mempool_size_limit
+            && self.estimated_size.saturating_add(transaction_size) <= self.config.mempool_size_limit
         {
             return Ok(Default::default());
         }
 
         // Returns a vector of transactions to be removed (the caller has to actually remove)
         // An opening or response the consensus awaits carries no fee and is never outbid
-        let feerate_threshold = if awaited { f64::INFINITY } else { transaction.calculated_feerate().unwrap() };
+        let pending_cofactors = self.config.mempool_mass_cofactors.get(virtual_daa_score);
+        let feerate_threshold =
+            if awaited { f64::INFINITY } else { transaction.calculated_feerate(&pending_cofactors).unwrap() };
         if feerate_threshold <= 0.0 {
             return Err(RuleError::RejectMempoolIsFull);
         }
@@ -262,18 +278,28 @@ impl TransactionsPool {
             }
 
             // We are iterating ready txs by ascending feerate so the pending tx has lower feerate than all remaining txs
-            if tx.feerate() > feerate_threshold {
+            let tx_cofactors = self.config.mempool_mass_cofactors.get(tx.added_at_daa_score);
+            if tx.feerate(&tx_cofactors) > feerate_threshold {
                 let err = RuleError::RejectMempoolIsFull;
                 debug!("Transaction {} with feerate {} has been rejected: {}", transaction.id(), feerate_threshold, err);
                 return Err(err);
             }
 
             txs_to_remove.push(tx.id());
-            selection_overall_size += tx.mtx.mempool_estimated_bytes();
-
-            if self.len() + 1 - txs_to_remove.len() <= self.config.maximum_transaction_count
-                && self.estimated_size + transaction_size - selection_overall_size <= self.config.mempool_size_limit
+            #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
             {
+                selection_overall_size += tx.mtx.mempool_estimated_bytes();
+            }
+
+            #[allow(clippy::arithmetic_side_effects, reason = "txs_to_remove.len() <= self.len()")]
+            let new_tx_count = self.len() + 1 - txs_to_remove.len();
+
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "self.estimated_size, transaction_size << usize::MAX, and selection_overall_size <= self.estimated_size"
+            )]
+            let new_size = self.estimated_size + transaction_size - selection_overall_size;
+            if new_tx_count <= self.config.maximum_transaction_count && new_size <= self.config.mempool_size_limit {
                 return Ok(txs_to_remove);
             }
         }
@@ -300,17 +326,17 @@ impl TransactionsPool {
     }
 
     pub(crate) fn get_outpoint_owner_id(&self, outpoint: &TransactionOutpoint) -> Option<&TransactionId> {
-        self.utxo_set.get_outpoint_owner_id(outpoint)
+        self.spenders.get_outpoint_owner_id(outpoint)
     }
 
     /// Make sure no other transaction in the mempool is already spending an output which one of this transaction inputs spends
     pub(crate) fn check_double_spends(&self, transaction: &MutableTransaction) -> RuleResult<()> {
-        self.utxo_set.check_double_spends(transaction)
+        self.spenders.check_double_spends(transaction)
     }
 
     /// Returns the first double spend of every transaction in the mempool double spending on `transaction`
     pub(crate) fn get_double_spend_transaction_ids(&self, transaction: &MutableTransaction) -> Vec<DoubleSpend> {
-        self.utxo_set.get_double_spend_transaction_ids(transaction)
+        self.spenders.get_double_spend_transaction_ids(transaction)
     }
 
     pub(crate) fn get_double_spend_owner<'a>(&'a self, double_spend: &DoubleSpend) -> RuleResult<&'a MempoolTransaction> {
@@ -328,8 +354,8 @@ impl TransactionsPool {
 
     pub(crate) fn collect_expired_low_priority_transactions(&mut self, virtual_daa_score: u64) -> Vec<TransactionId> {
         let now = unix_now();
-        if virtual_daa_score < self.last_expire_scan_daa_score + self.config.transaction_expire_scan_interval_daa_score
-            || now < self.last_expire_scan_time + self.config.transaction_expire_scan_interval_milliseconds
+        if virtual_daa_score < self.last_expire_scan_daa_score.saturating_add(self.config.transaction_expire_scan_interval_daa_score)
+            || now < self.last_expire_scan_time.saturating_add(self.config.transaction_expire_scan_interval_milliseconds)
         {
             return vec![];
         }
@@ -343,7 +369,7 @@ impl TransactionsPool {
             .values()
             .filter_map(|x| {
                 if (x.priority == Priority::Low)
-                    && virtual_daa_score > x.added_at_daa_score + self.config.transaction_expire_interval_daa_score
+                    && virtual_daa_score > x.added_at_daa_score.saturating_add(self.config.transaction_expire_interval_daa_score)
                 {
                     Some(x.id())
                 } else {

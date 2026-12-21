@@ -25,6 +25,7 @@ wasm32-core = [
 wasm32-sdk = [
     "wasm32-core"
 ]
+git-hash = ["dep:keryx-build-info"]
 default = ["wasm32-sdk"]
 # default = []
 
@@ -36,7 +37,7 @@ aes.workspace = true
 ahash.workspace = true
 argon2.workspace = true
 async-channel.workspace = true
-async-std.workspace = true
+async-lock.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 borsh.workspace = true
@@ -46,7 +47,6 @@ chacha20poly1305.workspace = true
 convert_case.workspace = true
 crypto_box.workspace = true
 dashmap.workspace = true
-derivative.workspace = true
 downcast.workspace = true
 evpkdf.workspace = true
 faster-hex.workspace = true
@@ -58,6 +58,7 @@ itertools.workspace = true
 js-sys.workspace = true
 keryx-addresses.workspace = true
 keryx-bip32.workspace = true
+keryx-build-info = { workspace = true, optional = true }
 keryx-consensus-client.workspace = true
 keryx-consensus-core.workspace = true
 keryx-consensus-wasm.workspace = true
@@ -68,7 +69,7 @@ keryx-notify.workspace = true
 keryx-rpc-core.workspace = true
 keryx-txscript-errors.workspace = true
 keryx-txscript.workspace = true
-keryx-utils.workspace = true
+keryx-utils = { workspace = true, features = ["hashmap"] }
 keryx-wallet-keys.workspace = true
 keryx-wallet-macros.workspace = true
 keryx-wallet-pskt.workspace = true
@@ -122,6 +123,7 @@ home.workspace = true
 [dev-dependencies]
 hex-literal.workspace = true
 serde_repr.workspace = true
+wasm-bindgen-test.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio.workspace = true

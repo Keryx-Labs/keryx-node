@@ -13,12 +13,13 @@ use crate::outpoint::{TransactionOutpoint, TransactionOutpointInner};
 use crate::result::Result;
 use keryx_addresses::Address;
 use keryx_consensus_core::mass::{UtxoCell, UtxoPlurality};
+use keryx_hashes::Hash;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_UTXO_ENTRY: &'static str = r#"
 /**
  * Interface defines the structure of a UTXO entry.
- * 
+ *
  * @category Consensus
  */
 export interface IUtxoEntry {
@@ -34,6 +35,8 @@ export interface IUtxoEntry {
     blockDaaScore: bigint;
     /** @readonly */
     isCoinbase: boolean;
+    /** @readonly */
+    covenantId?: HexString;
 }
 
 "#;
@@ -72,6 +75,8 @@ pub struct UtxoEntry {
     pub block_daa_score: u64,
     #[wasm_bindgen(js_name = isCoinbase)]
     pub is_coinbase: bool,
+    #[wasm_bindgen(js_name = covenantId)]
+    pub covenant_id: Option<Hash>,
 }
 
 #[wasm_bindgen]
@@ -113,6 +118,9 @@ impl UtxoEntry {
         obj.set("scriptPublicKey", &workflow_wasm::serde::to_value(&self.script_public_key)?)?;
         obj.set("blockDaaScore", &self.block_daa_score.to_string().into())?;
         obj.set("isCoinbase", &self.is_coinbase.into())?;
+        if let Some(covenant_id) = self.covenant_id {
+            obj.set("covenantId", &covenant_id.to_string().into())?;
+        }
 
         Ok(obj)
     }
@@ -134,6 +142,7 @@ impl From<&UtxoEntry> for cctx::UtxoEntry {
             // The client type does not carry the coin-age anchor; anchor at the creation score
             // (pre-H4 invariant). Client-built entries never enter consensus state.
             effective_daa: utxo.block_daa_score,
+            covenant_id: utxo.covenant_id,
         }
         // value.entry.clone()
     }
@@ -255,7 +264,8 @@ impl From<UtxoEntry> for UtxoEntryReference {
 
 impl From<&UtxoEntryReference> for UtxoCell {
     fn from(entry: &UtxoEntryReference) -> Self {
-        Self::new(entry.utxo.script_public_key.plurality(), entry.amount())
+        let utxo: cctx::UtxoEntry = entry.into();
+        Self::new(utxo.plurality(), entry.amount())
     }
 }
 
@@ -439,8 +449,8 @@ impl TryCastFromJs for UtxoEntryReference {
                         )
                     })?;
                     let is_coinbase = utxo_entry.get_bool("isCoinbase")?;
-
-                    UtxoEntry { address, outpoint, amount, script_public_key, block_daa_score, is_coinbase }
+                    let covenant_id = utxo_entry.try_get_value("covenantId")?.map(|v| v.try_into_owned()).transpose()?;
+                    UtxoEntry { address, outpoint, amount, script_public_key, block_daa_score, is_coinbase, covenant_id }
                 } else {
                     let amount = object.get_u64("amount").map_err(|_| {
                         Error::custom("Supplied object does not contain `amount` property (or it is not a numerical value)")
@@ -451,8 +461,9 @@ impl TryCastFromJs for UtxoEntryReference {
                         Error::custom("Supplied object does not contain `blockDaaScore` property (or it is not a numerical value)")
                     })?;
                     let is_coinbase = object.try_get_bool("isCoinbase")?.unwrap_or(false);
+                    let covenant_id = object.try_get_value("covenantId")?.map(|v| v.try_into_owned()).transpose()?;
 
-                    UtxoEntry { address, outpoint, amount, script_public_key, block_daa_score, is_coinbase }
+                    UtxoEntry { address, outpoint, amount, script_public_key, block_daa_score, is_coinbase, covenant_id }
                 };
 
                 Ok(UtxoEntryReference::from(utxo_entry))
@@ -476,9 +487,65 @@ impl UtxoEntryReference {
         let block_daa_score = 0;
         let is_coinbase = false;
 
-        let utxo_entry =
-            UtxoEntry { address: Some(address.clone()), outpoint, amount, script_public_key, block_daa_score, is_coinbase };
+        let utxo_entry = UtxoEntry {
+            address: Some(address.clone()),
+            outpoint,
+            amount,
+            script_public_key,
+            block_daa_score,
+            is_coinbase,
+            covenant_id: None,
+        };
 
         UtxoEntryReference::from(utxo_entry)
+    }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod tests {
+    use super::*;
+    use keryx_hashes::Hash;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn test_utxo_entry_reference_roundtrips_covenant_id_js_field() {
+        let covenant_id = Hash::from_bytes([0x5a; 32]);
+        let mut utxo = UtxoEntryReference::simulated(1_000).as_ref().clone();
+        utxo.covenant_id = Some(covenant_id);
+
+        let exported = utxo.to_js_object().expect("to_js_object should succeed");
+        assert_eq!(exported.get_string("covenantId").expect("covenantId should be present"), covenant_id.to_string());
+
+        let object = Object::new();
+        let outpoint = Object::new();
+        outpoint.set("transactionId", &utxo.outpoint.transaction_id().to_string().into()).unwrap();
+        outpoint.set("index", &utxo.outpoint.index().into()).unwrap();
+        object.set("outpoint", &outpoint.into()).unwrap();
+        object.set("amount", &JsValue::from(utxo.amount)).unwrap();
+        object.set("scriptPublicKey", &workflow_wasm::serde::to_value(&utxo.script_public_key).unwrap()).unwrap();
+        object.set("blockDaaScore", &JsValue::from(utxo.block_daa_score)).unwrap();
+        object.set("isCoinbase", &utxo.is_coinbase.into()).unwrap();
+        object.set("covenantId", &covenant_id.to_string().into()).unwrap();
+
+        let reference = UtxoEntryReference::try_owned_from(object).expect("try_cast_from should accept covenantId");
+        assert_eq!(reference.as_ref().covenant_id, Some(covenant_id));
+    }
+
+    #[wasm_bindgen_test]
+    fn test_utxo_entry_reference_without_covenant_js() {
+        let utxo = UtxoEntryReference::simulated(1_000).as_ref().clone();
+
+        let object = Object::new();
+        let outpoint = Object::new();
+        outpoint.set("transactionId", &utxo.outpoint.transaction_id().to_string().into()).unwrap();
+        outpoint.set("index", &utxo.outpoint.index().into()).unwrap();
+        object.set("outpoint", &outpoint.into()).unwrap();
+        object.set("amount", &JsValue::from(utxo.amount)).unwrap();
+        object.set("scriptPublicKey", &workflow_wasm::serde::to_value(&utxo.script_public_key).unwrap()).unwrap();
+        object.set("blockDaaScore", &JsValue::from(utxo.block_daa_score)).unwrap();
+        object.set("isCoinbase", &utxo.is_coinbase.into()).unwrap();
+
+        let reference = UtxoEntryReference::try_owned_from(object).expect("try_cast_from should accept without covenantId");
+        assert_eq!(reference.as_ref().covenant_id, None);
     }
 }

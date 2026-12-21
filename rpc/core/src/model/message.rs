@@ -2163,16 +2163,20 @@ pub struct GetAwaitedOpeningsResponse {
     /// Whether `request_hashes` were checked.
     #[serde(default)]
     pub requests_checked: bool,
+    /// The queried requests the escrow key's identity may still be drawn for.
+    #[serde(default)]
+    pub undrawn_requests: Vec<RpcHash>,
 }
 
 impl Serializer for GetAwaitedOpeningsResponse {
     fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        store!(u16, &2, writer)?;
+        store!(u16, &3, writer)?;
         store!(u64, &self.virtual_daa_score, writer)?;
         store!(Vec<RpcAwaitedOpening>, &self.openings, writer)?;
         store!(Vec<RpcAwaitedRequest>, &self.awaited_requests, writer)?;
         store!(Vec<RpcHash>, &self.closed_requests, writer)?;
         store!(bool, &self.requests_checked, writer)?;
+        store!(Vec<RpcHash>, &self.undrawn_requests, writer)?;
         Ok(())
     }
 }
@@ -2187,7 +2191,8 @@ impl Deserializer for GetAwaitedOpeningsResponse {
         } else {
             (Vec::new(), Vec::new(), false)
         };
-        Ok(Self { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked })
+        let undrawn_requests = if version >= 3 { load!(Vec<RpcHash>, reader)? } else { Vec::new() };
+        Ok(Self { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked, undrawn_requests })
     }
 }
 
@@ -2248,6 +2253,120 @@ impl Deserializer for GetTierReserveResponse {
         let reserve = load!(u64, reader)?;
         let ask_average = load!(u64, reader)?;
         Ok(Self { block_hash, daa_score, active, reserve, ask_average })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetKrxRateRequest {
+    /// Chain block to read; the sink when `None`.
+    pub block_hash: Option<RpcHash>,
+}
+
+impl Serializer for GetKrxRateRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(Option<RpcHash>, &self.block_hash, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetKrxRateRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(Option<RpcHash>, reader)?;
+        Ok(Self { block_hash })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetKrxRateResponse {
+    pub block_hash: RpcHash,
+    pub daa_score: u64,
+    /// Whether the rate rule applies at this block.
+    pub active: bool,
+    /// Reference rate of the hour of the block, in 1e-10 USD per KRX: what a request should pay at.
+    pub rate: u64,
+    /// Highest rate a request may still have been priced at, in 1e-10 USD per KRX.
+    pub accepted_rate: u64,
+}
+
+impl Serializer for GetKrxRateResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.block_hash, writer)?;
+        store!(u64, &self.daa_score, writer)?;
+        store!(bool, &self.active, writer)?;
+        store!(u64, &self.rate, writer)?;
+        store!(u64, &self.accepted_rate, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetKrxRateResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(RpcHash, reader)?;
+        let daa_score = load!(u64, reader)?;
+        let active = load!(bool, reader)?;
+        let rate = load!(u64, reader)?;
+        let accepted_rate = load!(u64, reader)?;
+        Ok(Self { block_hash, daa_score, active, rate, accepted_rate })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRequestPromptRequest {
+    /// Transaction id of the request.
+    pub request_hash: RpcHash,
+}
+
+impl Serializer for GetRequestPromptRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.request_hash, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRequestPromptRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let request_hash = load!(RpcHash, reader)?;
+        Ok(Self { request_hash })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRequestPromptResponse {
+    /// Parts the prompt is sent in; zero when the node holds no such pending request.
+    pub parts_total: u32,
+    pub parts_accepted: u32,
+    /// The sealed prompt; empty until every part is accepted.
+    #[serde(with = "hex::serde")]
+    pub sealed_prompt: Vec<u8>,
+}
+
+impl Serializer for GetRequestPromptResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(u32, &self.parts_total, writer)?;
+        store!(u32, &self.parts_accepted, writer)?;
+        store!(Vec<u8>, &self.sealed_prompt, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRequestPromptResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let parts_total = load!(u32, reader)?;
+        let parts_accepted = load!(u32, reader)?;
+        let sealed_prompt = load!(Vec<u8>, reader)?;
+        Ok(Self { parts_total, parts_accepted, sealed_prompt })
     }
 }
 
@@ -3135,6 +3254,125 @@ impl Deserializer for GetCurrentBlockColorResponse {
         let blue = load!(bool, reader)?;
 
         Ok(Self { blue })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+#[serde(rename_all = "lowercase")]
+#[borsh(use_discriminant = true)]
+#[repr(i32)]
+pub enum RpcBlockColor {
+    Unknown = 0,
+    Blue = 1,
+    Red = 2,
+}
+
+impl From<RpcBlockColor> for i32 {
+    fn from(value: RpcBlockColor) -> Self {
+        value as i32
+    }
+}
+
+impl From<i32> for RpcBlockColor {
+    fn from(value: i32) -> Self {
+        match value {
+            1 => Self::Blue,
+            2 => Self::Red,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl Serializer for RpcBlockColor {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u8, &1, writer)?;
+        store!(i32, &i32::from(*self), writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for RpcBlockColor {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u8, reader)?;
+        let value = load!(i32, reader)?;
+        Ok(RpcBlockColor::from(value))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetBlockRewardInfoRequest {
+    pub hash: RpcHash,
+}
+
+impl GetBlockRewardInfoRequest {
+    pub fn new(hash: RpcHash) -> Self {
+        Self { hash }
+    }
+}
+
+impl Serializer for GetBlockRewardInfoRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.hash, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetBlockRewardInfoRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let hash = load!(RpcHash, reader)?;
+        Ok(Self { hash })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetBlockRewardInfoResponse {
+    pub header: RpcHeader,
+    pub block_color: RpcBlockColor,
+    /// guaranteed to be populated when block color != Unknown
+    pub confirmation_count: Option<u64>,
+    /// guaranteed to be populated when block color != Unknown
+    pub merging_chain_block_hash: Option<RpcHash>,
+    /// guaranteed to be populated when block color == Blue
+    pub reward_amount: Option<u64>,
+}
+
+impl GetBlockRewardInfoResponse {
+    pub fn new(
+        header: RpcHeader,
+        block_color: RpcBlockColor,
+        confirmation_count: Option<u64>,
+        merging_chain_block_hash: Option<RpcHash>,
+        reward_amount: Option<u64>,
+    ) -> Self {
+        Self { header, block_color, confirmation_count, merging_chain_block_hash, reward_amount }
+    }
+}
+
+impl Serializer for GetBlockRewardInfoResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHeader, &self.header, writer)?;
+        store!(RpcBlockColor, &self.block_color, writer)?;
+        store!(Option<u64>, &self.confirmation_count, writer)?;
+        store!(Option<RpcHash>, &self.merging_chain_block_hash, writer)?;
+        store!(Option<u64>, &self.reward_amount, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetBlockRewardInfoResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let header = load!(RpcHeader, reader)?;
+        let block_color = load!(RpcBlockColor, reader)?;
+        let confirmation_count = load!(Option<u64>, reader)?;
+        let merging_chain_block_hash = load!(Option<RpcHash>, reader)?;
+        let reward_amount = load!(Option<u64>, reader)?;
+        Ok(Self { header, block_color, confirmation_count, merging_chain_block_hash, reward_amount })
     }
 }
 
@@ -4052,5 +4290,111 @@ impl Deserializer for UnsubscribeResponse {
     fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
         let _version = load!(u16, reader);
         Ok(Self {})
+    }
+}
+
+/// Request data needed to prove a single KIP-21 lane's state against the
+/// `seq_commit` carried in `block_hash`'s header.
+///
+/// `block_hash` must be a chain (selected-parent-chain) block.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetSeqCommitLaneProofRequest {
+    pub block_hash: RpcHash,
+    pub lane_key: RpcHash,
+}
+
+impl GetSeqCommitLaneProofRequest {
+    pub fn new(block_hash: RpcHash, lane_key: RpcHash) -> Self {
+        Self { block_hash, lane_key }
+    }
+}
+
+impl Serializer for GetSeqCommitLaneProofRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.block_hash, writer)?;
+        store!(RpcHash, &self.lane_key, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetSeqCommitLaneProofRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(RpcHash, reader)?;
+        let lane_key = load!(RpcHash, reader)?;
+        Ok(Self { block_hash, lane_key })
+    }
+}
+
+/// Self-contained witness a client can verify locally against the block header's
+/// `seq_commit` (= `accepted_id_merkle_root`).
+///
+/// `smt_proof` is the `OwnedSmtProof` wire format (`bitmap || terminal || siblings`),
+/// parsed via `keryx_smt::proof::OwnedSmtProof::from_bytes`.
+///
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcLaneEntry {
+    pub tip: RpcHash,
+    pub blue_score: u64,
+}
+
+impl Serializer for RpcLaneEntry {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u8, &1, writer)?;
+        store!(RpcHash, &self.tip, writer)?;
+        store!(u64, &self.blue_score, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for RpcLaneEntry {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u8, reader)?;
+        let tip = load!(RpcHash, reader)?;
+        let blue_score = load!(u64, reader)?;
+        Ok(Self { tip, blue_score })
+    }
+}
+
+/// When the lane has no entry in the active-lanes SMT at this block's POV,
+/// `lane` is `None` and `smt_proof` is a non-inclusion proof.
+///
+/// `inactivity_shortcut` (KIP-21): the `accepted_id_merkle_root` of the anchor
+/// block. Folded into `activity_root = H_activity_root(inactivity_shortcut, lanes_root)`
+/// during seq_commit verification.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetSeqCommitLaneProofResponse {
+    pub smt_proof: Vec<u8>,
+    pub lane: Option<RpcLaneEntry>,
+    pub payload_and_ctx_digest: RpcHash,
+    pub parent_seq_commit: RpcHash,
+    pub inactivity_shortcut: RpcHash,
+}
+
+impl Serializer for GetSeqCommitLaneProofResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(Vec<u8>, &self.smt_proof, writer)?;
+        serialize!(Option<RpcLaneEntry>, &self.lane, writer)?;
+        store!(RpcHash, &self.payload_and_ctx_digest, writer)?;
+        store!(RpcHash, &self.parent_seq_commit, writer)?;
+        store!(RpcHash, &self.inactivity_shortcut, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetSeqCommitLaneProofResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let smt_proof = load!(Vec<u8>, reader)?;
+        let lane = deserialize!(Option<RpcLaneEntry>, reader)?;
+        let payload_and_ctx_digest = load!(RpcHash, reader)?;
+        let parent_seq_commit = load!(RpcHash, reader)?;
+        let inactivity_shortcut = load!(RpcHash, reader)?;
+        Ok(Self { smt_proof, lane, payload_and_ctx_digest, parent_seq_commit, inactivity_shortcut })
     }
 }

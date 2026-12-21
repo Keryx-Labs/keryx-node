@@ -371,7 +371,7 @@ impl Wallet {
                     .collect::<Vec<_>>()
             };
             Some(
-                futures::stream::iter(stored_accounts.into_iter())
+                futures::stream::iter(stored_accounts)
                     .then(|(account, meta)| try_load_account(self, account, meta))
                     .try_collect::<Vec<_>>()
                     // .try_collect::<Result<Vec<_>>>()
@@ -1095,14 +1095,10 @@ impl Wallet {
     }
 
     async fn handle_event(self: &Arc<Self>, event: Box<Events>) -> Result<()> {
-        match &*event {
-            Events::Pending { record } | Events::Maturity { record } | Events::Reorg { record } => {
-                if !record.is_change() {
-                    self.store().as_transaction_record_store()?.store(&[record]).await?;
-                }
-            }
-
-            _ => {}
+        if let Events::Pending { record } | Events::Maturity { record } | Events::Reorg { record } = &*event
+            && !record.is_change()
+        {
+            self.store().as_transaction_record_store()?.store(&[record]).await?;
         }
 
         Ok(())
@@ -1841,7 +1837,7 @@ mod test {
         let result = wallet.get_info().await;
         println!("wallet.get_info(): {result:#?}");
 
-        let address = Address::try_from("kaspatest:qz7ulu4c25dh7fzec9zjyrmlhnkzrg4wmf89q7gzr3gfrsj3uz6xjceef60sd")?;
+        let address = Address::try_from("keryxtest:qz7ulu4c25dh7fzec9zjyrmlhnkzrg4wmf89q7gzr3gfrsj3uz6xjlx3vtjnp")?;
 
         let utxo_context =
             self::create_utxos_context_with_addresses(rpc_api.clone(), vec![address.clone()], current_daa_score, utxo_processor)
@@ -1850,7 +1846,7 @@ mod test {
         let utxo_set_balance = utxo_context.calculate_balance().await;
         println!("get_utxos_by_addresses: {utxo_set_balance:?}");
 
-        let to_address = Address::try_from("kaspatest:qpakxqlesqywgkq7rg4wyhjd93kmw7trkl3gpa3vd5flyt59a43yyn8vu0w8c")?;
+        let to_address = Address::try_from("keryxtest:qpakxqlesqywgkq7rg4wyhjd93kmw7trkl3gpa3vd5flyt59a43yy5cye7ny5")?;
         let mut iter = UtxoIterator::new(&utxo_context);
         let utxo = iter.next().unwrap();
         let utxo = (*utxo.utxo).clone();

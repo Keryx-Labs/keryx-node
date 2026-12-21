@@ -51,6 +51,8 @@ pub mod kaspad_request_convert {
     impl_into_kaspad_request!(GetServiceProviders);
     impl_into_kaspad_request!(GetAwaitedOpenings);
     impl_into_kaspad_request!(GetTierReserve);
+    impl_into_kaspad_request!(GetKrxRate);
+    impl_into_kaspad_request!(GetRequestPrompt);
     impl_into_kaspad_request!(GetBalanceByAddress);
     impl_into_kaspad_request!(GetBalancesByAddresses);
     impl_into_kaspad_request!(GetSinkBlueScore);
@@ -71,6 +73,8 @@ pub mod kaspad_request_convert {
     impl_into_kaspad_request!(GetCurrentBlockColor);
     impl_into_kaspad_request!(GetUtxoReturnAddress);
     impl_into_kaspad_request!(GetVirtualChainFromBlockV2);
+    impl_into_kaspad_request!(GetBlockRewardInfo);
+    impl_into_kaspad_request!(GetSeqCommitLaneProof);
 
     impl_into_kaspad_request!(NotifyBlockAdded);
     impl_into_kaspad_request!(NotifyNewBlockTemplate);
@@ -196,6 +200,8 @@ pub mod kaspad_response_convert {
     impl_into_kaspad_response!(GetServiceProviders);
     impl_into_kaspad_response!(GetAwaitedOpenings);
     impl_into_kaspad_response!(GetTierReserve);
+    impl_into_kaspad_response!(GetKrxRate);
+    impl_into_kaspad_response!(GetRequestPrompt);
     impl_into_kaspad_response!(GetBalanceByAddress);
     impl_into_kaspad_response!(GetBalancesByAddresses);
     impl_into_kaspad_response!(GetSinkBlueScore);
@@ -216,6 +222,8 @@ pub mod kaspad_response_convert {
     impl_into_kaspad_response!(GetCurrentBlockColor);
     impl_into_kaspad_response!(GetUtxoReturnAddress);
     impl_into_kaspad_response!(GetVirtualChainFromBlockV2);
+    impl_into_kaspad_response!(GetBlockRewardInfo);
+    impl_into_kaspad_response!(GetSeqCommitLaneProof);
 
     impl_into_kaspad_notify_response!(NotifyBlockAdded);
     impl_into_kaspad_notify_response!(NotifyNewBlockTemplate);

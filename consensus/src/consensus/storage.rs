@@ -24,7 +24,9 @@ use crate::{
         reachability::{DbReachabilityStore, ReachabilityData},
         relations::DbRelationsStore,
         selected_chain::DbSelectedChainStore,
+        smt_metadata::DbSmtMetadataStore,
         statuses::DbStatusesStore,
+        krx_rates::DbKrxRatesStore,
         tier_reserve::DbTierReserveStore,
         tips::DbTipsStore,
         utxo_diffs::DbUtxoDiffsStore,
@@ -41,6 +43,7 @@ use keryx_database::registry::DatabaseStorePrefixes;
 use keryx_consensus_core::pom::PomProof;
 use keryx_consensus_core::BlockHasher;
 use keryx_hashes::Hash;
+use keryx_smt_store::processor::SmtStores;
 use parking_lot::RwLock;
 use std::{ops::DerefMut, sync::Arc};
 
@@ -72,6 +75,7 @@ pub struct ConsensusStorage {
     pub depth_store: Arc<DbDepthStore>,
     pub pom_tier_store: Arc<DbPomTierStore>,
     pub tier_reserve_store: Arc<DbTierReserveStore>,
+    pub krx_rates_store: Arc<DbKrxRatesStore>,
     pub pom_proof_store: Arc<DbPomProofStore>,
     pub pruning_samples_store: Arc<DbPruningSamplesStore>,
 
@@ -107,6 +111,10 @@ pub struct ConsensusStorage {
     // Block window caches
     pub block_window_cache_for_difficulty: Arc<BlockWindowCacheStore>,
     pub block_window_cache_for_past_median_time: Arc<BlockWindowCacheStore>,
+
+    // SMT stores (KIP-21 lane processing)
+    pub smt_stores: Arc<SmtStores>,
+    pub smt_metadata_store: Arc<DbSmtMetadataStore>,
 
     // "Last Known Good" caches
     /// The "last known good" virtual state. To be used by any logic which does not want to wait
@@ -162,7 +170,7 @@ impl ConsensusStorage {
         let ghostdag_compact_bytes = size_of::<Hash>() + size_of::<CompactGhostdagData>();
         let headers_compact_bytes = size_of::<Hash>() + size_of::<CompactHeaderData>();
 
-        // If the fork is already scheduled, prefer the long-term, permanent values
+        // Window sizes in bytes
         let difficulty_window_bytes = params.difficulty_window_size * size_of::<SortableBlock>();
         let median_window_bytes = params.past_median_time_window_size * size_of::<SortableBlock>();
 
@@ -256,6 +264,7 @@ impl ConsensusStorage {
         let daa_excluded_store = Arc::new(DbDaaStore::new(db.clone(), daa_excluded_builder.build()));
         let pom_tier_store = Arc::new(DbPomTierStore::new(db.clone(), header_data_builder.build()));
         let tier_reserve_store = Arc::new(DbTierReserveStore::new(db.clone(), block_data_builder.build()));
+        let krx_rates_store = Arc::new(DbKrxRatesStore::new(db.clone(), block_data_builder.build()));
         let pom_proof_store = Arc::new(if config.pom_proof_ring_file {
             DbPomProofStore::open_file(db.path(), ring_capacity_from_env(DEFAULT_FILE_RING_BYTES))
                 .expect("open the PoM proof ring next to the consensus database")
@@ -319,6 +328,19 @@ impl ConsensusStorage {
         let virtual_stores =
             Arc::new(RwLock::new(VirtualStores::new(db.clone(), lkg_virtual_state.clone(), utxo_set_builder.build())));
 
+        // SMT stores (KIP-21).
+        //
+        // The branch cache is larger because each lane update can touch multiple
+        // branch versions along the collapsed path. With the current tuple sizes,
+        // the selected capacities correspond to ~116MB for branches (500k * 232B)
+        // and ~18MB for lanes (100k * 176B).
+        // TODO: decide if SMT cache capacities should be determined from byte budgets
+        let smt_stores = Arc::new(SmtStores::new(db.clone(), scaled(500_000), scaled(100_000)));
+        // Use the header-data cache size for now because SMT metadata entries are small.
+        // TODO: tune SMT metadata cache budget based on profiling.
+        let smt_metadata_builder = PolicyBuilder::new().max_items(perf_params.header_data_cache_size).untracked();
+        let smt_metadata_store = Arc::new(DbSmtMetadataStore::new(db.clone(), smt_metadata_builder.build()));
+
         // Ensure that reachability stores are initialized
         reachability::init(reachability_store.write().deref_mut()).unwrap();
         relations::init(reachability_relations_store.write().deref_mut());
@@ -359,12 +381,15 @@ impl ConsensusStorage {
             depth_store,
             pom_tier_store,
             tier_reserve_store,
+            krx_rates_store,
             pom_proof_store,
             pruning_samples_store,
             utxo_diffs_store,
             utxo_multisets_store,
             block_window_cache_for_difficulty,
             block_window_cache_for_past_median_time,
+            smt_stores,
+            smt_metadata_store,
             lkg_virtual_state,
         })
     }

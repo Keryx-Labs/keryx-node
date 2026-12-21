@@ -1,12 +1,13 @@
 #[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use crate::{
         MiningCounters,
-        block_template::builder::BlockTemplateBuilder,
+        block_template::{builder::BlockTemplateBuilder, policy::Policy},
         errors::{MiningManagerError, MiningManagerResult},
         manager::MiningManager,
         mempool::{
-            config::{Config, MINIMUM_FLAT_TX_FEE_SOMPI},
+            config::{Config, DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE, MINIMUM_FLAT_TX_FEE_SOMPI},
             errors::RuleError,
             model::frontier::selectors::TakeAllSelector,
             tx::{Orphan, Priority, RbfPolicy},
@@ -20,10 +21,14 @@ mod tests {
         api::ConsensusApi,
         block::TemplateBuildMode,
         coinbase::MinerData,
+        config::{
+            constants::consensus::{DEFAULT_GAS_PER_LANE_LIMIT, DEFAULT_LANES_PER_BLOCK_LIMIT},
+            params::ForkActivation,
+        },
         constants::{MAX_TX_IN_SEQUENCE_NUM, SOMPI_PER_KASPA, TX_VERSION},
         errors::tx::TxRuleError,
-        mass::{NonContextualMasses, transaction_estimated_serialized_size},
-        subnets::SUBNETWORK_ID_NATIVE,
+        mass::{BlockLaneLimits, BlockMassLimits, NonContextualMasses, transaction_estimated_serialized_size},
+        subnets::{SUBNETWORK_ID_COINBASE, SUBNETWORK_ID_NATIVE},
         tx::{
             MutableTransaction, ScriptPublicKey, Transaction, TransactionId, TransactionInput, TransactionOutpoint, TransactionOutput,
             UtxoEntry, scriptvec,
@@ -41,6 +46,24 @@ mod tests {
 
     const TARGET_TIME_PER_BLOCK: u64 = 1_000;
     const MAX_BLOCK_MASS: u64 = 500_000;
+    const BLOCK_LANE_LIMITS: BlockLaneLimits =
+        BlockLaneLimits { lanes_per_block: DEFAULT_LANES_PER_BLOCK_LIMIT, gas_per_lane: DEFAULT_GAS_PER_LANE_LIMIT };
+
+    fn default_mining_manager() -> MiningManager {
+        new_mining_manager(Arc::new(MiningCounters::default()))
+    }
+
+    fn new_mining_manager(counters: Arc<MiningCounters>) -> MiningManager {
+        MiningManager::new(
+            TARGET_TIME_PER_BLOCK,
+            false,
+            BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS),
+            ForkActivation::never(),
+            BLOCK_LANE_LIMITS,
+            None,
+            counters,
+        )
+    }
 
     // test_validate_and_insert_transaction verifies that valid transactions were successfully inserted into the mempool.
     #[test]
@@ -49,8 +72,7 @@ mod tests {
 
         for (priority, orphan, rbf_policy) in all_priority_orphan_rbf_policy_combinations() {
             let consensus = Arc::new(ConsensusMock::new());
-            let counters = Arc::new(MiningCounters::default());
-            let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+            let mining_manager = default_mining_manager();
             let transactions_to_insert = (0..TX_COUNT).map(|i| create_transaction_with_utxo_entry(i, 0)).collect::<Vec<_>>();
             for transaction in transactions_to_insert.iter() {
                 let result = into_mempool_result(mining_manager.validate_and_insert_mutable_transaction(
@@ -151,6 +173,81 @@ mod tests {
         }
     }
 
+    /// A child naming an output its mempool parent does not have is rejected, alone or in a batch.
+    #[test]
+    fn test_reject_missing_output_of_a_mempool_parent() {
+        let consensus = Arc::new(ConsensusMock::new());
+        let mining_manager = MiningManager::new(
+            TARGET_TIME_PER_BLOCK,
+            true,
+            BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS),
+            ForkActivation::never(),
+            BLOCK_LANE_LIMITS,
+            None,
+            Arc::new(MiningCounters::default()),
+        );
+        let parent = create_transaction_with_utxo_entry(0, 0);
+        let parent_id = parent.id();
+        let outputs = parent.tx.outputs.clone();
+        let insert = |tx: MutableTransaction| {
+            into_mempool_result(mining_manager.validate_and_insert_mutable_transaction(
+                consensus.as_ref(),
+                tx,
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            ))
+        };
+        insert(parent).expect("the parent is valid");
+
+        let child = |index: u32| {
+            let input = TransactionInput::new(TransactionOutpoint::new(parent_id, index), vec![], MAX_TX_IN_SEQUENCE_NUM, 1);
+            Transaction::new(TX_VERSION, vec![input], outputs.clone(), 0, SUBNETWORK_ID_NATIVE, 0, vec![])
+        };
+        for index in [outputs.len() as u32, u32::MAX] {
+            let result = insert(MutableTransaction::from_tx(child(index)));
+            assert_eq!(result.err(), Some(RuleError::RejectImpossibleOutpoint), "index {index}");
+            let batch = mining_manager.validate_and_insert_transaction_batch(
+                consensus.as_ref(),
+                vec![child(index)],
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            );
+            assert!(batch.into_iter().all(|r| r.is_err()), "index {index}");
+        }
+        let (transactions, orphans) = mining_manager.get_all_transactions(TransactionQuery::All);
+        assert_eq!((transactions.len(), orphans.len()), (1, 0));
+    }
+
+    #[test]
+    fn test_reject_coinbase_transaction() {
+        let consensus = ConsensusMock::new();
+        // Coinbase transactions must be rejected even when non-standard transactions are allowed.
+        let mining_manager = MiningManager::new(
+            TARGET_TIME_PER_BLOCK,
+            true,
+            BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS),
+            ForkActivation::never(),
+            BLOCK_LANE_LIMITS,
+            None,
+            Arc::new(MiningCounters::default()),
+        );
+        let transaction = Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_COINBASE, 0, vec![]);
+        let transaction_id = transaction.id();
+
+        let result = into_mempool_result(mining_manager.validate_and_insert_transaction(
+            &consensus,
+            transaction,
+            Priority::Low,
+            Orphan::Allowed,
+            RbfPolicy::Allowed,
+        ));
+
+        assert_eq!(result, Err(RuleError::RejectCoinbase(transaction_id)));
+        assert!(mining_manager.get_transaction(&transaction_id, TransactionQuery::All).is_none());
+    }
+
     /// test_simulated_error_in_consensus verifies that a predefined result is actually
     /// returned by the consensus mock as expected when the mempool tries to validate and
     /// insert a transaction.
@@ -180,7 +277,7 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = new_mining_manager(counters);
         let insert = |tx: Transaction| {
             into_mempool_result(mining_manager.validate_and_insert_transaction(
                 consensus.as_ref(),
@@ -252,6 +349,13 @@ mod tests {
         consensus.await_response(armed, late_key, 10);
         insert(signed_response(&late, armed, None)).unwrap();
         assert_eq!(insert(signed_response(&stranger, armed, None)), Err(RuleError::RejectAiResponseNotAwaited(hex::encode(armed))));
+
+        // Held under the draw rule, even a request a block just carried only takes drawn answers.
+        consensus.set_drawn_request(request_hash);
+        let drawn = escrow(5);
+        assert_eq!(insert(signed_response(&drawn, request_hash, None)), Err(RuleError::RejectAiResponseNotAwaited(hex::encode(request_hash))));
+        consensus.await_response(request_hash, drawn.x_only_public_key().0.serialize(), 10);
+        insert(signed_response(&drawn, request_hash, None)).unwrap();
     }
 
     /// Openings are admitted only for a response awaiting one, signed by its escrow key, one per
@@ -283,7 +387,7 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = new_mining_manager(counters);
         let insert = |tx: Transaction| {
             into_mempool_result(mining_manager.validate_and_insert_transaction(
                 consensus.as_ref(),
@@ -352,7 +456,7 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = new_mining_manager(counters);
         let insert = |tx: Transaction| {
             into_mempool_result(mining_manager.validate_and_insert_transaction(
                 consensus.as_ref(),
@@ -392,6 +496,67 @@ mod tests {
         assert!(!contained_by(opening.id(), &selected), "fee selection alone leaves the opening out");
     }
 
+    /// Request parts are admitted once their request is known, lead a template one at a time once
+    /// the ledger misses them, and leave the mempool with their use.
+    #[test]
+    fn test_request_parts_follow_their_request() {
+        use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART, SUBNETWORK_ID_COINBASE};
+        use keryx_inference::{AiRequestPart, escrow_pubkey_of, seal_request_in_parts};
+
+        let consensus = Arc::new(ConsensusMock::new());
+        let mining_manager = new_mining_manager(Arc::new(MiningCounters::default()));
+        let insert = |tx: Transaction| {
+            into_mempool_result(mining_manager.validate_and_insert_transaction(
+                consensus.as_ref(),
+                tx,
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            ))
+        };
+        let key = escrow_pubkey_of(&[7u8; 32]).unwrap();
+        let (payload, parts, _) = seal_request_in_parts([5; 32], 64, 1, 1, &vec![b'p'; 80_000], 80_000, &[key]).unwrap();
+        let request = Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.serialize());
+        let hash = request.id().as_bytes();
+        let part = |index: u8, data: &[u8]| {
+            let payload = AiRequestPart { request_txid: hash, index, data: data.to_vec() }.serialize();
+            Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, payload)
+        };
+        let txs: Vec<Transaction> = parts.iter().enumerate().map(|(i, data)| part(i as u8, data)).collect();
+        assert_eq!(txs.len(), 3);
+        let refused = |tx: &Transaction| Err(RuleError::RejectAiRequestPartNotAwaited(tx.id()));
+        assert_eq!(insert(txs[0].clone()), refused(&txs[0]), "unknown request");
+
+        // A block carries the request; the ledger does not hold it yet.
+        let coinbase = Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_COINBASE, 0, vec![]);
+        mining_manager.handle_new_block_transactions(consensus.as_ref(), 10, &[coinbase.clone(), request]).unwrap();
+        let swapped = part(1, &parts[0]);
+        assert_eq!(insert(swapped.clone()), refused(&swapped), "not the bytes the request commits to");
+        for tx in txs.iter() {
+            insert(tx.clone()).unwrap();
+        }
+        let (_, mass) = mining_manager.mempool_leads(consensus.as_ref());
+        assert_eq!(mass, 0, "no part leads before the ledger holds the request");
+
+        consensus.set_missing_parts(hash, vec![0, 2]);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let (leads, _) = mining_manager.mempool_leads(consensus.as_ref());
+            assert_eq!(leads.len(), 1);
+            seen.insert(leads[0].id());
+        }
+        assert_eq!(seen, [txs[0].id(), txs[2].id()].into());
+        mining_manager.expire_low_priority_transactions(consensus.as_ref());
+        assert_eq!(insert(txs[1].clone()), refused(&txs[1]), "the accepted part left the mempool");
+
+        // A part a block carried is refused for a while, then admitted again if still missing.
+        mining_manager.handle_new_block_transactions(consensus.as_ref(), 20, &[coinbase.clone(), txs[0].clone()]).unwrap();
+        consensus.set_virtual_daa_score(20);
+        assert_eq!(insert(txs[0].clone()), Err(RuleError::RejectAlreadyAccepted(txs[0].id())));
+        consensus.set_virtual_daa_score(120);
+        insert(txs[0].clone()).unwrap();
+    }
+
     /// Awaited responses lead the template by deadline, within their share of the block mass.
     #[test]
     fn test_awaited_responses_lead_the_template() {
@@ -402,7 +567,7 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = new_mining_manager(counters);
         let insert = |tx: Transaction| {
             into_mempool_result(mining_manager.validate_and_insert_transaction(
                 consensus.as_ref(),
@@ -459,7 +624,15 @@ mod tests {
         const SMALL_BLOCK: u64 = 120_000;
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, SMALL_BLOCK, None, counters);
+        let mining_manager = MiningManager::new(
+            TARGET_TIME_PER_BLOCK,
+            false,
+            BlockMassLimits::with_shared_limit(SMALL_BLOCK),
+            ForkActivation::never(),
+            BLOCK_LANE_LIMITS,
+            None,
+            counters,
+        );
         let insert = |tx: Transaction| {
             into_mempool_result(mining_manager.validate_and_insert_transaction(
                 consensus.as_ref(),
@@ -525,9 +698,9 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mut config = Config::build_default(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS);
+        let mut config = Config::build_default(TARGET_TIME_PER_BLOCK, false, BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS), BLOCK_LANE_LIMITS);
         config.maximum_transaction_count = 11;
-        let mining_manager = MiningManager::with_config(config, None, counters);
+        let mining_manager = MiningManager::with_config(config, ForkActivation::never(), None, counters);
         let insert = |tx: Transaction| {
             into_mempool_result(mining_manager.validate_and_insert_transaction(
                 consensus.as_ref(),
@@ -589,9 +762,9 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mut config = Config::build_default(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS);
+        let mut config = Config::build_default(TARGET_TIME_PER_BLOCK, false, BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS), BLOCK_LANE_LIMITS);
         config.maximum_transaction_count = 6;
-        let mining_manager = MiningManager::with_config(config, None, counters);
+        let mining_manager = MiningManager::with_config(config, ForkActivation::never(), None, counters);
         let insert = |tx: Transaction| {
             into_mempool_result(mining_manager.validate_and_insert_transaction(
                 consensus.as_ref(),
@@ -645,7 +818,7 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = new_mining_manager(counters);
         let opening = |seed: u8, deadline: u64| {
             let miner = Keypair::from_seckey_slice(SECP256K1, &[seed; 32]).unwrap();
             let response_txid = [seed; 32];
@@ -691,7 +864,7 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = new_mining_manager(counters);
         let insert = |tx: Transaction| {
             into_mempool_result(mining_manager.validate_and_insert_transaction(
                 consensus.as_ref(),
@@ -763,7 +936,7 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = new_mining_manager(counters);
         let insert = |tx: Transaction| {
             into_mempool_result(mining_manager.validate_and_insert_transaction(
                 consensus.as_ref(),
@@ -813,7 +986,7 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = new_mining_manager(counters);
         let keys: Vec<[u8; 32]> = (1u8..=5).map(|i| escrow_pubkey_of(&[i; 32]).unwrap()).collect();
         let mut sorted = keys.clone();
         sorted.sort_unstable();
@@ -858,7 +1031,7 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = new_mining_manager(counters);
         let mut keys: Vec<[u8; 32]> = (1u8..=150).map(|i| escrow_pubkey_of(&[i; 32]).unwrap()).collect();
         keys.sort_unstable();
         consensus.set_private_cohort(Some(keys.clone()));
@@ -904,14 +1077,13 @@ mod tests {
     fn test_simulated_error_in_consensus() {
         for (priority, orphan, rbf_policy) in all_priority_orphan_rbf_policy_combinations() {
             let consensus = Arc::new(ConsensusMock::new());
-            let counters = Arc::new(MiningCounters::default());
-            let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+            let mining_manager = default_mining_manager();
 
             // Build an invalid transaction with some gas and inform the consensus mock about the result it should return
             // when the mempool will submit this transaction for validation.
             let mut transaction = create_transaction_with_utxo_entry(0, 1);
             Arc::make_mut(&mut transaction.tx).gas = 1000;
-            let tx_err = TxRuleError::TxHasGas;
+            let tx_err = TxRuleError::TxHasGas("simulated non-zero gas validation error");
             let expected = match rbf_policy {
                 RbfPolicy::Forbidden | RbfPolicy::Allowed => Err(RuleError::from(tx_err.clone())),
                 RbfPolicy::Mandatory => Err(RuleError::RejectRbfNoDoubleSpend),
@@ -945,8 +1117,7 @@ mod tests {
     fn test_insert_double_transactions_to_mempool() {
         for (priority, orphan, rbf_policy) in all_priority_orphan_rbf_policy_combinations() {
             let consensus = Arc::new(ConsensusMock::new());
-            let counters = Arc::new(MiningCounters::default());
-            let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+            let mining_manager = default_mining_manager();
 
             let transaction = create_transaction_with_utxo_entry(0, 0);
 
@@ -1002,8 +1173,7 @@ mod tests {
     fn test_double_spend_in_mempool() {
         for (priority, orphan, rbf_policy) in all_priority_orphan_rbf_policy_combinations() {
             let consensus = Arc::new(ConsensusMock::new());
-            let counters = Arc::new(MiningCounters::default());
-            let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+            let mining_manager = default_mining_manager();
 
             let transaction = create_child_and_parent_txs_and_add_parent_to_consensus(&consensus);
             assert!(
@@ -1102,8 +1272,7 @@ mod tests {
         impl Test {
             fn run_rbf(&self, rbf_policy: RbfPolicy, expected: bool) {
                 let consensus = Arc::new(ConsensusMock::new());
-                let counters = Arc::new(MiningCounters::default());
-                let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+                let mining_manager = default_mining_manager();
                 let funding_transactions = create_and_add_funding_transactions(&consensus, 10);
 
                 // RPC submit the initial transactions
@@ -1305,8 +1474,7 @@ mod tests {
     #[test]
     fn test_handle_new_block_transactions() {
         let consensus = Arc::new(ConsensusMock::new());
-        let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = default_mining_manager();
 
         const TX_COUNT: u32 = 10;
         let transactions_to_insert = (0..TX_COUNT).map(|i| create_transaction_with_utxo_entry(i, 0)).collect::<Vec<_>>();
@@ -1366,8 +1534,7 @@ mod tests {
     /// will be removed from the mempool.
     fn test_double_spend_with_block() {
         let consensus = Arc::new(ConsensusMock::new());
-        let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = default_mining_manager();
 
         let transaction_in_the_mempool = create_transaction_with_utxo_entry(0, 0);
         let result = mining_manager.validate_and_insert_transaction(
@@ -1398,8 +1565,7 @@ mod tests {
     #[test]
     fn test_orphan_transactions() {
         let consensus = Arc::new(ConsensusMock::new());
-        let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = default_mining_manager();
 
         // Before each parent transaction we add a transaction that funds it and insert the funding transaction in the consensus.
         const TX_PAIRS_COUNT: usize = 5;
@@ -1667,11 +1833,12 @@ mod tests {
         ];
 
         let consensus = Arc::new(ConsensusMock::new());
-        let mut config = Config::build_default(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS);
+        let mut config =
+            Config::build_default(TARGET_TIME_PER_BLOCK, false, BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS), BLOCK_LANE_LIMITS);
         // Limit the orphan pool to 2 transactions
         config.maximum_orphan_transaction_count = 2;
         let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::with_config(config.clone(), None, counters);
+        let mining_manager = MiningManager::with_config(config.clone(), ForkActivation::never(), None, counters);
 
         // Create pairs of transaction parent-and-child pairs according to the test vector
         let (parent_txs, child_txs) = create_arrays_of_parent_and_children_transactions(&consensus, tests.len());
@@ -1766,8 +1933,7 @@ mod tests {
     #[test]
     fn test_revalidate_high_priority_transactions() {
         let consensus = Arc::new(ConsensusMock::new());
-        let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = default_mining_manager();
 
         // Create two valid transactions that double-spend each other (child_tx_1, child_tx_2)
         let (parent_tx, child_tx_1) = create_parent_and_children_transactions(&consensus, vec![3000 * SOMPI_PER_KASPA]);
@@ -1835,8 +2001,7 @@ mod tests {
     #[test]
     fn test_modify_block_template() {
         let consensus = Arc::new(ConsensusMock::new());
-        let counters = Arc::new(MiningCounters::default());
-        let mining_manager = MiningManager::new(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS, None, counters);
+        let mining_manager = default_mining_manager();
 
         // Before each parent transaction we add a transaction that funds it and insert the funding transaction in the consensus.
         const TX_PAIRS_COUNT: usize = 12;
@@ -1895,16 +2060,18 @@ mod tests {
 
         let consensus = Arc::new(ConsensusMock::new());
         let counters = Arc::new(MiningCounters::default());
-        let mut config = Config::build_default(TARGET_TIME_PER_BLOCK, false, MAX_BLOCK_MASS);
+        let mut config =
+            Config::build_default(TARGET_TIME_PER_BLOCK, false, BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS), BLOCK_LANE_LIMITS);
         let tx_size = txs[0].mempool_estimated_bytes();
         let size_limit = TX_COUNT * tx_size;
         config.mempool_size_limit = size_limit;
-        let mining_manager = MiningManager::with_config(config, None, counters);
+        let mining_manager = MiningManager::with_config(config, ForkActivation::never(), None, counters);
 
         for tx in txs {
             validate_and_insert_mutable_transaction(&mining_manager, consensus.as_ref(), tx).unwrap();
         }
         assert_eq!(mining_manager.get_all_transactions(TransactionQuery::TransactionsOnly).0.len(), TX_COUNT);
+        let high_fee = MAX_BLOCK_MASS * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE / 1000;
 
         let heavy_tx_low_fee = {
             let mut heavy_tx = create_transaction_with_utxo_entry(TX_COUNT as u32, 0);
@@ -1938,6 +2105,31 @@ mod tests {
             heavy_tx
         };
         assert!(validate_and_insert_mutable_transaction(&mining_manager, consensus.as_ref(), too_big_tx.clone()).is_err());
+    }
+
+    #[test]
+    fn test_realtime_feerate_estimations_respect_minimum_standard_feerate() {
+        let minimum_feerate = DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE as f64 / 1000.0;
+
+        for tx_count in [0, 1, 10, 100, 500] {
+            let consensus = Arc::new(ConsensusMock::new());
+            let mining_manager = default_mining_manager();
+
+            for i in 0..tx_count {
+                let tx = create_transaction_with_utxo_entry(i, 0);
+                validate_and_insert_mutable_transaction(&mining_manager, consensus.as_ref(), tx).unwrap();
+            }
+
+            let estimations = mining_manager.get_realtime_feerate_estimations();
+            for bucket in estimations.ordered_buckets() {
+                assert!(
+                    bucket.feerate >= minimum_feerate,
+                    "mempool with {tx_count} txs returned bucket feerate {} below minimum standard feerate {}",
+                    bucket.feerate,
+                    minimum_feerate
+                );
+            }
+        }
     }
 
     fn validate_and_insert_mutable_transaction(
@@ -2033,7 +2225,7 @@ mod tests {
         let result = builder.build_block_template(
             consensus,
             &miner_data_2,
-            Box::new(TakeAllSelector::new(transactions)),
+            Box::new(TakeAllSelector::new(transactions, Policy::new(u64::MAX, BLOCK_LANE_LIMITS))),
             TemplateBuildMode::Standard,
         );
         assert!(result.is_ok(), "build block template failed for miner data 2");
@@ -2107,7 +2299,7 @@ mod tests {
         let signature_script = pay_to_script_hash_signature_script(redeem_script, vec![]).expect("the redeem script is canonical");
 
         let input = TransactionInput::new(previous_outpoint, signature_script, MAX_TX_IN_SEQUENCE_NUM, 1);
-        let entry = UtxoEntry::new(SOMPI_PER_KASPA, script_public_key.clone(), block_daa_score, true);
+        let entry = UtxoEntry::new(SOMPI_PER_KASPA, script_public_key.clone(), block_daa_score, true, None);
         let output = TransactionOutput::new(SOMPI_PER_KASPA - MINIMUM_FLAT_TX_FEE_SOMPI, script_public_key);
         let transaction = Transaction::new(TX_VERSION, vec![input], vec![output], 0, SUBNETWORK_ID_NATIVE, 0, vec![]);
 

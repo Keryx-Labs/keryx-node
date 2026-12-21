@@ -17,7 +17,7 @@ use keryx_consensus_core::{
     tx::{MutableTransaction, Transaction, TransactionId, TransactionOutpoint, UtxoEntry},
 };
 use keryx_core::{debug, info};
-use keryx_inference::{AiChallengePayload, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope};
+use keryx_inference::{AiChallengePayload, AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, part_hash};
 use keryx_verifiable_inference::opening::{SignedPayload, attn_path, seed_block};
 use rand::{Rng, seq::SliceRandom};
 use std::sync::Arc;
@@ -38,16 +38,25 @@ impl Mempool {
         mut transaction: MutableTransaction,
         rbf_policy: RbfPolicy,
     ) -> RuleResult<TransactionPreValidation> {
-        self.validate_transaction_unacceptance(&transaction)?;
-        // Populate mass and estimated_size in the beginning, it will be used in multiple places throughout the validation and insertion.
-        transaction.calculated_non_contextual_masses = Some(consensus.calculate_transaction_non_contextual_masses(&transaction.tx));
-        self.validate_transaction_in_isolation(&transaction)?;
+        let transaction_id = transaction.id();
+        if transaction.tx.is_coinbase() {
+            return Err(RuleError::RejectCoinbase(transaction_id));
+        }
+        self.validate_transaction_unacceptance(transaction_id)?;
+        self.validate_transaction_not_duplicate(transaction_id)?;
+        self.validate_ai_transaction_not_duplicate(&transaction)?;
+        // Populate non-contextual masses up front, they will be used in multiple places throughout validation and insertion.
+        transaction.calculated_non_contextual_masses = Some(consensus.calculate_transaction_non_contextual_masses(&transaction.tx)?);
+        let virtual_daa_score = consensus.get_virtual_daa_score();
+        self.validate_transaction_limits_in_isolation(&transaction, virtual_daa_score)?;
+        self.validate_transaction_std_in_isolation(&transaction, virtual_daa_score)?;
         self.validate_ai_response_body(consensus, &transaction)?;
         self.validate_ai_response_awaited(consensus, &transaction)?;
         self.validate_ai_opening(consensus, &transaction)?;
+        self.validate_ai_request_part(consensus, &transaction)?;
         self.validate_private_request_coverage(consensus, &transaction)?;
-        let feerate_threshold = self.get_replace_by_fee_constraint(&transaction, rbf_policy)?;
-        self.populate_mempool_entries(&mut transaction);
+        let feerate_threshold = self.get_replace_by_fee_constraint(&transaction, rbf_policy, virtual_daa_score)?;
+        self.populate_mempool_entries(&mut transaction)?;
         Ok(TransactionPreValidation { transaction, feerate_threshold })
     }
 
@@ -62,16 +71,12 @@ impl Mempool {
     ) -> RuleResult<TransactionPostValidation> {
         let transaction_id = transaction.id();
 
-        // First check if the transaction was not already added to the mempool.
+        // Check if the transaction was accepted or already added to the mempool.
         // The case may arise since the execution of the manager public functions is no
-        // longer atomic and different code paths may lead to inserting the same transaction
+        // longer atomic and different code paths may accept or insert the same transaction
         // concurrently.
-        if self.transaction_pool.has(&transaction_id) {
-            debug!("Transaction {0} is not post validated since already in the mempool", transaction_id);
-            return Err(RuleError::RejectDuplicate(transaction_id));
-        }
-
-        self.validate_transaction_unacceptance(&transaction)?;
+        self.validate_transaction_unacceptance(transaction_id)?;
+        self.validate_transaction_not_duplicate(transaction_id)?;
 
         match validation_result {
             Ok(_) => {}
@@ -79,8 +84,9 @@ impl Mempool {
                 if orphan == Orphan::Forbidden {
                     return Err(RuleError::RejectDisallowedOrphan(transaction_id));
                 }
-                let _ = self.get_replace_by_fee_constraint(&transaction, rbf_policy)?;
-                self.orphan_pool.try_add_orphan(consensus.get_virtual_daa_score(), transaction, priority)?;
+                self.validate_replace_by_fee_policy_constraints(&transaction, rbf_policy)?;
+                let virtual_daa_score = consensus.get_virtual_daa_score();
+                self.orphan_pool.try_add_orphan(virtual_daa_score, transaction, priority)?;
                 return Ok(TransactionPostValidation::default());
             }
             Err(err) => {
@@ -88,8 +94,11 @@ impl Mempool {
             }
         }
 
+        let virtual_daa_score = consensus.get_virtual_daa_score();
+
         // Perform mempool in-context validations prior to possible RBF replacements
-        self.validate_transaction_in_context(&transaction)?;
+        self.validate_transaction_limits_in_context(&transaction, virtual_daa_score)?;
+        self.validate_transaction_std_in_context(&transaction, priority, virtual_daa_score)?;
 
         if transaction.tx.is_ai_opening() {
             if let Some(key) = self.awaited_opening_holding_key(consensus, &transaction.tx) {
@@ -101,7 +110,7 @@ impl Mempool {
         }
 
         // Check double spends and try to remove them if the RBF policy requires it
-        let removed_transaction = self.execute_replace_by_fee(&transaction, rbf_policy)?;
+        let removed_transaction = self.execute_replace_by_fee(&transaction, rbf_policy, virtual_daa_score)?;
 
         //
         // Note: there exists a case below where `limit_transaction_count` returns an error signaling that
@@ -117,15 +126,14 @@ impl Mempool {
         if self.transaction_pool.len() >= self.config.maximum_transaction_count
             || self.transaction_pool.get_estimated_size() + transaction_size > self.config.mempool_size_limit
         {
-            let daa = consensus.get_virtual_daa_score();
-            if self.awaited_ai_cache.as_ref().is_none_or(|(at, _)| *at != daa) {
-                self.awaited_ai_cache = Some((daa, self.awaited_ai_ids(consensus)));
+            if self.awaited_ai_cache.as_ref().is_none_or(|(at, _)| *at != virtual_daa_score) {
+                self.awaited_ai_cache = Some((virtual_daa_score, self.awaited_ai_ids(consensus)));
             }
         }
         let cache = &self.awaited_ai_cache;
-        let txs_to_remove = self.transaction_pool.limit_transaction_count(&transaction, transaction_size, awaited, |mtx| {
-            cache.as_ref().is_some_and(|(_, ids)| ids.contains(&mtx.id()))
-        })?;
+        let is_awaited = |mtx: &MempoolTransaction| cache.as_ref().is_some_and(|(_, ids)| ids.contains(&mtx.id()));
+        let txs_to_remove =
+            self.transaction_pool.limit_transaction_count(&transaction, transaction_size, awaited, is_awaited, virtual_daa_score)?;
         if !txs_to_remove.is_empty() {
             let transaction_pool_len_before = self.transaction_pool.len();
             for x in txs_to_remove.iter() {
@@ -139,7 +147,7 @@ impl Mempool {
                 // Note that self.transaction_pool.len() < self.config.maximum_transaction_count means we have
                 // at least one available slot in terms of the count limit
                 if self.transaction_pool.len() < self.config.maximum_transaction_count
-                    && self.transaction_pool.get_estimated_size() + transaction_size <= self.config.mempool_size_limit
+                    && self.transaction_pool.get_estimated_size().saturating_add(transaction_size) <= self.config.mempool_size_limit
                 {
                     break;
                 }
@@ -149,28 +157,33 @@ impl Mempool {
                 .fetch_add(transaction_pool_len_before.saturating_sub(self.transaction_pool.len()) as u64, Ordering::Relaxed);
         }
 
-        assert!(
-            self.transaction_pool.len() < self.config.maximum_transaction_count
-                && self.transaction_pool.get_estimated_size() + transaction_size <= self.config.mempool_size_limit,
-            "Transactions in mempool: {}, max: {}, mempool bytes size: {}, max: {}",
-            self.transaction_pool.len() + 1,
-            self.config.maximum_transaction_count,
-            self.transaction_pool.get_estimated_size() + transaction_size,
-            self.config.mempool_size_limit,
-        );
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "The assertion intentionally checks both invariants: overflow checks make an unrepresentable sum panic before the comparison, while a representable sum must not exceed the mempool size limit."
+        )]
+        {
+            assert!(
+                self.transaction_pool.len() < self.config.maximum_transaction_count
+                    && self.transaction_pool.get_estimated_size() + transaction_size <= self.config.mempool_size_limit,
+                "Transactions in mempool: {}, max: {}, mempool bytes size: {}, max: {}",
+                self.transaction_pool.len().saturating_add(1),
+                self.config.maximum_transaction_count,
+                self.transaction_pool.get_estimated_size().saturating_add(transaction_size),
+                self.config.mempool_size_limit,
+            );
+        }
 
         // Add the transaction to the mempool as a MempoolTransaction and return a clone of the embedded Arc<Transaction>
-        let accepted_transaction = self
-            .transaction_pool
-            .add_transaction(transaction, consensus.get_virtual_daa_score(), priority, transaction_size)?
-            .mtx
-            .tx
-            .clone();
-        let now = consensus.get_virtual_daa_score();
-        if awaited && let Some((_, ids)) = self.awaited_ai_cache.as_mut().filter(|(at, _)| *at == now) {
+        let accepted_transaction =
+            self.transaction_pool.add_transaction(transaction, virtual_daa_score, priority, transaction_size)?.mtx.tx.clone();
+        if awaited && let Some((_, ids)) = self.awaited_ai_cache.as_mut().filter(|(at, _)| *at == virtual_daa_score) {
             ids.insert(accepted_transaction.id());
         }
 
+        self.remember_split_request(&accepted_transaction, virtual_daa_score);
+        if accepted_transaction.is_ai_request_part() {
+            self.ai_request_parts.insert(accepted_transaction.id());
+        }
         // Private-inference requests: remember the named responders while the request is here.
         if accepted_transaction.is_ai_request()
             && let Some(req) = AiRequestPayload::deserialize(&accepted_transaction.payload)
@@ -200,21 +213,23 @@ impl Mempool {
     }
 
     /// Validates that the transaction wasn't already accepted into the DAG
-    fn validate_transaction_unacceptance(&self, transaction: &MutableTransaction) -> RuleResult<()> {
+    fn validate_transaction_unacceptance(&self, transaction_id: TransactionId) -> RuleResult<()> {
         // Reject if the transaction is registered as an accepted transaction
-        let transaction_id = transaction.id();
         match self.accepted_transactions.has(&transaction_id) {
             true => Err(RuleError::RejectAlreadyAccepted(transaction_id)),
             false => Ok(()),
         }
     }
 
-    fn validate_transaction_in_isolation(&self, transaction: &MutableTransaction) -> RuleResult<()> {
-        let transaction_id = transaction.id();
+    fn validate_transaction_not_duplicate(&self, transaction_id: TransactionId) -> RuleResult<()> {
         if self.transaction_pool.has(&transaction_id) {
             return Err(RuleError::RejectDuplicate(transaction_id));
         }
 
+        Ok(())
+    }
+
+    fn validate_ai_transaction_not_duplicate(&self, transaction: &MutableTransaction) -> RuleResult<()> {
         // One AiResponse per (request, responder), with a per-request cap. A V2 responder
         // signature must verify.
         if transaction.tx.is_ai_response()
@@ -246,8 +261,12 @@ impl Mempool {
             return Err(RuleError::RejectDuplicateAiChallenge(hex::encode(response_hash)));
         }
 
+        Ok(())
+    }
+
+    fn validate_transaction_std_in_isolation(&self, transaction: &MutableTransaction, virtual_daa_score: u64) -> RuleResult<()> {
         if !self.config.accept_non_standard {
-            self.check_transaction_standard_in_isolation(transaction)?;
+            self.check_transaction_standard_in_isolation(transaction, virtual_daa_score)?;
         }
         Ok(())
     }
@@ -289,6 +308,9 @@ impl Mempool {
         if consensus.ai_response_admission(&resp.request_hash, escrow.as_ref()) != Some(false) {
             return Ok(());
         }
+        if consensus.ai_request_is_drawn(&resp.request_hash) {
+            return Err(RuleError::RejectAiResponseNotAwaited(hex::encode(resp.request_hash)));
+        }
         let named_here = escrow.is_some_and(|e| self.ai_private_request_index.get(&resp.request_hash).is_some_and(|keys| keys.contains(&e)));
         let just_mined = self.accepted_transactions.has(&TransactionId::from_bytes(resp.request_hash));
         if !named_here && !just_mined {
@@ -320,6 +342,57 @@ impl Mempool {
         Ok(())
     }
 
+    /// Remembers the part hashes of `tx` when it is a request sent in parts.
+    pub(crate) fn remember_split_request(&mut self, tx: &Transaction, daa_score: u64) {
+        if tx.is_ai_request()
+            && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
+            && PrivateRequestEnvelope::is_split(&req.prompt)
+            && let Ok(PrivateRequestEnvelope { split: Some(split), .. }) = PrivateRequestEnvelope::parse(&req.prompt)
+        {
+            self.ai_split_requests.insert(tx.id().as_bytes(), (split.parts, daa_score));
+        }
+    }
+
+    /// Admission policy for request parts: one the ledger still misses, or one of a request it
+    /// does not hold yet that is pending here or was just carried by a block. Policy only.
+    fn validate_ai_request_part(&self, consensus: &dyn ConsensusApi, transaction: &MutableTransaction) -> RuleResult<()> {
+        if !transaction.tx.is_ai_request_part() {
+            return Ok(());
+        }
+        let id = transaction.id();
+        if self.carried_openings.get(&id).is_some_and(|&at| consensus.get_virtual_daa_score() < at + super::CARRIED_OPENING_HOLD_DAA) {
+            return Err(RuleError::RejectAlreadyAccepted(id));
+        }
+        if !self.request_part_wanted(consensus, &transaction.tx) {
+            return Err(RuleError::RejectAiRequestPartNotAwaited(id));
+        }
+        Ok(())
+    }
+
+    fn request_part_wanted(&self, consensus: &dyn ConsensusApi, tx: &Transaction) -> bool {
+        let Some(part) = AiRequestPart::deserialize(&tx.payload) else { return false };
+        let hash = part_hash(&part.data);
+        consensus.prompt_part_awaited(&part.request_txid, part.index, &hash).unwrap_or_else(|| {
+            self.ai_split_requests.get(&part.request_txid).is_some_and(|(parts, _)| parts.get(part.index as usize) == Some(&hash))
+        })
+    }
+
+    /// Request parts in the mempool that are of no use anymore.
+    pub(crate) fn collect_stale_request_parts(&self, consensus: &dyn ConsensusApi) -> Vec<TransactionId> {
+        self.ai_request_parts
+            .iter()
+            .filter(|id| self.transaction_pool.get(id).is_none_or(|tx| !self.request_part_wanted(consensus, &tx.mtx.tx)))
+            .copied()
+            .collect()
+    }
+
+    /// A random request part the ledger misses.
+    fn leading_request_part(&self, consensus: &dyn ConsensusApi) -> Option<&MempoolTransaction> {
+        let mut ids: Vec<&TransactionId> = self.ai_request_parts.iter().collect();
+        ids.shuffle(&mut rand::thread_rng());
+        ids.into_iter().filter_map(|id| self.transaction_pool.get(id)).find(|tx| self.ai_tx_awaited(consensus, &tx.mtx.tx))
+    }
+
     /// Key of `tx` when an opening still awaited already holds it in the mempool.
     fn awaited_opening_holding_key(&self, consensus: &dyn ConsensusApi, tx: &Transaction) -> Option<OpeningKey> {
         let key = ai_opening_key(&tx.payload)?;
@@ -332,7 +405,8 @@ impl Mempool {
     /// within a share of the block mass, ahead of them an awaited opening that fits beside the
     /// more urgent ones.
     pub(crate) fn leading_transactions(&self, consensus: &dyn ConsensusApi) -> (Vec<Arc<Transaction>>, u64) {
-        let max_mass = self.config.maximum_mass_per_block;
+        let cofactors = self.config.mempool_mass_cofactors.after();
+        let max_mass = cofactors.reference;
         let entries: Vec<(([u8; 32], [u8; 32]), TransactionId)> = self
             .ai_response_index
             .iter()
@@ -347,7 +421,7 @@ impl Mempool {
         let mut response_mass = 0;
         for (deadline, id) in due {
             let Some(tx) = self.transaction_pool.get(&id).filter(|tx| tx.mtx.tx.inputs.is_empty()) else { continue };
-            let tx_mass = FeerateTransactionKey::from(tx).mass;
+            let tx_mass = FeerateTransactionKey::from_tx(tx, &cofactors).mass;
             if response_mass + tx_mass <= max_mass / LEADING_RESPONSE_MASS_DIVISOR {
                 response_mass += tx_mass;
                 responses.push((deadline, tx, tx_mass));
@@ -359,7 +433,7 @@ impl Mempool {
         let opening = self
             .leading_openings(consensus)
             .into_iter()
-            .map(|(tx, deadline)| (tx, deadline, FeerateTransactionKey::from(tx).mass))
+            .map(|(tx, deadline)| (tx, deadline, FeerateTransactionKey::from_tx(tx, &cofactors).mass))
             .find(|(_, deadline, m)| fits(*m, *deadline));
         let mut leads = Vec::new();
         let mut mass = 0;
@@ -370,6 +444,13 @@ impl Mempool {
         for (_, tx, m) in responses {
             if mass + m <= max_mass {
                 leads.push(tx.mtx.tx.clone());
+                mass += m;
+            }
+        }
+        if let Some(part) = self.leading_request_part(consensus) {
+            let m = FeerateTransactionKey::from_tx(part, &cofactors).mass;
+            if mass + m <= max_mass {
+                leads.push(part.mtx.tx.clone());
                 mass += m;
             }
         }
@@ -400,10 +481,14 @@ impl Mempool {
         due.into_iter().filter_map(|(deadline, id)| self.transaction_pool.get(&id).map(|tx| (tx, deadline))).collect()
     }
 
-    /// Whether `tx` is an opening or a response the consensus awaits.
+    /// Whether `tx` is an opening, a response or a request part the consensus awaits.
     fn ai_tx_awaited(&self, consensus: &dyn ConsensusApi, tx: &Transaction) -> bool {
         if tx.is_ai_opening() {
             return self.opening_awaited(consensus, tx);
+        }
+        if tx.is_ai_request_part() {
+            return AiRequestPart::deserialize(&tx.payload)
+                .is_some_and(|p| consensus.prompt_part_awaited(&p.request_txid, p.index, &part_hash(&p.data)) == Some(true));
         }
         if !tx.is_ai_response() {
             return false;
@@ -413,7 +498,7 @@ impl Mempool {
             .is_some_and(|(rh, escrow)| consensus.awaited_response_deadline(&rh, &escrow).is_some())
     }
 
-    /// Ids of the openings and responses in the mempool the consensus awaits.
+    /// Ids of the openings, responses and request parts in the mempool the consensus awaits.
     fn awaited_ai_ids(&self, consensus: &dyn ConsensusApi) -> std::collections::HashSet<TransactionId> {
         let mut ids: std::collections::HashSet<TransactionId> = self
             .ai_opening_index
@@ -421,6 +506,12 @@ impl Mempool {
             .filter(|id| self.transaction_pool.get(id).is_some_and(|tx| self.opening_awaited(consensus, &tx.mtx.tx)))
             .copied()
             .collect();
+        ids.extend(
+            self.ai_request_parts
+                .iter()
+                .filter(|id| self.transaction_pool.get(id).is_some_and(|tx| self.ai_tx_awaited(consensus, &tx.mtx.tx)))
+                .copied(),
+        );
         let entries: Vec<(([u8; 32], [u8; 32]), TransactionId)> = self
             .ai_response_index
             .iter()
@@ -474,9 +565,14 @@ impl Mempool {
         Ok(())
     }
 
-    fn validate_transaction_in_context(&self, transaction: &MutableTransaction) -> RuleResult<()> {
+    fn validate_transaction_std_in_context(
+        &self,
+        transaction: &MutableTransaction,
+        priority: Priority,
+        virtual_daa_score: u64,
+    ) -> RuleResult<()> {
         if !self.config.accept_non_standard {
-            self.check_transaction_standard_in_context(transaction)?;
+            self.check_transaction_standard_in_context(transaction, priority, virtual_daa_score)?;
         }
         Ok(())
     }
@@ -497,7 +593,13 @@ impl Mempool {
                 for (i, input) in orphan.mtx.tx.inputs.iter().enumerate() {
                     if input.previous_outpoint == outpoint {
                         if orphan.mtx.entries[i].is_none() {
-                            let entry = UtxoEntry::new(output.value, output.script_public_key.clone(), UNACCEPTED_DAA_SCORE, false);
+                            let entry = UtxoEntry::new(
+                                output.value,
+                                output.script_public_key.clone(),
+                                UNACCEPTED_DAA_SCORE,
+                                false,
+                                output.covenant.map(|x| x.covenant_id),
+                            );
                             orphan.mtx.entries[i] = Some(entry);
                             if orphan.mtx.is_verifiable() {
                                 orphan_id = Some(orphan.id());
@@ -547,8 +649,8 @@ impl Mempool {
         let transaction = transactions.pop().unwrap();
         let rbf_policy = Self::get_orphan_transaction_rbf_policy(transaction.priority);
 
-        self.validate_transaction_unacceptance(&transaction.mtx)?;
-        let _ = self.get_replace_by_fee_constraint(&transaction.mtx, rbf_policy)?;
+        self.validate_transaction_unacceptance(transaction.mtx.id())?;
+        self.validate_replace_by_fee_policy_constraints(&transaction.mtx, rbf_policy)?;
         Ok(transaction)
     }
 

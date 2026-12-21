@@ -1,0 +1,23 @@
+[package]
+name = "keryx-rocknroll"
+description = "Kaspa RocksDB developer scanning tools"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+include.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+keryx-consensus = { workspace = true, features = ["test-smt-pruning-diagnostics"] }
+keryx-consensus-core.workspace = true
+keryx-database.workspace = true
+keryx-hashes.workspace = true
+keryx-smt-store = { workspace = true, features = ["test-smt-pruning-diagnostics"] }
+keryxd.workspace = true
+
+clap = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

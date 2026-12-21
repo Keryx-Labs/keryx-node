@@ -16,7 +16,7 @@ itertools.workspace = true
 keryx-addressmanager.workspace = true
 keryx-core.workspace = true
 keryx-p2p-lib.workspace = true
-keryx-utils.workspace = true
+keryx-utils = { workspace = true, features = ["triggers"] }
 log.workspace = true
 parking_lot.workspace = true
 rand.workspace = true

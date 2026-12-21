@@ -1,3 +1,5 @@
+#![allow(clippy::arithmetic_side_effects)]
+
 //!
 //! # Client-side consensus primitives.
 //!
@@ -12,6 +14,7 @@
 //! async / threaded environments and WASM bindings.
 //!
 
+mod covenant;
 pub mod error;
 mod imports;
 mod input;
@@ -21,6 +24,7 @@ pub mod result;
 mod serializable;
 mod transaction;
 mod utxo;
+pub use covenant::*;
 pub use input::*;
 pub use outpoint::*;
 pub use output::*;
@@ -36,6 +40,8 @@ cfg_if::cfg_if! {
         mod sign;
         mod parents;
         mod optional_header;
+        mod block;
+        mod compute_commit;
 
         pub use header::*;
         pub use utils::*;
@@ -43,5 +49,6 @@ cfg_if::cfg_if! {
         pub use sign::sign_with_multiple_v3;
         pub use parents::*;
         pub use optional_header::*;
+        pub use compute_commit::*;
     }
 }

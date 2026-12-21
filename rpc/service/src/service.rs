@@ -3,7 +3,9 @@
 use super::collector::{CollectorFromConsensus, CollectorFromIndex};
 use crate::converter::feerate_estimate::{FeeEstimateConverter, FeeEstimateVerboseConverter};
 use crate::converter::{consensus::ConsensusConverter, index::IndexConverter, protocol::ProtocolConverter};
+use crate::limits::AddressLimiter;
 use async_trait::async_trait;
+use keryx_consensus_core::collateral::RequestAwait;
 use keryx_consensus_core::api::counters::ProcessingCounters;
 use keryx_consensus_core::daa_score_timestamp::DaaScoreTimestamp;
 use keryx_consensus_core::errors::block::RuleError;
@@ -66,9 +68,9 @@ use keryx_rpc_core::{
     model::*,
     notify::connection::ChannelConnection,
 };
+use keryx_system_info::SystemInfo;
 use keryx_txscript::{extract_script_pub_key_address, pay_to_address_script};
 use keryx_utils::expiring_cache::ExpiringCache;
-use keryx_utils::sysinfo::SystemInfo;
 use keryx_utils::{channel::Channel, triggers::SingleTrigger};
 use keryx_utils_tower::counters::TowerConnectionCounters;
 use keryx_utxoindex::api::UtxoIndexProxy;
@@ -124,9 +126,20 @@ pub struct RpcCoreService {
     mining_rule_engine: Arc<MiningRuleEngine>,
     /// Per-connection inference challenge state, keyed by connection id.
     inference_challenge_states: Arc<Mutex<HashMap<u64, ChallengeState>>>,
+    /// Keys a client may look up through `GetAwaitedOpenings`.
+    awaited_lookups: AddressLimiter,
+    /// Blocks a client may have rejected through `SubmitBlock`.
+    rejected_blocks: AddressLimiter,
 }
 
 const RPC_CORE: &str = "rpc-core";
+
+/// Refill per second and capacity of the awaited lookups of one client address.
+const AWAITED_LOOKUPS_LIMIT: (u32, u32) = (20_000, 100_000);
+/// Lookups one `GetAwaitedOpenings` call counts for, on top of its keys.
+const AWAITED_LOOKUPS_PER_CALL: u32 = 16;
+/// Refill per second and capacity of the rejected blocks of one client address.
+const REJECTED_BLOCKS_LIMIT: (u32, u32) = (5, 100);
 
 /// Re-challenge interval: issue a new inference challenge every N DAA scores (~1 h at 10 BPS).
 const INFERENCE_CHALLENGE_INTERVAL_DAA: u64 = 36_000;
@@ -242,6 +255,8 @@ impl RpcCoreService {
             p2p_tower_counters,
             grpc_tower_counters,
             system_info,
+            awaited_lookups: AddressLimiter::new(AWAITED_LOOKUPS_LIMIT.0, AWAITED_LOOKUPS_LIMIT.1),
+            rejected_blocks: AddressLimiter::new(REJECTED_BLOCKS_LIMIT.0, REJECTED_BLOCKS_LIMIT.1),
             fee_estimate_cache: ExpiringCache::new(Duration::from_millis(500), Duration::from_millis(1000)),
             fee_estimate_verbose_cache: ExpiringCache::new(Duration::from_millis(500), Duration::from_millis(1000)),
             mining_rule_engine,
@@ -310,7 +325,7 @@ impl RpcCoreService {
 impl RpcApi for RpcCoreService {
     async fn submit_block_call(
         &self,
-        _connection: Option<&DynRpcConnection>,
+        connection: Option<&DynRpcConnection>,
         request: SubmitBlockRequest,
     ) -> RpcResult<SubmitBlockResponse> {
         let session = self.consensus_manager.consensus().unguarded_session();
@@ -329,9 +344,15 @@ impl RpcApi for RpcCoreService {
             return Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::IsInIBD) });
         }
 
+        let client = connection.and_then(|c| c.peer_ip());
+        if !self.rejected_blocks.has_tokens(client) {
+            return Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::RouteIsFull) });
+        }
+
         let try_block: RpcResult<Block> = request.block.try_into();
         if let Err(err) = &try_block {
             trace!("incoming SubmitBlockRequest with block conversion error: {}", err);
+            self.rejected_blocks.charge(client, 1);
             // error = format!("Could not parse block: {0}", err)
             return Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::BlockInvalid) });
         }
@@ -345,7 +366,7 @@ impl RpcApi for RpcCoreService {
             // and should not be accepted unless user explicitly requests.
             let difficulty_window_duration = self.config.difficulty_window_duration_in_block_units();
             if virtual_daa_score > difficulty_window_duration
-                && block.header.daa_score < virtual_daa_score - difficulty_window_duration
+                && block.header.daa_score.saturating_add(difficulty_window_duration) < virtual_daa_score
             {
                 // error = format!("Block rejected. Reason: block DAA score {0} is too far behind virtual's DAA score {1}", block.header.daa_score, virtual_daa_score)
                 return Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::BlockInvalid) });
@@ -356,6 +377,7 @@ impl RpcApi for RpcCoreService {
         match self.flow_context.submit_rpc_block(&session, block.clone()).await {
             Ok(_) => Ok(SubmitBlockResponse { report: SubmitBlockReport::Success }),
             Err(ProtocolError::RuleError(RuleError::BadMerkleRoot(h1, h2))) => {
+                self.rejected_blocks.charge(client, 1);
                 warn!(
                     "The RPC submitted block {} triggered a {} error: {}.
 NOTE: This error usually indicates an RPC conversion error between the node and the miner. This is likely to reflect using a NON-SUPPORTED miner.",
@@ -363,13 +385,20 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                     stringify!(RuleError::BadMerkleRoot),
                     RuleError::BadMerkleRoot(h1, h2)
                 );
-                if self.config.net.is_mainnet() {
-                    warn!("Printing the full block for debug purposes:\n{:?}", block);
-                }
+                debug!("Rejected block: {:?}", block);
                 Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::BlockInvalid) })
             }
             Err(err) => {
-                warn!("The RPC submitted block triggered an error: {}\nPrinting the full block for debug purposes:\n{:?}", err, block);
+                self.rejected_blocks.charge(client, 1);
+                warn!(
+                    "The RPC submitted block {} (DAA {}, tier {}, {} transactions) triggered an error: {}",
+                    hash,
+                    block.header.daa_score,
+                    block.header.pom_tier,
+                    block.transactions.len(),
+                    err
+                );
+                debug!("Rejected block: {:?}", block);
                 Ok(SubmitBlockResponse { report: SubmitBlockReport::Reject(SubmitBlockRejectReason::BlockInvalid) })
             }
         }
@@ -404,7 +433,9 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         // loudly instead of letting a misconfigured miner mine into the void. The cert is a
         // schnorr signature by the pay-address key over the announced escrow key.
         if self.config.pom_v3_activation.is_active(session.get_virtual_daa_score()) {
-            use keryx_consensus_core::collateral::{parse_escrow_esig, parse_escrow_pubkey, verify_escrow_delegation};
+            use keryx_consensus_core::collateral::{
+                is_valid_escrow_pubkey, parse_escrow_esig, parse_escrow_pubkey, verify_escrow_delegation,
+            };
             let (Some(escrow_pubkey), Some(esig)) = (parse_escrow_pubkey(&extra_data_bytes), parse_escrow_esig(&extra_data_bytes))
             else {
                 return Err(RpcError::General(
@@ -412,6 +443,9 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                         .to_string(),
                 ));
             };
+            if !is_valid_escrow_pubkey(&escrow_pubkey) {
+                return Err(RpcError::General("the announced escrow key is not a valid public key — regenerate it".to_string()));
+            }
             if !verify_escrow_delegation(script_public_key.version(), script_public_key.script(), &escrow_pubkey, &esig) {
                 return Err(RpcError::General(
                     "H6: escrow delegation cert does not verify against the pay address — regenerate it with delegate-escrow"
@@ -545,12 +579,91 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         _connection: Option<&DynRpcConnection>,
         request: GetCurrentBlockColorRequest,
     ) -> RpcResult<GetCurrentBlockColorResponse> {
+        // unguarded is safe because there's only one consensus call
         let session = self.consensus_manager.consensus().unguarded_session();
 
-        match session.async_get_current_block_color(request.hash).await {
-            Some(blue) => Ok(GetCurrentBlockColorResponse { blue }),
-            None => Err(RpcError::MergerNotFound(request.hash)),
+        match session.async_get_merged_block_context(request.hash).await {
+            Ok(Some(info)) => Ok(GetCurrentBlockColorResponse { blue: info.is_blue }),
+            Ok(None) | Err(_) => Err(RpcError::MergerNotFound(request.hash)),
         }
+    }
+
+    async fn get_block_reward_info_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetBlockRewardInfoRequest,
+    ) -> RpcResult<GetBlockRewardInfoResponse> {
+        let session = self.consensus_manager.consensus().session().await;
+        let header: RpcHeader = session.async_get_header(request.hash).await?.as_ref().into();
+
+        let Some(merging_chain_block_info) = session.async_get_merged_block_context(request.hash).await? else {
+            return Ok(GetBlockRewardInfoResponse::new(header, RpcBlockColor::Unknown, None, None, None));
+        };
+
+        let merging_chain_block_hash = merging_chain_block_info.merging_chain_block_hash;
+        let merging_chain_block = session.async_get_block(merging_chain_block_hash).await?;
+        let sink_blue_score = session.async_get_sink_blue_score().await;
+        let confirmation_count = sink_blue_score.saturating_sub(merging_chain_block.header.blue_score);
+
+        if !merging_chain_block_info.is_blue {
+            return Ok(GetBlockRewardInfoResponse::new(
+                header,
+                RpcBlockColor::Red,
+                Some(confirmation_count),
+                Some(merging_chain_block_hash),
+                None,
+            ));
+        }
+
+        let merging_chain_block_ghostdag = session.async_get_ghostdag_data(merging_chain_block_hash).await?;
+        let queried_blue_index =
+            merging_chain_block_ghostdag.mergeset_blues.iter().position(|hash| *hash == request.hash).ok_or_else(|| {
+                RpcError::General(format!(
+                    "blue block {} was not found in merging chain block {} mergeset blues",
+                    request.hash, merging_chain_block_hash
+                ))
+            })?;
+
+        // queried blue's reward is the matching output in the merging block coinbase
+        // index maps to the coinbase output index because blue blocks are never non-daa
+        // see CoinbaseManager::expected_coinbase_transaction
+        let mut reward_amount = merging_chain_block.transactions[COINBASE_TRANSACTION_INDEX]
+            .outputs
+            .get(queried_blue_index)
+            .ok_or_else(|| {
+                RpcError::General(format!(
+                    "missing reward output {} in merging chain block {}",
+                    queried_blue_index, merging_chain_block_hash
+                ))
+            })?
+            .value;
+
+        // The merging chain block of queried block is the first selected-chain descendant that merged the queried block, so
+        // the queried block is on-chain iff it is that block's selected parent
+        if merging_chain_block_ghostdag.selected_parent == request.hash {
+            let queried_block = session.async_get_block(request.hash).await?;
+            let queried_ghostdag = session.async_get_ghostdag_data(request.hash).await?;
+            let queried_coinbase = &queried_block.transactions[COINBASE_TRANSACTION_INDEX];
+
+            // only a chain block has its own red-reward coinbase output, as an extra output
+            // see CoinbaseManager::expected_coinbase_transaction
+            #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(LENGTH)")]
+            if queried_coinbase.outputs.len() == queried_ghostdag.mergeset_blues.len() + 1 {
+                let own_red_reward_output =
+                    queried_coinbase.outputs.last().ok_or_else(|| RpcError::General("missing own red reward output".to_string()))?;
+                reward_amount = reward_amount
+                    .checked_add(own_red_reward_output.value)
+                    .ok_or_else(|| RpcError::General("total reward amount overflowed u64 while adding own red reward".to_string()))?;
+            }
+        }
+
+        Ok(GetBlockRewardInfoResponse::new(
+            header,
+            RpcBlockColor::Blue,
+            Some(confirmation_count),
+            Some(merging_chain_block_hash),
+            Some(reward_amount),
+        ))
     }
 
     async fn get_block_call(&self, _connection: Option<&DynRpcConnection>, request: GetBlockRequest) -> RpcResult<GetBlockResponse> {
@@ -562,6 +675,22 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                 .consensus_converter
                 .get_block(&session, &block, request.include_transactions, request.include_transactions)
                 .await?,
+        })
+    }
+
+    async fn get_seq_commit_lane_proof_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetSeqCommitLaneProofRequest,
+    ) -> RpcResult<GetSeqCommitLaneProofResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let proof = session.async_get_seq_commit_lane_proof(request.block_hash, request.lane_key).await?;
+        Ok(GetSeqCommitLaneProofResponse {
+            smt_proof: proof.smt_proof.to_bytes(),
+            lane: proof.lane.map(|l| RpcLaneEntry { tip: l.tip, blue_score: l.blue_score }),
+            payload_and_ctx_digest: proof.payload_and_ctx_digest,
+            parent_seq_commit: proof.parent_seq_commit,
+            inactivity_shortcut: proof.inactivity_shortcut,
         })
     }
 
@@ -1015,7 +1144,7 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
 
     async fn get_awaited_openings_call(
         &self,
-        _connection: Option<&DynRpcConnection>,
+        connection: Option<&DynRpcConnection>,
         request: GetAwaitedOpeningsRequest,
     ) -> RpcResult<GetAwaitedOpeningsResponse> {
         const MAX_TXIDS: usize = 1_024;
@@ -1024,6 +1153,10 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         }
         if request.request_hashes.len() > MAX_TXIDS {
             return Err(RpcError::General(format!("at most {MAX_TXIDS} request hashes per call")));
+        }
+        let lookups = AWAITED_LOOKUPS_PER_CALL + (request.response_txids.len() + request.request_hashes.len()) as u32;
+        if !self.awaited_lookups.try_take(connection.and_then(|c| c.peer_ip()), lookups) {
+            return Err(RpcError::General("too many lookups from this address, retry later".to_string()));
         }
         let txids: Vec<[u8; 32]> = request.response_txids.iter().map(|t| t.as_bytes()).collect();
         let session = self.consensus_manager.consensus().unguarded_session();
@@ -1044,16 +1177,17 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         let hashes: Vec<[u8; 32]> = request.request_hashes.iter().map(|h| h.as_bytes()).collect();
         let statuses = request.escrow_pubkey.and_then(|escrow| session.get_awaited_requests(&escrow.as_bytes(), &hashes));
         let requests_checked = statuses.is_some();
-        let (mut awaited_requests, mut closed_requests) = (Vec::new(), Vec::new());
+        let (mut awaited_requests, mut closed_requests, mut undrawn_requests) = (Vec::new(), Vec::new(), Vec::new());
         for (rh, status) in statuses.unwrap_or_default() {
             match status {
-                Some(window_end_daa) => {
+                RequestAwait::Awaited { window_end_daa } => {
                     awaited_requests.push(RpcAwaitedRequest { request_hash: RpcHash::from_bytes(rh), window_end_daa })
                 }
-                None => closed_requests.push(RpcHash::from_bytes(rh)),
+                RequestAwait::Undrawn => undrawn_requests.push(RpcHash::from_bytes(rh)),
+                RequestAwait::Closed => closed_requests.push(RpcHash::from_bytes(rh)),
             }
         }
-        Ok(GetAwaitedOpeningsResponse { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked })
+        Ok(GetAwaitedOpeningsResponse { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked, undrawn_requests })
     }
 
     async fn get_tier_reserve_call(
@@ -1070,6 +1204,31 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
             active: self.config.h18_activation.is_active(daa_score),
             reserve: reserve.reserve,
             ask_average: reserve.ask_average,
+        })
+    }
+
+    async fn get_krx_rate_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetKrxRateRequest,
+    ) -> RpcResult<GetKrxRateResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let (block_hash, daa_score, rates) = session.get_krx_rate(request.block_hash)?;
+        let (rate, accepted_rate) = rates.unwrap_or_default();
+        Ok(GetKrxRateResponse { block_hash, daa_score, active: rates.is_some(), rate, accepted_rate })
+    }
+
+    async fn get_request_prompt_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetRequestPromptRequest,
+    ) -> RpcResult<GetRequestPromptResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let prompt = session.async_get_request_prompt(request.request_hash.as_bytes()).await.unwrap_or_default();
+        Ok(GetRequestPromptResponse {
+            parts_total: prompt.parts_total,
+            parts_accepted: prompt.parts_accepted,
+            sealed_prompt: prompt.sealed,
         })
     }
 
@@ -1129,13 +1288,28 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                 // For daa_score later than the last header, we estimate in milliseconds based on the difference
                 let time_adjustment = if header_idx == 0 {
                     // estimate milliseconds = (daa_score * target_time_per_block)
-                    (curr_daa_score - header.daa_score).saturating_mul(self.config.target_time_per_block())
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "The enclosing branch checks header.daa_score <= curr_daa_score."
+                    )]
+                    {
+                        (curr_daa_score - header.daa_score).saturating_mul(self.config.target_time_per_block())
+                    }
                 } else {
                     // "next" header is the one that we processed last iteration
+                    #[allow(clippy::arithmetic_side_effects, reason = "This branch excludes header_idx == 0.")]
                     let next_header = &headers[header_idx - 1];
                     // Unlike DAA scores which are monotonic (over the selected chain), timestamps are not strictly monotonic, so we avoid assuming so
                     let time_between_headers = next_header.timestamp.saturating_sub(header.timestamp);
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "The enclosing branch checks header.daa_score <= curr_daa_score."
+                    )]
                     let score_between_query_and_header = (curr_daa_score - header.daa_score) as f64;
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "Headers are sorted by DAA score, so next_header.daa_score >= header.daa_score."
+                    )]
                     let score_between_headers = (next_header.daa_score - header.daa_score) as f64;
                     // Interpolate the timestamp delta using the estimated fraction based on DAA scores
                     ((time_between_headers as f64) * (score_between_query_and_header / score_between_headers)) as u64
@@ -1145,9 +1319,15 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                 daa_score_timestamp_map.insert(curr_daa_score, daa_score_timestamp);
 
                 // Process the next daa score that's <= than current one (at earlier idx)
-                req_idx += 1;
+                #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(INDEX)")]
+                {
+                    req_idx += 1;
+                }
             } else {
-                header_idx += 1;
+                #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(INDEX)")]
+                {
+                    header_idx += 1;
+                }
             }
         }
 
@@ -1478,7 +1658,10 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                 node_bodies_processed_count: processing_counters.body_counts,
                 node_transactions_processed_count: processing_counters.txs_counts,
                 node_chain_blocks_processed_count: processing_counters.chain_block_counts,
-                node_mass_processed_count: processing_counters.mass_counts,
+                node_mass_processed_count: processing_counters
+                    .storage_mass_counts
+                    .max(processing_counters.compute_mass_counts)
+                    .max(processing_counters.transient_mass_counts), // TODO: mass should be multidimensional
                 // ---
                 node_database_blocks_count: consensus_stats.block_counts.block_count,
                 node_database_headers_count: consensus_stats.block_counts.header_count,
@@ -1571,6 +1754,11 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         request: GetVirtualChainFromBlockV2Request,
     ) -> RpcResult<GetVirtualChainFromBlockV2Response> {
         let session = self.consensus_manager.consensus().session().await;
+        // This RPC call attempts to retrieve transactions on route from the block to the virtual.
+        // These transactions may not be present during a transitional state where the sink is missing a block body.
+        if session.async_is_consensus_in_transitional_ibd_state().await {
+            return Err(RpcError::ConsensusInTransitionalIbdState);
+        }
         // sets to full by default
         let data_verbosity_level = request.data_verbosity_level.or(Some(RpcDataVerbosityLevel::Full));
         let verbosity: RpcAcceptanceDataVerbosity = data_verbosity_level.map(RpcAcceptanceDataVerbosity::from).unwrap_or_default();

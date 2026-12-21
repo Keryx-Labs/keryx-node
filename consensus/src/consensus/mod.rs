@@ -47,9 +47,9 @@ use crate::{
 };
 use keryx_consensus_core::{
     BlockHashSet, BlueWorkType, ChainPath, HashMapCustomHasher,
-    acceptance_data::{AcceptanceData, MergesetBlockAcceptanceData},
+    acceptance_data::{AcceptanceData, MergedBlockContext, MergesetBlockAcceptanceData},
     api::{
-        BlockValidationFutures, ConsensusApi, ConsensusStats,
+        BlockValidationFutures, ConsensusApi, ConsensusStats, ImportLaneBatchIterator, SeqCommitLaneProof,
         args::{TransactionValidationArgs, TransactionValidationBatchArgs},
         stats::BlockCount,
     },
@@ -64,7 +64,7 @@ use keryx_consensus_core::{
         consensus::{ConsensusError, ConsensusResult},
         difficulty::DifficultyError,
         pruning::PruningImportError,
-        tx::TxResult,
+        tx::{TxResult, TxRuleError},
     },
     header::Header,
     mass::{ContextualMasses, NonContextualMasses},
@@ -75,8 +75,8 @@ use keryx_consensus_core::{
     pruning::{PruningPointProof, PruningPointTrustedData, PruningPointsList, PruningProofMetadata},
     trusted::{ExternalGhostdagData, TrustedBlock},
     tx::{
-        MutableTransaction, Transaction, TransactionId, TransactionIndexType, TransactionOutpoint, TransactionQueryResult,
-        TransactionType, UtxoEntry,
+        ComputeCommit, MutableTransaction, Transaction, TransactionId, TransactionIndexType, TransactionOutpoint,
+        TransactionQueryResult, TransactionType, UtxoEntry,
     },
 };
 use keryx_consensus_notify::root::ConsensusNotificationRoot;
@@ -88,14 +88,21 @@ use itertools::Itertools;
 use keryx_consensusmanager::{SessionLock, SessionReadGuard};
 
 use keryx_core::info;
+#[cfg(feature = "test-smt-pruning-diagnostics")]
+use keryx_database::prelude::StoreResult;
 use keryx_database::prelude::StoreResultExt;
 use keryx_hashes::Hash;
 use keryx_muhash::MuHash;
+use keryx_smt_store::processor::SmtReadBounds;
+#[cfg(feature = "test-smt-pruning-diagnostics")]
+use keryx_smt_store::processor::StaleSmtEntriesCount;
 use keryx_txscript::caches::TxScriptCacheCounters;
 use keryx_utils::arc::ArcExtensions;
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rocksdb::WriteBatch;
 
+use self::{services::ConsensusServices, storage::ConsensusStorage};
+use keryx_consensus_core::api::SeqCommitLaneEntry;
 use std::{
     cmp,
     cmp::Reverse,
@@ -110,8 +117,6 @@ use std::{
     thread::{self, JoinHandle},
 };
 use tokio::sync::oneshot;
-
-use self::{services::ConsensusServices, storage::ConsensusStorage};
 
 use crate::model::stores::selected_chain::SelectedChainStoreReader;
 
@@ -188,6 +193,7 @@ impl Consensus {
         keryx_consensus_core::pom::init_pom_seed_h10_activation(params.h10_activation.daa_score());
         keryx_consensus_core::pom::init_private_inference_activation(params.private_inference_activation.daa_score());
         keryx_consensus_core::pom::init_h18_activation(params.h18_activation.daa_score());
+        keryx_consensus_core::pom::init_h19_activation(params.h19_activation.daa_score());
         keryx_consensus_core::pom::init_block_task_activation(params.block_task_activation.daa_score());
 
         //
@@ -412,6 +418,9 @@ impl Consensus {
         if pruning_meta_write.pruning_utxoset_stable_flag() {
             pruning_meta_write.set_pruning_utxoset_stable_flag(&mut batch, true).unwrap();
         }
+        if pruning_meta_write.pruning_smt_stable_flag() {
+            pruning_meta_write.set_pruning_smt_stable_flag(&mut batch, true).unwrap();
+        }
         self.db.write(batch).unwrap();
     }
 
@@ -482,12 +491,17 @@ impl Consensus {
         }
     }
 
-    /// Validates that a valid block *header* exists for `hash`
-    fn validate_block_exists(&self, hash: Hash) -> Result<(), ConsensusError> {
+    /// Validates that a valid block *header* exists for `hash`.
+    /// When `check_gd` is true, also verifies that GHOSTDAG (and co-pruned level-0 relations) data
+    /// was not pruned (which happens for higher-level pruning proof headers that retain `StatusHeaderOnly`).
+    fn validate_block_exists(&self, hash: Hash, check_gd: bool) -> Result<(), ConsensusError> {
         if match self.statuses_store.read().get(hash).optional().unwrap() {
             Some(status) => status.is_valid(),
             None => false,
         } {
+            if check_gd && !self.ghostdag_store.has(hash).unwrap() {
+                return Err(ConsensusError::MissingData(hash));
+            }
             Ok(())
         } else {
             Err(ConsensusError::HeaderNotFound(hash))
@@ -552,8 +566,11 @@ impl Consensus {
         self.body_tips_store.write().init_batch(&mut batch, &virtual_parents).unwrap();
         // Update selected_chain
         self.selected_chain_store.write().init_with_pruning_point(&mut batch, new_pruning_point).unwrap();
-        // It is important to set this flag to false together with writing the batch, in case the node crashes suddenly before syncing of new utxo starts
-        self.pruning_meta_stores.write().set_pruning_utxoset_stable_flag(&mut batch, false).unwrap();
+        // It is important to set these flags to false together with writing the batch, in case the node crashes suddenly before syncing starts
+        let mut pruning_meta_write = self.pruning_meta_stores.write();
+        pruning_meta_write.set_pruning_utxoset_stable_flag(&mut batch, false).unwrap();
+        pruning_meta_write.set_pruning_smt_stable_flag(&mut batch, false).unwrap();
+        drop(pruning_meta_write);
         // Store the currently bodyless anticone from the POV of the syncer, for trusted body validation at a later stage.
         let mut anticone = self.services.dag_traversal_manager.anticone(new_pruning_point, [syncer_sink].into_iter(), None)?;
         // Add the pruning point itself which is also missing a body
@@ -642,6 +659,53 @@ impl Consensus {
         }
         Ok(pruning_points_to_add)
     }
+
+    fn validate_transaction_for_non_contextual_masses(&self, transaction: &Transaction) -> TxResult<()> {
+        if transaction.is_coinbase() {
+            return Ok(());
+        }
+
+        if transaction.inputs.len() > self.config.params.max_tx_inputs {
+            return Err(TxRuleError::TooManyInputs(transaction.inputs.len(), self.config.params.max_tx_inputs));
+        }
+
+        if transaction.outputs.len() > self.config.params.max_tx_outputs {
+            return Err(TxRuleError::TooManyOutputs(transaction.outputs.len(), self.config.params.max_tx_outputs));
+        }
+
+        if ComputeCommit::version_expects_compute_budget_field(transaction.version) {
+            for (i, input) in transaction.inputs.iter().enumerate() {
+                if let Some(sig_op_count) = input.compute_commit.sig_op_count() {
+                    return Err(TxRuleError::SigopCountInV1(i, sig_op_count));
+                }
+            }
+        } else {
+            for (i, input) in transaction.inputs.iter().enumerate() {
+                if let Some(compute_budget) = input.compute_commit.compute_budget() {
+                    return Err(TxRuleError::ComputeBudgetInV0(i, compute_budget));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "test-smt-pruning-diagnostics")]
+    #[doc(hidden)]
+    /// Diagnostic invariant helper: count versioned SMT entries at or below a
+    /// pruning cutoff. Used by integration tests to catch stale pruning data.
+    pub fn count_stale_smt_entries(&self, cutoff_blue_score: u64) -> StoreResult<StaleSmtEntriesCount> {
+        self.storage.smt_stores.count_entries_at_or_below(cutoff_blue_score)
+    }
+
+    #[cfg(feature = "test-smt-pruning-diagnostics")]
+    #[doc(hidden)]
+    /// Diagnostic invariant helper: return whether the pruning checkpoint has
+    /// caught up with the retention-period root, which marks pruning complete.
+    pub fn is_pruning_stable(&self) -> StoreResult<bool> {
+        let pruning_point_read = self.pruning_point_store.read();
+        Ok(pruning_point_read.retention_checkpoint()? == pruning_point_read.retention_period_root()?)
+    }
 }
 
 impl ConsensusApi for Consensus {
@@ -696,12 +760,13 @@ impl ConsensusApi for Consensus {
         self.virtual_processor.populate_mempool_transactions_in_parallel(transactions)
     }
 
-    fn calculate_transaction_non_contextual_masses(&self, transaction: &Transaction) -> NonContextualMasses {
-        self.services.mass_calculator.calc_non_contextual_masses(transaction)
+    fn calculate_transaction_non_contextual_masses(&self, transaction: &Transaction) -> TxResult<NonContextualMasses> {
+        self.validate_transaction_for_non_contextual_masses(transaction)?;
+        Ok(self.services.mass_calculator.calc_non_contextual_masses(transaction))
     }
 
     fn calculate_transaction_contextual_masses(&self, transaction: &MutableTransaction) -> Option<ContextualMasses> {
-        self.services.mass_calculator.calc_contextual_masses(&transaction.as_verifiable())
+        self.services.transaction_validator.contextual_masses(&transaction.as_verifiable(), self.get_virtual_daa_score())
     }
 
     fn get_stats(&self) -> ConsensusStats {
@@ -752,11 +817,23 @@ impl ConsensusApi for Consensus {
         self.virtual_processor.awaited_opening_seed(response_txid)
     }
 
+    fn ai_request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {
+        self.virtual_processor.ai_request_is_drawn(request_hash)
+    }
+
+    fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
+        self.virtual_processor.prompt_part_awaited(request_hash, index, part_hash)
+    }
+
+    fn request_prompt(&self, request_hash: &[u8; 32]) -> Option<keryx_consensus_core::collateral::RequestPrompt> {
+        self.virtual_processor.request_prompt(request_hash)
+    }
+
     fn awaited_response_deadline(&self, request_hash: &[u8; 32], escrow_pubkey: &[u8; 32]) -> Option<u64> {
         self.virtual_processor.awaited_response_deadline(request_hash, escrow_pubkey)
     }
 
-    fn awaited_requests(&self, escrow_pubkey: &[u8; 32], request_hashes: &[[u8; 32]]) -> Option<Vec<([u8; 32], Option<u64>)>> {
+    fn awaited_requests(&self, escrow_pubkey: &[u8; 32], request_hashes: &[[u8; 32]]) -> Option<Vec<([u8; 32], keryx_consensus_core::collateral::RequestAwait)>> {
         self.virtual_processor.awaited_requests(escrow_pubkey, request_hashes, self.get_virtual_daa_score())
     }
 
@@ -778,6 +855,17 @@ impl ConsensusApi for Consensus {
 
     fn awaited_openings(&self, response_txids: &[[u8; 32]]) -> Vec<keryx_consensus_core::collateral::AwaitedOpening> {
         self.virtual_processor.awaited_openings(response_txids)
+    }
+
+    fn krx_rate(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<(u64, u64)>)> {
+        use crate::model::stores::krx_rates::KrxRatesStoreReader;
+        use keryx_consensus_core::config::params::KRX_RATE_INITIAL;
+        let hash = hash.unwrap_or_else(|| self.get_sink());
+        let Some(daa) = self.headers_store.get_daa_score(hash).optional().unwrap() else {
+            return Err(ConsensusError::HeaderNotFound(hash));
+        };
+        let rates = self.storage.krx_rates_store.get(hash).optional().unwrap();
+        Ok((hash, daa, rates.map(|r| (r.reference(daa, KRX_RATE_INITIAL), r.accepted(daa, KRX_RATE_INITIAL)))))
     }
 
     fn tier_reserve(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::coinbase::TierReserve>)> {
@@ -976,27 +1064,36 @@ impl ConsensusApi for Consensus {
         DaaScoreTimestamp { daa_score: compact.daa_score, timestamp: compact.timestamp }
     }
 
-    fn get_current_block_color(&self, hash: Hash) -> Option<bool> {
+    /// Returns the merge context of `hash`, if the block was already merged by a virtual chain block.
+    ///
+    /// Return semantics:
+    /// - `Err` if `hash` is unknown or outside the retained context required for this query.
+    /// - `Ok(None)` if `hash` is known and retained, but is not yet in `past(sink)`.
+    /// - `Ok(Some(..))` with the merging chain block context otherwise.
+    fn get_merged_block_context(&self, hash: Hash) -> ConsensusResult<Option<MergedBlockContext>> {
         let _guard = self.pruning_lock.blocking_read();
 
-        // Verify the block exists and can be assumed to have relations and reachability data
-        self.validate_block_exists(hash).ok()?;
+        // `check_gd = false`: a valid status guarantees reachability data, and the retention root check
+        // right below ensures both level-0 relations and complete GHOSTDAG data before they are accessed.
+        self.validate_block_exists(hash, false)?;
 
         // Verify that the block is in future(retention root), where Ghostdag data is complete
-        self.services.reachability_service.is_dag_ancestor_of(self.get_retention_period_root(), hash).then_some(())?;
+        if !self.services.reachability_service.is_dag_ancestor_of(self.get_retention_period_root(), hash) {
+            return Err(ConsensusError::General("the queried hash does not have retention root in its past"));
+        }
 
         let sink = self.get_sink();
 
         // Optimization: verify that the block is in past(sink), otherwise the search will fail anyway
         // (means the block was not merged yet by a virtual chain block)
-        self.services.reachability_service.is_dag_ancestor_of(hash, sink).then_some(())?;
+        if !self.services.reachability_service.is_dag_ancestor_of(hash, sink) {
+            return Ok(None);
+        }
 
         let mut heap: BinaryHeap<Reverse<SortableBlock>> = BinaryHeap::new();
         let mut visited = BlockHashSet::new();
 
-        let initial_children = self.get_block_children(hash).unwrap();
-
-        for child in initial_children {
+        for child in self.get_block_children(hash).unwrap() {
             if visited.insert(child) {
                 let blue_work = self.ghostdag_store.get_blue_work(child).unwrap();
                 heap.push(Reverse(SortableBlock::new(child, blue_work)));
@@ -1007,23 +1104,20 @@ impl ConsensusApi for Consensus {
             if self.services.reachability_service.is_chain_ancestor_of(decedent, sink) {
                 let decedent_data = self.get_ghostdag_data(decedent).unwrap();
 
-                if decedent_data.mergeset_blues.contains(&hash) {
-                    return Some(true);
+                return Ok(if decedent_data.mergeset_blues.contains(&hash) {
+                    Some(MergedBlockContext { merging_chain_block_hash: decedent, is_blue: true })
                 } else if decedent_data.mergeset_reds.contains(&hash) {
-                    return Some(false);
-                }
-
-                // Note: because we are doing a topological BFS up (from `hash` towards virtual), the first chain block
-                // found must also be our merging block, so hash will be either in blues or in reds, rendering this line
-                // unreachable.
-                keryx_core::warn!("DAG topology inconsistency: {decedent} is expected to be a merging block of {hash}");
-                // TODO: we should consider the option of returning Result<Option<bool>> from this method
-                return None;
+                    Some(MergedBlockContext { merging_chain_block_hash: decedent, is_blue: false })
+                } else {
+                    // Note: because we are doing a topological BFS up (from `hash` towards virtual), the first chain block
+                    // found must also be our merging block, so hash will be either in blues or in reds, rendering this line
+                    // unreachable.
+                    keryx_core::warn!("DAG topology inconsistency: {decedent} is expected to be a merging block of {hash}");
+                    None
+                });
             }
 
-            let children = self.get_block_children(decedent).unwrap();
-
-            for child in children {
+            for child in self.get_block_children(decedent).unwrap() {
                 if visited.insert(child) {
                     let blue_work = self.ghostdag_store.get_blue_work(child).unwrap();
                     heap.push(Reverse(SortableBlock::new(child, blue_work)));
@@ -1031,7 +1125,7 @@ impl ConsensusApi for Consensus {
             }
         }
 
-        None
+        Ok(None)
     }
 
     fn get_virtual_state_approx_id(&self) -> VirtualStateApproxId {
@@ -1073,7 +1167,7 @@ impl ConsensusApi for Consensus {
         let _guard = self.pruning_lock.blocking_read();
 
         // Verify that the block exists
-        self.validate_block_exists(low)?;
+        self.validate_block_exists(low, false)?;
 
         // Verify that retention root is on chain(block)
         self.services
@@ -1351,8 +1445,13 @@ impl ConsensusApi for Consensus {
         self.services.pruning_proof_manager.validate_pruning_point_proof(proof, proof_metadata)
     }
 
-    fn apply_pruning_proof(&self, proof: PruningPointProof, trusted_set: &[TrustedBlock]) -> PruningImportResult<()> {
-        self.services.pruning_proof_manager.apply_proof(proof, trusted_set)
+    fn apply_pruning_proof(
+        &self,
+        proof: PruningPointProof,
+        trusted_set: &[TrustedBlock],
+        header_only_chain_segment: &[Arc<Header>],
+    ) -> PruningImportResult<()> {
+        self.services.pruning_proof_manager.apply_proof(proof, trusted_set, header_only_chain_segment)
     }
 
     fn import_pruning_points(&self, pruning_points: PruningPointsList) -> PruningImportResult<()> {
@@ -1383,6 +1482,139 @@ impl ConsensusApi for Consensus {
         self.virtual_processor.import_pruning_point_utxo_set(new_pruning_point, imported_utxo_multiset)
     }
 
+    fn import_pruning_point_smt(
+        &self,
+        new_pruning_point: Hash,
+        metadata: keryx_consensus_core::api::SmtExportMetadata,
+        inactivity_shortcut_block: Hash,
+        lane_batches: ImportLaneBatchIterator<'_>,
+    ) -> PruningImportResult<()> {
+        use crate::model::stores::smt_metadata::SmtBlockMetadata;
+        use keryx_hashes::ZERO_HASH;
+        use keryx_smt_store::streaming_import::streaming_import;
+
+        let consensus_pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
+        if new_pruning_point != consensus_pruning_point {
+            return Err(PruningImportError::UnexpectedPruningPoint { expected: consensus_pruning_point, actual: new_pruning_point });
+        }
+
+        let keryx_consensus_core::api::SmtExportMetadata { lanes_root, payload_and_ctx_digest, active_lanes_count, .. } = metadata;
+        let expected_lane_count = active_lanes_count;
+
+        // `inactivity_shortcut_block` was already resolved by the caller during metadata verification.
+        let row = SmtBlockMetadata::new(payload_and_ctx_digest, inactivity_shortcut_block, active_lanes_count);
+
+        let result = self.virtual_processor.install(|| {
+            streaming_import(
+                &self.db,
+                &self.storage.smt_stores,
+                ZERO_HASH,
+                expected_lane_count,
+                lanes_root,
+                // Chunks arrive pre-sized (up to SMT_CHUNK_SIZE) from the wire-level chunker —
+                // forwarded as-is, no re-batching.
+                lane_batches,
+                4096,
+            )
+            .map_err(|e| PruningImportError::SmtStoreError(format!("{e}")))
+        })?;
+
+        if result.root != lanes_root {
+            return Err(PruningImportError::SmtRootMismatch { expected: lanes_root, computed: result.root });
+        }
+
+        let actual_count = result.lanes_imported;
+        if actual_count != expected_lane_count {
+            return Err(PruningImportError::SmtStoreError(format!(
+                "active lanes count mismatch: expected {expected_lane_count}, got {actual_count}"
+            )));
+        }
+
+        // The wire's metadata was already authenticated by the caller via `verify_smt_metadata`.
+        let mut batch = rocksdb::WriteBatch::default();
+        self.storage.smt_metadata_store.insert_batch(&mut batch, new_pruning_point, row).unwrap();
+        self.db.write(batch).unwrap();
+
+        info!("Imported SMT state for pruning point {}: {} lanes, root {}", new_pruning_point, actual_count, lanes_root);
+        Ok(())
+    }
+
+    fn get_pruning_point_smt_metadata(
+        &self,
+        expected_pruning_point: Hash,
+    ) -> ConsensusResult<keryx_consensus_core::api::SmtExportMetadata> {
+        self.virtual_processor.get_pruning_point_smt_metadata(expected_pruning_point)
+    }
+
+    fn inactivity_shortcut_block_for_pov(&self, pov_block: Hash) -> ConsensusResult<Hash> {
+        self.virtual_processor.inactivity_shortcut_block_for_pov(pov_block)
+    }
+
+    fn open_pruning_point_smt_lane_stream(
+        &self,
+        expected_pruning_point: Hash,
+    ) -> ConsensusResult<Box<dyn Iterator<Item = ConsensusResult<keryx_consensus_core::api::ImportLane>> + Send + 'static>> {
+        use keryx_consensus_core::api::{ImportLane, SMT_PROOF_INTERVAL};
+
+        let pp = self.pruning_point_store.read().pruning_point().unwrap();
+        if pp != expected_pruning_point {
+            return Err(ConsensusError::UnexpectedPruningPoint);
+        }
+        let max_score = self.storage.headers_store.get_blue_score(pp).unwrap();
+        // KIP-21: IBD streams only the active-lanes window `[pp - finality_depth, pp]`.
+        let min_score = max_score.saturating_sub(self.config.params.finality_depth());
+
+        let smt_stores = self.storage.smt_stores.clone();
+        let vp = self.virtual_processor.clone();
+
+        let is_canonical = {
+            let vp = vp.clone();
+            move |bh| vp.is_smt_canonical(bh, pp)
+        };
+        // Clip the scan window to `[pp.blue_score - finality, pp.blue_score]`.
+        // Entries above `pp.blue_score` belong to blocks in pp's future and
+        // must not be part of the SMT state exported for this pruning point.
+        let raw = smt_stores.lane_version.iter_all_canonical_owned(None, min_score, Some(max_score), is_canonical);
+
+        let sl = self.session_lock().clone();
+        let pps = self.pruning_point_store.clone();
+        let smt_stores_proof = smt_stores.clone();
+        let mut idx: u64 = 0;
+        let mapped = raw.map(move |res| -> ConsensusResult<ImportLane> {
+            let (lane_key, verified) = res.map_err(|e| ConsensusError::GeneralOwned(format!("SMT lane iter: {e}")))?;
+            let proof = if (idx as usize).is_multiple_of(SMT_PROOF_INTERVAL) {
+                let _g = sl.blocking_read();
+                let upp = pps.read().pruning_point().unwrap();
+                if upp != pp {
+                    return Err(ConsensusError::UnexpectedPruningPoint);
+                }
+                let vp_proof = vp.clone();
+                Some(
+                    smt_stores_proof
+                        .prove_lane(&lane_key, SmtReadBounds::new(max_score, min_score), move |bh| vp_proof.is_smt_canonical(bh, pp))
+                        .map_err(|e| ConsensusError::GeneralOwned(format!("prove_lane: {e}")))?,
+                )
+            } else {
+                None
+            };
+            idx += 1;
+            Ok(ImportLane { lane_key, lane_tip: *verified.data(), blue_score: verified.blue_score(), proof })
+        });
+
+        // Chain a one-shot tail so a fully drained stream verifies that
+        // pruning did not advance before the stream completed.
+        let sl = self.session_lock().clone();
+        let pps = self.pruning_point_store.clone();
+        let final_check = std::iter::once_with(move || {
+            let _g = sl.blocking_read();
+            let upp = pps.read().pruning_point().unwrap();
+            if upp != pp { Some(Err(ConsensusError::UnexpectedPruningPoint)) } else { None }
+        })
+        .flatten();
+
+        Ok(Box::new(mapped.chain(final_check)))
+    }
+
     fn validate_pruning_points(&self, syncer_virtual_selected_parent: Hash) -> ConsensusResult<()> {
         let hst = self.storage.headers_selected_tip_store.read().get().unwrap().hash;
         let (synced_pruning_point, synced_pp_index) = self.pruning_point_store.read().pruning_point_and_index().unwrap();
@@ -1400,8 +1632,8 @@ impl ConsensusApi for Consensus {
 
     fn is_chain_ancestor_of(&self, low: Hash, high: Hash) -> ConsensusResult<bool> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(low)?;
-        self.validate_block_exists(high)?;
+        self.validate_block_exists(low, false)?;
+        self.validate_block_exists(high, false)?;
         Ok(self.services.reachability_service.is_chain_ancestor_of(low, high))
     }
 
@@ -1409,10 +1641,11 @@ impl ConsensusApi for Consensus {
     fn get_hashes_between(&self, low: Hash, high: Hash, max_blocks: usize) -> ConsensusResult<(Vec<Hash>, Hash)> {
         let _guard = self.pruning_lock.blocking_read();
         assert!(max_blocks as u64 > self.config.mergeset_size_limit());
-        self.validate_block_exists(low)?;
-        self.validate_block_exists(high)?;
+        // `antipast_hashes_between` reads `ghostdag_store` on `low` and `high` without a pruning/retention root guard.
+        self.validate_block_exists(low, true)?;
+        self.validate_block_exists(high, true)?;
 
-        Ok(self.services.sync_manager.antipast_hashes_between(low, high, Some(max_blocks)))
+        Ok(self.services.sync_manager.antipast_hashes_between(low, high, Some(max_blocks))?)
     }
 
     fn get_header(&self, hash: Hash) -> ConsensusResult<Arc<Header>> {
@@ -1425,14 +1658,17 @@ impl ConsensusApi for Consensus {
 
     fn get_antipast_from_pov(&self, hash: Hash, context: Hash, max_traversal_allowed: Option<u64>) -> ConsensusResult<Vec<Hash>> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(hash)?;
-        self.validate_block_exists(context)?;
+        // `antipast` only checks reachability on `hash`, whereas it traverses level-0 `relations_store`
+        // starting from `context` (which is pruned alongside `ghostdag_store` for level > 0 proof headers).
+        self.validate_block_exists(hash, false)?;
+        self.validate_block_exists(context, true)?;
         Ok(self.services.dag_traversal_manager.antipast(hash, std::iter::once(context), max_traversal_allowed)?)
     }
 
     fn get_anticone(&self, hash: Hash) -> ConsensusResult<Vec<Hash>> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(hash)?;
+        // Traversal starts from unpruned `virtual_state.parents`; `hash` itself is only checked via reachability.
+        self.validate_block_exists(hash, false)?;
         let virtual_state = self.lkg_virtual_state.load();
         Ok(self.services.dag_traversal_manager.anticone(hash, virtual_state.parents.iter().copied(), None)?)
     }
@@ -1445,12 +1681,14 @@ impl ConsensusApi for Consensus {
 
     fn create_virtual_selected_chain_block_locator(&self, low: Option<Hash>, high: Option<Hash>) -> ConsensusResult<Vec<Hash>> {
         let _guard = self.pruning_lock.blocking_read();
+        // Only queries `selected_chain_store`; `check_gd = false` preserves `BlockNotInSelectedParentChain`
+        // for pruned blocks so IBD locator zoom-in can reset cleanly.
         if let Some(low) = low {
-            self.validate_block_exists(low)?;
+            self.validate_block_exists(low, false)?;
         }
 
         if let Some(high) = high {
-            self.validate_block_exists(high)?;
+            self.validate_block_exists(high, false)?;
         }
 
         Ok(self.services.sync_manager.create_virtual_selected_chain_block_locator(low, high)?)
@@ -1614,9 +1852,106 @@ impl ConsensusApi for Consensus {
         self.is_chain_ancestor_of(hash, self.get_sink())
     }
 
+    fn get_seq_commit_lane_proof(&self, block_hash: Hash, lane_key: Hash) -> ConsensusResult<SeqCommitLaneProof> {
+        let _guard = self.pruning_lock.blocking_read();
+        self.validate_block_exists(block_hash, false)?;
+
+        // Genesis has no selected parent; reject before we try to dereference one.
+        if block_hash == self.config.params.genesis.hash {
+            return Err(ConsensusError::BlockIsGenesis(block_hash));
+        }
+
+        // Canonicality: must be a selected-parent-chain block (ancestor of or equal to sink).
+        let sink = self.get_sink();
+        if !self.services.reachability_service.is_chain_ancestor_of(block_hash, sink) {
+            return Err(ConsensusError::BlockNotInSelectedChain(block_hash));
+        }
+
+        // Depth: block must be at or after the current pruning point. Blocks before
+        // the pruning point may have had their SMT versions pruned.
+        let pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
+        if !self.services.reachability_service.is_chain_ancestor_of(pruning_point, block_hash) {
+            return Err(ConsensusError::BlockTooDeep(block_hash));
+        }
+
+        let header = self.headers_store.get_header(block_hash).unwrap();
+
+        // KIP-21 activity_root only exists post-Toccata. Drop the gate after all
+        // nets activate.
+        if !self.config.params.toccata_activation.is_active(header.daa_score) {
+            return Err(ConsensusError::GeneralOwned(format!("toccata is not active at block {block_hash}")));
+        }
+
+        let selected_parent = header.post_toccata_chainblock_selected_parent();
+        let parent_header = self.headers_store.get_header(selected_parent).unwrap();
+
+        let finality_depth = self.config.params.finality_depth();
+        let current_bounds = SmtReadBounds::for_pov(header.blue_score, finality_depth);
+        let virtual_processor = self.virtual_processor.clone();
+        let is_canonical = |bh| virtual_processor.is_smt_canonical(bh, block_hash);
+
+        let smt_proof = self
+            .storage
+            .smt_stores
+            .prove_lane(&lane_key, current_bounds, is_canonical)
+            .map_err(|e| ConsensusError::GeneralOwned(format!("prove_lane: {e}")))?;
+
+        let lane = self
+            .storage
+            .smt_stores
+            .get_lane(lane_key, current_bounds, is_canonical)
+            .map(|v| SeqCommitLaneEntry { tip: *v.data(), blue_score: v.blue_score() });
+
+        let metadata =
+            self.storage.smt_metadata_store.get(block_hash).map_err(|e| ConsensusError::GeneralOwned(format!("smt_metadata: {e}")))?;
+
+        // Toccata is active (checked above), so the metadata carries a concrete
+        // shortcut block. Its header must exist: block_hash was verified to be a
+        // chain block between the pruning point and sink, so its shortcut block
+        // lies on the chain segment [pp - F, sink] which is not pruned (and we
+        // hold the pruning lock read guard). Fold to seq_commit via the virtual
+        // processor.
+        let inactivity_shortcut_block = metadata.inactivity_shortcut_block();
+        let inactivity_shortcut = self.virtual_processor.inactivity_shortcut(inactivity_shortcut_block);
+
+        let parent_seq_commit = parent_header.accepted_id_merkle_root;
+
+        // In debug builds, verify the proof is consistent with the stored lanes_root
+        // and that metadata chains to the header's seq_commit.
+        debug_assert!({
+            use keryx_hashes::SeqCommitActiveNode;
+            use keryx_seq_commit::{
+                hashing::smt_leaf_hash,
+                types::SmtLeafInput,
+                verify::{SmtMetadata, verify_smt_metadata},
+            };
+            let lanes_root = self.storage.smt_stores.get_lanes_root(current_bounds, is_canonical);
+            let leaf = lane.as_ref().map(|l| smt_leaf_hash(&SmtLeafInput { lane_tip: &l.tip, blue_score: l.blue_score }));
+            let computed_root = smt_proof.as_proof().compute_root::<SeqCommitActiveNode>(&lane_key, leaf).unwrap();
+            let payload_and_ctx_digest = metadata.payload_and_ctx_digest();
+            let md = SmtMetadata {
+                lanes_root: &lanes_root,
+                payload_and_ctx_digest: &payload_and_ctx_digest,
+                parent_seq_commit: &parent_seq_commit,
+            };
+            computed_root == lanes_root
+                && verify_smt_metadata(&md, inactivity_shortcut, header.accepted_id_merkle_root, parent_seq_commit).is_ok()
+        });
+
+        Ok(SeqCommitLaneProof {
+            smt_proof,
+            lane,
+            payload_and_ctx_digest: metadata.payload_and_ctx_digest(),
+            parent_seq_commit,
+            inactivity_shortcut,
+        })
+    }
+
     fn get_missing_block_body_hashes(&self, high: Hash) -> ConsensusResult<Vec<Hash>> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(high)?;
+        // `sync_manager.get_missing_block_body_hashes` first checks `is_chain_ancestor_of(pp, high)` via reachability,
+        // which guarantees GHOSTDAG data exists before `antipast_hashes_between` is called.
+        self.validate_block_exists(high, false)?;
         Ok(self.services.sync_manager.get_missing_block_body_hashes(high)?)
     }
     /// Returns the set of blocks in the anticone of the current pruning point
@@ -1639,7 +1974,9 @@ impl ConsensusApi for Consensus {
 
     fn create_block_locator_from_pruning_point(&self, high: Hash, limit: usize) -> ConsensusResult<Vec<Hash>> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(high)?;
+        // `sync_manager.create_block_locator_from_pruning_point` first checks `is_chain_ancestor_of(pruning_point, high)`
+        // via reachability, guaranteeing GHOSTDAG data along `[pruning_point, high]`.
+        self.validate_block_exists(high, false)?;
         // Keep the pruning point read guard throughout building the locator
         let pruning_point_read = self.pruning_point_store.read();
         let pruning_point = pruning_point_read.pruning_point().unwrap();
@@ -1650,7 +1987,7 @@ impl ConsensusApi for Consensus {
         let _guard = self.pruning_lock.blocking_read();
         match start_hash {
             Some(hash) => {
-                self.validate_block_exists(hash)?;
+                self.validate_block_exists(hash, true)?;
                 let ghostdag_data = self.ghostdag_store.get_data(hash).unwrap();
                 // The selected parent header is used within to check for sampling activation, so we verify its existence first
                 if !self.headers_store.has(ghostdag_data.selected_parent).unwrap() {
@@ -1693,6 +2030,26 @@ impl ConsensusApi for Consensus {
         pruning_meta_write.utxo_set.clear().unwrap();
     }
 
+    fn clear_pruning_smt_stores(&self) {
+        let mut pruning_meta_write = self.pruning_meta_stores.write();
+        let mut batch = rocksdb::WriteBatch::default();
+        pruning_meta_write.set_pruning_smt_stable_flag(&mut batch, false).unwrap();
+        self.db.write(batch).unwrap();
+        self.storage.smt_stores.clear_all();
+        self.storage.smt_metadata_store.delete_all().unwrap();
+    }
+
+    fn set_pruning_smt_stable_flag(&self, val: bool) {
+        let mut pruning_meta_write = self.pruning_meta_stores.write();
+        let mut batch = rocksdb::WriteBatch::default();
+        pruning_meta_write.set_pruning_smt_stable_flag(&mut batch, val).unwrap();
+        self.db.write(batch).unwrap();
+    }
+
+    fn is_pruning_smt_stable(&self) -> bool {
+        self.pruning_meta_stores.read().pruning_smt_stable_flag()
+    }
+
     /// The usual flow consists of the pruning point naturally updating during pruning, and hence maintains consistency by default
     /// During pruning catchup, we need to manually update the pruning point and
     /// make sure that consensus looks "as if" it has just moved to a new pruning point.
@@ -1729,5 +2086,110 @@ impl ConsensusApi for Consensus {
     fn get_n_last_pruning_points(&self, n: usize) -> Vec<Hash> {
         let (_pruning_point, pruning_index) = self.pruning_point_store.read().pruning_point_and_index().unwrap();
         (0..=pruning_index).rev().take(n).map(|ind| self.past_pruning_points_store.get(ind).unwrap()).collect_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{consensus::test_consensus::TestConsensus, model::stores::relations::StagingRelationsStore, processes::relations};
+    use keryx_consensus_core::{
+        blockhash::ORIGIN,
+        config::{ConfigBuilder, params::DEVNET_PARAMS},
+        errors::sync::SyncManagerError,
+    };
+    use keryx_database::prelude::{BatchDbWriter, MemoryWriter};
+
+    #[tokio::test]
+    async fn test_validate_block_exists_check_gd() {
+        let config = ConfigBuilder::new(DEVNET_PARAMS).skip_proof_of_work().build();
+        let consensus = TestConsensus::new(&config);
+        let wait_handles = consensus.init();
+
+        let genesis = config.params.genesis.hash;
+        let b1: Hash = 1.into();
+        let b2: Hash = 2.into();
+        let b3: Hash = 3.into();
+
+        consensus.add_empty_utxo_valid_block_with_parents(b1, vec![genesis]).await.unwrap();
+        consensus.add_empty_utxo_valid_block_with_parents(b2, vec![b1]).await.unwrap();
+        consensus.add_empty_utxo_valid_block_with_parents(b3, vec![b2]).await.unwrap();
+
+        // Simulate the post-pruning state of a higher-level pruning proof header (`b1`):
+        // `b2` becomes the pruning point and retention root, while `b1` retains `StatusHeaderOnly`
+        // and reachability/header entries, with its level-0 relations and GHOSTDAG data pruned.
+        {
+            let mut batch = WriteBatch::default();
+            let mut pruning_point_write = consensus.pruning_point_store.write();
+            pruning_point_write.set_batch(&mut batch, b2, 1).unwrap();
+            pruning_point_write.set_retention_period_root(&mut batch, b2).unwrap();
+            consensus.past_pruning_points_store.insert_batch(&mut batch, 1, b2).unwrap();
+            consensus.selected_chain_store.write().prune_below_point(BatchDbWriter::new(&mut batch), b2).unwrap();
+
+            let mut b2_gd: ExternalGhostdagData = consensus.ghostdag_store.get_data(b2).unwrap().as_ref().into();
+            b2_gd.mergeset_blues.retain(|&h| h == b2);
+            b2_gd.mergeset_reds.clear();
+            b2_gd.blues_anticone_sizes.retain(|&k, _| k == b2);
+            b2_gd.selected_parent = ORIGIN;
+            consensus.ghostdag_store.update_batch(&mut batch, b2, &Arc::new(b2_gd.into())).unwrap();
+
+            let mut relations_write = consensus.relations_store.write();
+            let mut staging_relations = StagingRelationsStore::new(&mut relations_write);
+            relations::delete_level_relations(MemoryWriter, &mut staging_relations, b1).unwrap();
+            staging_relations.commit(&mut batch).unwrap();
+
+            consensus.ghostdag_store.delete_batch(&mut batch, b1).unwrap();
+            let mut statuses_write = consensus.statuses_store.write();
+            statuses_write.set_batch(&mut batch, b1, BlockStatus::StatusHeaderOnly).unwrap();
+
+            consensus.db.write(batch).unwrap();
+        }
+
+        let unknown: Hash = 999.into();
+        assert!(matches!(consensus.validate_block_exists(unknown, false), Err(ConsensusError::HeaderNotFound(h)) if h == unknown));
+        assert!(matches!(consensus.validate_block_exists(unknown, true), Err(ConsensusError::HeaderNotFound(h)) if h == unknown));
+
+        assert!(consensus.validate_block_exists(b1, false).is_ok());
+        assert!(matches!(consensus.validate_block_exists(b1, true), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(consensus.validate_block_exists(b3, true).is_ok());
+
+        let max_blocks = config.mergeset_size_limit() as usize + 1;
+
+        // Callers requiring GHOSTDAG / level-0 relations (`check_gd = true`) reject `b1` without panicking.
+        assert!(matches!(consensus.get_hashes_between(b1, b3, max_blocks), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(matches!(consensus.get_hashes_between(b2, b1, max_blocks), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(matches!(
+            consensus.get_hashes_between(genesis, b3, max_blocks),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::MissingData(h))) if h == b1
+        ));
+        assert!(matches!(consensus.get_antipast_from_pov(genesis, b1, Some(10)), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(matches!(consensus.estimate_network_hashes_per_second(Some(b1), 10), Err(ConsensusError::MissingData(h)) if h == b1));
+
+        // Callers not requiring GHOSTDAG on the queried block (`check_gd = false`) succeed or return domain errors.
+        assert!(consensus.is_chain_ancestor_of(b1, b3).unwrap());
+        assert!(!consensus.is_chain_ancestor_of(b3, b1).unwrap());
+        assert!(matches!(consensus.get_merged_block_context(b1), Err(ConsensusError::General(_))));
+        assert!(matches!(consensus.get_virtual_chain_from_block(b1, None), Err(ConsensusError::General(_))));
+        assert!(consensus.get_antipast_from_pov(b1, b3, Some(10)).is_ok());
+        assert!(consensus.get_anticone(b1).is_ok());
+        assert!(matches!(
+            consensus.create_virtual_selected_chain_block_locator(Some(b1), Some(b3)),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::BlockNotInSelectedParentChain(h))) if h == b1
+        ));
+        assert!(matches!(
+            consensus.create_virtual_selected_chain_block_locator(Some(b2), Some(b1)),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::BlockNotInSelectedParentChain(h))) if h == b1
+        ));
+        assert!(matches!(consensus.get_seq_commit_lane_proof(b1, 0.into()), Err(ConsensusError::BlockTooDeep(h)) if h == b1));
+        assert!(matches!(
+            consensus.get_missing_block_body_hashes(b1),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::PruningPointNotInChain(pp, h))) if pp == b2 && h == b1
+        ));
+        assert!(matches!(
+            consensus.create_block_locator_from_pruning_point(b1, 10),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::LocatorLowHashNotInHighHashChain(pp, h))) if pp == b2 && h == b1
+        ));
+
+        consensus.shutdown(wait_handles);
     }
 }

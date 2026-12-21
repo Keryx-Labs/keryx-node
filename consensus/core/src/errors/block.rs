@@ -1,8 +1,9 @@
 use std::{collections::HashMap, fmt::Display};
 
 use crate::{
-    BlueWorkType, constants,
+    BlueWorkType,
     errors::{coinbase::CoinbaseError, tx::TxRuleError},
+    subnets::SubnetworkId,
     tx::{TransactionId, TransactionOutpoint},
 };
 use itertools::Itertools;
@@ -27,8 +28,8 @@ impl<T: Display + Clone> Display for TwoDimVecDisplay<T> {
 
 #[derive(Error, Debug, Clone)]
 pub enum RuleError {
-    #[error("wrong block version: got {0} but expected {}", constants::BLOCK_VERSION)]
-    WrongBlockVersion(u16),
+    #[error("wrong block version: got {0} but expected {1}")]
+    WrongBlockVersion(u16, u16),
 
     #[error("the block timestamp is too far into the future: block timestamp is {0} but maximum timestamp allowed is {1}")]
     TimeTooFarIntoTheFuture(u64, u64),
@@ -138,6 +139,12 @@ pub enum RuleError {
     #[error("block persistent storage mass {0} exceeds limit of {1}")]
     ExceedsStorageMassLimit(u64, u64),
 
+    #[error("block has {0} lanes, exceeding limit of {1}")]
+    ExceedsLanesPerBlockLimit(usize, usize),
+
+    #[error("block lane {0} gas {1} exceeds limit of {2}")]
+    ExceedsGasPerLaneLimit(SubnetworkId, u64, u64),
+
     #[error("outpoint {0} is spent more than once on the same block")]
     DoubleSpendInSameBlock(TransactionOutpoint),
 
@@ -161,6 +168,9 @@ pub enum RuleError {
 
     #[error("header pruning point {0} is not a known header")]
     UnknownHeaderPruningPoint(Hash),
+
+    #[error("block {0} first direct parent is {2} but selected parent is {1}")]
+    WrongSelectedParentOrder(Hash, Hash, Hash),
 
     #[error("expected indirect parents {0} but got {1}")]
     UnexpectedIndirectParents(TwoDimVecDisplay<Hash>, TwoDimVecDisplay<Hash>),
@@ -186,6 +196,9 @@ pub enum RuleError {
     #[error("coinbase escrow delegation signature does not verify against the payout key")]
     BadEscrowDelegation,
 
+    #[error("coinbase escrow key is not a valid public key, mandatory at/after the H19 gate")]
+    InvalidEscrowKey,
+
     #[error("coinbase transaction is not built as expected")]
     BadCoinbaseTransaction,
 
@@ -201,7 +214,7 @@ pub enum RuleError {
     #[error("AiResponse tx {0} carries an inline body before the private-inference activation")]
     AiResponseBodyBeforeActivation(TransactionId),
 
-    #[error("AiRequest tx {0} payload of {1} bytes exceeds the maximum before the private-inference activation")]
+    #[error("AiRequest tx {0} payload of {1} bytes exceeds the maximum of its era")]
     AiRequestTooLongBeforeActivation(TransactionId, usize),
 
     #[error("AiRequest tx {0} is not a private-inference request: {1}")]
@@ -230,6 +243,15 @@ pub enum RuleError {
 
     #[error("block carries {0} opening transactions, at most one is allowed")]
     TooManyAiOpenings(usize),
+
+    #[error("request part tx {0}: {1}")]
+    BadAiRequestPart(TransactionId, String),
+
+    #[error("KRX rate tx {0} before the H19 activation")]
+    KrxRateBeforeActivation(TransactionId),
+
+    #[error("block carries {0} request part transactions, at most one is allowed")]
+    TooManyAiRequestParts(usize),
 
     #[error("AiRequest tx {0} max_tokens {1} exceeds the cap {2}")]
     AiRequestMaxTokensExceeded(TransactionId, u32, u32),

@@ -175,32 +175,32 @@ const SECONDS_PER_MONTH: u64 = 2_629_800;
 ///
 /// With monthly-granularity 4-year halvings the discrete geometric series converges:
 ///   total = S0 × SPM / (1 − 2^(−1/48))
-///         ≈ 5.4e9 × 2_629_800 × 69.9
-///         ≈ 9.92 B KRX
-/// giving a hard cap of ≈ 9.92 B KRX for the main emission phase (< 10 B KRX).
+///         ≈ 5.4e9 × 2_629_800 × 69.75
+///         ≈ 9.905 B KRX
+/// giving a hard cap of ≈ 9.905 B KRX for the main emission phase (< 10 B KRX).
 ///
 /// Note: KRX/second = 54, KRX/block = 5.4 (at 10 BPS: sompi/block = S0 / BPS).
 ///
 /// Emission milestones:
-///   Year  4 →  50% mined (~4.96 B KRX) — first halving event
+///   Year  4 →  50% mined (~4.95 B KRX) — first halving event
 ///   Year  8 →  75% mined
 ///   Year 12 →  87.5% mined
-///   Year ~146 → integer reward reaches 0, tail emission activates
+///   Year ~129 → integer reward reaches 0, tail emission activates
 const KRX_GENESIS_REWARD_PER_SECOND: u64 = 5_400_000_000;
 
 /// Halving interval in calendar months (48 months = 4-year halving cycle).
 ///
 /// This ensures that no more than 50% of the total supply is emitted during
-/// the first 4 years, spreading meaningful block rewards over ~146 years
+/// the first 4 years, spreading meaningful block rewards over ~129 years
 /// before the tail emission floor takes over.
 const KRX_HALVING_PERIOD_MONTHS: u32 = 48;
 
 /// Tail emission rate (sompi/second) applied once the main schedule is
-/// exhausted (~146 years after genesis).
+/// exhausted (~129 years after genesis).
 ///
 /// At 10 BPS this equals 1 sompi/block — a non-zero floor that extends
 /// miner incentives to 200+ years while keeping the effective supply cap
-/// at ≈ 9.92 B KRX.
+/// at ≈ 9.905 B KRX.
 const KRX_TAIL_EMISSION_PER_SECOND: u64 = 10;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -249,7 +249,7 @@ pub(crate) fn burn_script_public_key() -> ScriptPublicKey {
 /// `emission_start_daa_score`. 4-year halvings are implemented by decaying
 /// the per-second reward as `S0 × 2^(−month / KRX_HALVING_PERIOD_MONTHS)`.
 /// The schedule terminates when the integer per-second reward truncates to 0
-/// (~1760 months / ~146 years at the genesis constant above).
+/// (1552 months / ~129 years at the genesis constant above).
 fn build_emission_schedule(bps: u64) -> Vec<u64> {
     let mut schedule = Vec::new();
     let mut month: u32 = 0;
@@ -277,7 +277,7 @@ pub struct CoinbaseManager {
     /// Network block rate (blocks per second). Fixed at 10 for Keryx mainnet.
     bps: u64,
     /// Per-block reward indexed by calendar month since `emission_start_daa_score`.
-    /// Covers ≈ 34 years of annual-halving emission.
+    /// Covers ~129 years of 4-year-halving emission.
     emission_schedule: Vec<u64>,
     /// Per-block subsidy applied indefinitely once `emission_schedule` is exhausted.
     tail_emission_per_block: u64,
@@ -293,6 +293,9 @@ pub struct CoinbaseManager {
     /// Escrow-delegation verification cache: certs are static per miner, so the schnorr verify
     /// runs once per (payout SPK, escrow key, sig) triple. Shared across manager clones.
     delegation_cache: std::sync::Arc<parking_lot::RwLock<std::collections::HashMap<keryx_hashes::Hash, bool>>>,
+    toccata_activation: ForkActivation,
+    /// From this gate the escrow cut of a suspended producer is burned with his miner cut.
+    h19_activation: ForkActivation,
 }
 
 /// Struct used to streamline payload parsing
@@ -321,6 +324,8 @@ impl CoinbaseManager {
         pre_emission_base_subsidy: u64,
         bps: u64,
         pom_v3_activation: ForkActivation,
+        toccata_activation: ForkActivation,
+        h19_activation: ForkActivation,
     ) -> Self {
         let emission_schedule = build_emission_schedule(bps);
         let tail_emission_per_block = KRX_TAIL_EMISSION_PER_SECOND.div_ceil(bps);
@@ -345,6 +350,8 @@ impl CoinbaseManager {
             burn_script_public_key,
             pom_v3_activation,
             delegation_cache: Default::default(),
+            toccata_activation,
+            h19_activation,
         }
     }
 
@@ -438,9 +445,10 @@ impl CoinbaseManager {
                 // own activation. Integer divisions are applied in a fixed order for determinism.
                 let tier_bps = tier_bps_by_block.get(blue).copied().unwrap_or(TIER_REWARD_BPS_DIVISOR);
                 let ratio_bps = ratio_bps_by_block.get(blue).copied().unwrap_or(RATIO_REWARD_BPS_DIVISOR);
-                // A suspended producer earns nothing: his whole miner cut is burned. The escrow and
-                // R&D cuts keep their full-subsidy base, so the total block reward is unchanged.
-                let miner_paid = if suspended_blues.contains(blue) {
+                // A suspended producer earns nothing: his whole miner cut is burned, and from H19 his
+                // escrow cut too. The total block reward is unchanged.
+                let suspended = suspended_blues.contains(blue);
+                let miner_paid = if suspended {
                     reward_burn_total += miner_subsidy;
                     0
                 } else if let Some(fold) = &reserve {
@@ -460,7 +468,9 @@ impl CoinbaseManager {
                 if miner_paid > 0 {
                     outputs.push(TransactionOutput::new(miner_paid, reward_data.script_public_key.clone()));
                 }
-                if escrow_cut > 0 {
+                if suspended && self.h19_activation.is_active(daa_score) {
+                    reward_burn_total += escrow_cut;
+                } else if escrow_cut > 0 {
                     let escrow_spk = reward_data
                         .escrow_script_public_key
                         .clone()
@@ -535,8 +545,11 @@ impl CoinbaseManager {
         let subsidy = self.calc_block_subsidy(daa_score);
         let payload = self.serialize_coinbase_payload(&CoinbaseData { blue_score: ghostdag_data.blue_score, subsidy, miner_data })?;
 
+        let tx_version =
+            if self.toccata_activation.is_active(daa_score) { constants::TX_VERSION_TOCCATA } else { constants::TX_VERSION };
+
         Ok(CoinbaseTransactionTemplate {
-            tx: Transaction::new(constants::TX_VERSION, vec![], outputs, 0, subnets::SUBNETWORK_ID_COINBASE, 0, payload),
+            tx: Transaction::new(tx_version, vec![], outputs, 0, subnets::SUBNETWORK_ID_COINBASE, 0, payload),
             has_red_reward: red_subsidy > 0 || red_fees > 0,
             red_reward_output_index,
             tier_reserve_after: reserve.map(|fold| fold.after),
@@ -720,8 +733,8 @@ impl CoinbaseManager {
     ///
     /// Three-phase emission layout:
     /// 1. `daa_score < emission_start_daa_score` → flat `pre_emission_base_subsidy`
-    /// 2. Month index within `emission_schedule` → annual-halving reward (≈ 34 years)
-    /// 3. Past the schedule                      → `tail_emission_per_block` (200+ years)
+    /// 2. Month index within `emission_schedule` → 4-year-halving reward (~129 years)
+    /// 3. Past the schedule                      → `tail_emission_per_block`
     pub fn calc_block_subsidy(&self, daa_score: u64) -> u64 {
         if daa_score < self.emission_start_daa_score {
             return self.pre_emission_base_subsidy;
@@ -767,6 +780,13 @@ mod tests {
     };
 
     #[test]
+    fn control_requests_are_paid_by_the_control_address() {
+        let address = Address::try_from("keryx:qqwz0mul0k7ut9952fal88k7wn6tanyyqwv23vmgzt56wldk96wjg3f0rftz7").unwrap();
+        assert_eq!(address.version, Version::PubKey);
+        assert_eq!(address.payload.as_slice(), keryx_consensus_core::config::params::SERVICE_CONTROL_KEY);
+    }
+
+    #[test]
     fn coinbase_outputs_limit_by_era() {
         let k = MAINNET_PARAMS.ghostdag_k() as u64;
         assert_eq!(k, 124, "10 BPS ghostdag K");
@@ -787,6 +807,8 @@ mod tests {
             params.pre_deflationary_phase_base_subsidy,
             params.bps_history().after(),
             params.pom_v3_activation,
+            params.toccata_activation,
+            params.h19_activation,
         )
     }
 
@@ -1121,6 +1143,61 @@ mod tests {
         assert_eq!(total, 2 * subsidy, "suspension must not change the total block reward");
     }
 
+    /// From H19 the escrow cut of a suspended producer is burned too: his blocks leave him no output,
+    /// the other producers keep both cuts, and the total and the tier reserve do not move.
+    #[test]
+    fn suspended_producer_escrow_burned_from_h19() {
+        let mut params = MAINNET_PARAMS;
+        params.h19_activation = ForkActivation::new(1_000);
+        let cbm = create_manager(&params);
+        let subsidy = 1_000_000_000u64;
+        let (h_a, h_b): (Hash, Hash) = (1.into(), 2.into());
+        let [spk_a, spk_b, escrow_a, escrow_b] = [0xaa, 0xbb, 0xa1, 0xb1].map(|b| ScriptPublicKey::from_vec(0, vec![b]));
+        let mut mergeset_rewards = BlockHashMap::new();
+        mergeset_rewards.insert(h_a, BlockRewardData::new_with_escrow(subsidy, 7, spk_a.clone(), Some(escrow_a.clone())));
+        mergeset_rewards.insert(h_b, BlockRewardData::new_with_escrow(subsidy, 0, spk_b.clone(), Some(escrow_b.clone())));
+        let ghostdag = ghostdag_with_blues(vec![h_a, h_b]);
+        let none = BlockHashSet::new();
+        let suspended: BlockHashSet = [h_a].into_iter().collect();
+        let escrow = subsidy * ESCROW_RATE_BPS / ESCROW_RATE_BPS_DIVISOR;
+        let reserve = TierReserve::default();
+
+        let coinbase = |daa: u64, suspended: &BlockHashSet, reserve: Option<TierReserve>| {
+            let miner_data = MinerData::new(ScriptPublicKey::from_vec(0, vec![0xcc]), vec![]);
+            cbm.expected_coinbase_transaction(
+                daa,
+                miner_data,
+                &ghostdag,
+                &mergeset_rewards,
+                &none,
+                &BlockHashMap::new(),
+                &BlockHashMap::new(),
+                reserve,
+                suspended,
+                &[],
+            )
+            .unwrap()
+            .tx
+        };
+        let value_of = |tx: &Transaction, spk: &ScriptPublicKey| tx.outputs.iter().find(|o| &o.script_public_key == spk).map(|o| o.value);
+        let total = |tx: &Transaction| tx.outputs.iter().map(|o| o.value).sum::<u64>();
+
+        for with_reserve in [None, Some(reserve)] {
+            let before = coinbase(999, &suspended, with_reserve);
+            let after = coinbase(1_000, &suspended, with_reserve);
+            let free = coinbase(1_000, &none, with_reserve);
+            assert_eq!((value_of(&before, &spk_a), value_of(&before, &escrow_a)), (None, Some(escrow)));
+            assert_eq!((value_of(&after, &spk_a), value_of(&after, &escrow_a)), (None, None));
+            assert_eq!(value_of(&free, &escrow_a), Some(escrow));
+            assert!(value_of(&after, &spk_b).is_some());
+            assert_eq!(value_of(&after, &escrow_b), Some(escrow));
+            assert_eq!([total(&before), total(&after), total(&free)], [2 * subsidy + 7; 3]);
+            assert!(after.outputs.iter().all(|o| o.value > 0));
+            let implied = cbm.tier_reserve_implied(reserve.reserve, &after, &ghostdag, &mergeset_rewards, &none, &[]);
+            assert_eq!(implied, Some(reserve.reserve));
+        }
+    }
+
     /// Empty tier map (the pre-`pom_activation` state) is a no-op: the miner cut is paid in full,
     /// the total is unchanged, and no extra burn output is appended.
     #[test]
@@ -1363,6 +1440,39 @@ mod tests {
         assert_eq!(data2, deserialized_data);
     }
 
+    #[test]
+    fn expected_coinbase_transaction_selects_version_by_toccata_activation() {
+        let cbm = CoinbaseManager::new(
+            MAINNET_PARAMS.coinbase_payload_script_public_key_max_len,
+            MAINNET_PARAMS.max_coinbase_payload_len,
+            MAINNET_PARAMS.deflationary_phase_daa_score,
+            MAINNET_PARAMS.pre_deflationary_phase_base_subsidy,
+            MAINNET_PARAMS.bps_history().after(),
+            ForkActivation::never(),
+            ForkActivation::new(100),
+            ForkActivation::never(),
+        );
+        let version = |daa_score| {
+            cbm.expected_coinbase_transaction(
+                daa_score,
+                MinerData::new(ScriptPublicKey::from_vec(0, vec![1, 2, 3]), vec![4, 5, 6]),
+                &GhostdagData::default(),
+                &Default::default(),
+                &Default::default(),
+                &BlockHashMap::new(),
+                &BlockHashMap::new(),
+                None,
+                &BlockHashSet::new(),
+                &[],
+            )
+            .unwrap()
+            .tx
+            .version
+        };
+        assert_eq!(version(99), constants::TX_VERSION);
+        assert_eq!(version(100), constants::TX_VERSION_TOCCATA);
+    }
+
     /// A `GhostdagData` with one blue (selected parent) and one DAA-red block in the mergeset.
     fn ghostdag_with_red(blue: Hash, red: Hash) -> GhostdagData {
         GhostdagData::new(
@@ -1394,6 +1504,8 @@ mod tests {
                 MAINNET_PARAMS.pre_deflationary_phase_base_subsidy,
                 MAINNET_PARAMS.bps_history().after(),
                 gate,
+                ForkActivation::never(),
+                ForkActivation::never(),
             );
             let mut mergeset_rewards = BlockHashMap::new();
             // Blue with no subsidy (isolate the red), red with subsidy + fees.

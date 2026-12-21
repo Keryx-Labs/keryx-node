@@ -1,6 +1,7 @@
 use std::{fs, path::PathBuf, process::exit, sync::Arc, time::Duration};
 
 use async_channel::unbounded;
+use keryx_build_info::git;
 use keryx_consensus_core::{
     config::ConfigBuilder,
     constants::TRANSIENT_BYTE_TO_MASS_FACTOR,
@@ -19,10 +20,9 @@ use keryx_notify::{address::tracker::Tracker, subscription::context::Subscriptio
 use keryx_p2p_lib::Hub;
 use keryx_p2p_mining::rule_engine::MiningRuleEngine;
 use keryx_rpc_service::service::RpcCoreService;
+use keryx_system_info::SystemInfo;
 use keryx_txscript::caches::TxScriptCacheCounters;
-use keryx_utils::git;
 use keryx_utils::networking::ContextualNetAddress;
-use keryx_utils::sysinfo::SystemInfo;
 use keryx_utils_tower::counters::TowerConnectionCounters;
 
 use keryx_addressmanager::AddressManager;
@@ -118,10 +118,15 @@ pub fn validate_args(args: &Args) -> ConfigResult<()> {
 
 fn request_database_deletion_approval(approve: bool) -> bool {
     let msg = "Node database is from a different Keryxd *DB* version and needs to be fully deleted, do you confirm the delete? (y/n)";
-    get_user_approval_or_exit(msg, approve);
-    info!("Deleting databases from previous Keryxd version");
-    true // if consensus not exited, always return true
+    request_database_deletion_approval_with_message(msg, approve)
 }
+
+fn request_database_deletion_approval_with_message(message: &str, approve: bool) -> bool {
+    get_user_approval_or_exit(message, approve);
+    info!("Deleting databases due to incompatible Kaspad DB version");
+    true // Approval was granted; rejection exits the process above.
+}
+
 fn get_user_approval_or_exit(message: &str, approve: bool) {
     if approve {
         return;
@@ -260,7 +265,7 @@ fn configure_rocksdb(args: &Args) -> (RocksDbPreset, Option<RocksDbResources>, O
     let cache_bytes = match args.rocksdb_cache_size {
         Some(cache_mb) => {
             info!("Custom RocksDB cache size: {} MB (shared by all databases)", cache_mb);
-            cache_mb * 1024 * 1024
+            cache_mb.checked_mul(1024 * 1024).unwrap()
         }
         None => {
             let scaled = (BASE_ROCKSDB_CACHE_BYTES as f64 * args.ram_scale) as usize;
@@ -312,11 +317,18 @@ fn configure_rocksdb(args: &Args) -> (RocksDbPreset, Option<RocksDbResources>, O
 ///
 pub fn create_core_with_runtime(runtime: &Runtime, args: &Args, fd_total_budget: i32) -> (Arc<Core>, Arc<RpcCoreService>) {
     let network = args.network();
-    let mut fd_remaining = fd_total_budget;
-    let utxo_files_limit = if args.utxoindex {
+
+    let mut fd_remaining: u32 = fd_total_budget.try_into().unwrap();
+    let utxo_files_limit: i32 = if args.utxoindex {
         let utxo_files_limit = fd_remaining / 10;
-        fd_remaining -= utxo_files_limit;
-        utxo_files_limit
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "Dividing fd_remaining by 10 produces a value no greater than fd_remaining, so the subtraction cannot underflow."
+        )]
+        {
+            fd_remaining -= utxo_files_limit;
+        }
+        utxo_files_limit.try_into().unwrap()
     } else {
         0
     };
@@ -406,11 +418,12 @@ do you confirm? (answer y/n or pass --yes to the Keryxd command line to confirm 
 
         let retention_period_milliseconds = (retention_period_days * 24.0 * 60.0 * 60.0 * 1000.0).ceil() as u64;
         if MINIMUM_RETENTION_PERIOD_DAYS <= retention_period_days {
-            let total_blocks = retention_period_milliseconds / target_time_per_block;
+            let total_blocks = retention_period_milliseconds.checked_div(target_time_per_block).unwrap();
             // This worst case usage only considers block space. It does not account for usage of
             // other stores (reachability, block status, mempool, etc.)
-            let worst_case_usage =
-                ((total_blocks + finality_depth) * (config.max_block_mass / TRANSIENT_BYTE_TO_MASS_FACTOR)) as f64 / ONE_GIGABYTE;
+            let worst_case_usage = ((total_blocks as f64 + finality_depth as f64)
+                * (config.block_mass_limits().after().transient as f64 / TRANSIENT_BYTE_TO_MASS_FACTOR as f64))
+                / ONE_GIGABYTE;
 
             info!(
                 "Retention period is set to {} days. Disk usage may be up to {:.2} GB for block space required for this period.",
@@ -466,24 +479,32 @@ do you confirm? (answer y/n or pass --yes to the Keryxd command line to confirm 
         }
     }
 
-    // Reset Condition: Need to reset if we're upgrading from keryxd DB version
-    // TEMP: upgrade from Alpha version or any version before this one
-    'db_upgrade: while !is_db_reset_needed
-        && (meta_db.get_pinned(b"multi-consensus-metadata-key").is_ok_and(|r| r.is_some())
-            || MultiConsensusManagementStore::new(meta_db.clone()).should_upgrade().unwrap())
-    {
+    // Reset/upgrade condition: Handle mismatches against the current Keryxd DB version.
+    'db_upgrade: while !is_db_reset_needed && MultiConsensusManagementStore::new(meta_db.clone()).should_upgrade().unwrap() {
         let mut mcms = MultiConsensusManagementStore::new(meta_db.clone());
         let version = mcms.version().unwrap();
+
+        if version > LATEST_DB_VERSION {
+            let msg = format!(
+                "Node database is from a newer Kaspad DB version ({version}) than this node supports ({LATEST_DB_VERSION}). Downgrading requires deleting the database, do you confirm the delete? (y/n)"
+            );
+            is_db_reset_needed = request_database_deletion_approval_with_message(&msg, args.yes);
+            continue 'db_upgrade;
+        }
 
         if version <= 3 {
             is_db_reset_needed = request_database_deletion_approval(args.yes);
             continue 'db_upgrade;
         }
 
-        let msg = "NOTE: Node database is from an older version. Proceeding with the upgrade is instant and safe.
+        if version <= 5 {
+            let msg = "NOTE: Node database is from an older version. Proceeding with the upgrade is instant and safe.
 However, downgrading to an older node version later will require deleting the database.
 Do you confirm? (y/n)";
-        get_user_approval_or_exit(msg, args.yes);
+            get_user_approval_or_exit(msg, args.yes);
+        } else {
+            info!("Upgrading database from version {version} to {LATEST_DB_VERSION}; older node versions will no longer open it");
+        }
         if version <= 4 {
             mcms.set_version(5).unwrap();
         }
@@ -509,7 +530,7 @@ Do you confirm? (y/n)";
 
                     let mut writer = DirectDbWriter::new(&consensus_db);
 
-                    let end_level: u8 = config.max_block_level + 1;
+                    let end_level: u8 = config.max_block_level.checked_add(1).expect("max_block_level + 1 should not overflow u8");
                     let end_level_bytes = end_level.to_le_bytes();
 
                     let start_parents_prefix_vec: Vec<_> =
@@ -536,6 +557,10 @@ Do you confirm? (y/n)";
                     continue 'db_upgrade;
                 }
             }
+        }
+        // no manual migration needed, but internal schema changes
+        if version <= 6 {
+            mcms.set_version(7).unwrap();
         }
         // if we reached here, db should be upgraded fully and we should exit the loop next
         assert_eq!(mcms.version().unwrap(), LATEST_DB_VERSION);
@@ -620,7 +645,7 @@ Do you confirm? (y/n)";
         notification_root.clone(),
         processing_counters.clone(),
         tx_script_cache_counters.clone(),
-        fd_remaining,
+        fd_remaining.try_into().unwrap(),
         mining_rules.clone(),
         rocksdb_preset,
         wal_dir.clone(),
@@ -644,7 +669,7 @@ Do you confirm? (y/n)";
         Arc::new(perf_monitor_builder.build())
     };
 
-    let system_info = SystemInfo::default();
+    let system_info = SystemInfo::new(git::hash(), git::short_hash(), git::version());
 
     let notify_service = Arc::new(NotifyService::new(notification_root.clone(), notification_recv, subscription_context.clone()));
     let index_service: Option<Arc<IndexService>> = if args.utxoindex {
@@ -669,7 +694,9 @@ Do you confirm? (y/n)";
     let mining_manager = MiningManagerProxy::new(Arc::new(MiningManager::new_with_extended_config(
         config.target_time_per_block(),
         false,
-        config.max_block_mass,
+        config.mempool_block_mass_limits(),
+        config.toccata_activation,
+        config.block_lane_limits,
         config.ram_scale,
         config.block_template_cache_lifetime,
         mining_counters.clone(),

@@ -182,3 +182,13 @@ impl ConnectionT for Connection {
 }
 
 pub type ConnectionReference = Arc<Connection>;
+
+impl keryx_rpc_core::api::connection::RpcConnection for Connection {
+    fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        Some(self.inner.peer.ip())
+    }
+}

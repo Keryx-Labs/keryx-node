@@ -24,7 +24,10 @@ use crate::{
         },
     },
     params::Params,
-    pipeline::deps_manager::{BlockProcessingMessage, BlockTask, BlockTaskDependencyManager, TaskId},
+    pipeline::{
+        deps_manager::{BlockProcessingMessage, BlockTask, BlockTaskDependencyManager, TaskId},
+        virtual_processor::fork_logger::ForkLogger,
+    },
     processes::{ghostdag::ordering::SortableBlock, reachability::inquirer as reachability, relations::RelationsStoreExtensions},
 };
 use crossbeam_channel::{Receiver, Sender};
@@ -33,7 +36,10 @@ use keryx_consensus_core::{
     BlockHashSet, BlockLevel,
     blockhash::{BlockHashes, ORIGIN},
     blockstatus::BlockStatus::{self, StatusHeaderOnly, StatusInvalid},
-    config::{genesis::GenesisBlock, params::ForkActivation},
+    config::{
+        genesis::GenesisBlock,
+        params::{ForkActivation, ForkedParam},
+    },
     header::Header,
 };
 use keryx_consensusmanager::SessionLock;
@@ -116,6 +122,9 @@ pub struct HeaderProcessor {
     pub(super) pom_level_activation: ForkActivation,
     pub(super) pom_maxlevel_v4_activation: ForkActivation,
     pub(super) max_block_level: BlockLevel,
+    pub(crate) toccata_activation: ForkActivation,
+    pub(crate) toccata_logger: ForkLogger,
+    pub(super) block_version: ForkedParam<u16>,
 
     // DB
     db: Arc<DB>,
@@ -205,6 +214,9 @@ impl HeaderProcessor {
             pom_level_activation: params.pom_level_activation,
             pom_maxlevel_v4_activation: params.pom_maxlevel_v4_activation,
             max_block_level: params.max_block_level,
+            toccata_activation: params.toccata_activation,
+            toccata_logger: ForkLogger::new("header in context validation", false),
+            block_version: params.block_version(),
         }
     }
 
@@ -298,10 +310,16 @@ impl HeaderProcessor {
         let mut ctx = self.build_processing_context(header, block_level);
         self.ghostdag(&mut ctx);
         self.pre_pow_validation(&mut ctx, header)?;
+
         if let Err(e) = self.post_pow_validation(&mut ctx, header) {
             self.statuses_store.write().set(ctx.hash, StatusInvalid).unwrap();
             return Err(e);
         }
+
+        if self.toccata_activation.is_within_range_from_activation(header.daa_score, 10_000) {
+            self.toccata_logger.report_activation();
+        }
+
         Ok(ctx)
     }
 
@@ -330,7 +348,7 @@ impl HeaderProcessor {
                 .direct_parents()
                 .iter()
                 .copied()
-                // filter out parents not part of the kept contiguous Dag - which is representd by the stored relations 
+                // filter out parents not part of the kept contiguous Dag - which is represented by the stored relations 
                 .filter(|&parent| relations_read.has(parent).unwrap())
                 .collect_vec()
                 // This kicks-in only for trusted blocks. If an ordinary block is 

@@ -247,8 +247,20 @@ impl Rpc {
                 let result = rpc.get_awaited_openings_call(None, GetAwaitedOpeningsRequest::default()).await?;
                 self.println(&ctx, result);
             }
+            RpcApiOps::GetRequestPrompt => {
+                if argv.is_empty() {
+                    return Err(Error::custom("Missing request transaction id argument"));
+                }
+                let request_hash = RpcHash::from_hex(argv.remove(0).as_str())?;
+                let result = rpc.get_request_prompt_call(None, GetRequestPromptRequest { request_hash }).await?;
+                self.println(&ctx, result);
+            }
             RpcApiOps::GetTierReserve => {
                 let result = rpc.get_tier_reserve_call(None, GetTierReserveRequest::default()).await?;
+                self.println(&ctx, result);
+            }
+            RpcApiOps::GetKrxRate => {
+                let result = rpc.get_krx_rate_call(None, GetKrxRateRequest::default()).await?;
                 self.println(&ctx, result);
             }
             RpcApiOps::GetServiceProviders => {
@@ -289,6 +301,15 @@ impl Rpc {
                 let hash = argv.remove(0);
                 let hash = RpcHash::from_hex(hash.as_str())?;
                 let result = rpc.get_current_block_color_call(None, GetCurrentBlockColorRequest { hash }).await?;
+                self.println(&ctx, result);
+            }
+            RpcApiOps::GetBlockRewardInfo => {
+                if argv.is_empty() {
+                    return Err(Error::custom("Missing block hash argument"));
+                }
+                let hash = argv.remove(0);
+                let hash = RpcHash::from_hex(hash.as_str())?;
+                let result = rpc.get_block_reward_info_call(None, GetBlockRewardInfoRequest::new(hash)).await?;
                 self.println(&ctx, result);
             }
             RpcApiOps::GetUtxoReturnAddress => {

@@ -5,6 +5,7 @@ use keryx_consensus_core::{
 };
 use keryx_core::kaspad_env::version;
 use keryx_notify::address::tracker::Tracker;
+use keryx_p2p_flows::user_agent_rule::UserAgentRule;
 use keryx_utils::networking::ContextualNetAddress;
 use keryx_wrpc_server::address::WrpcNetAddress;
 use serde::Deserialize;
@@ -52,6 +53,7 @@ pub struct Args {
     pub listen: Option<ContextualNetAddress>,
     #[serde(rename = "uacomment")]
     pub user_agent_comments: Vec<String>,
+    pub ua_rule: Vec<String>,
     pub utxoindex: bool,
     pub reset_db: bool,
     #[serde(rename = "outpeers")]
@@ -70,6 +72,8 @@ pub struct Args {
     pub simnet: bool,
     pub archival: bool,
     pub pom_proof_ring_file: bool,
+    pub pom_models_dir: Option<String>,
+    pub pom_proofless_relay: bool,
     pub sanity: bool,
     pub yes: bool,
     #[serde_as(as = "Option<DisplayFromStr>")]
@@ -125,6 +129,8 @@ impl Default for Args {
             simnet: false,
             archival: false,
             pom_proof_ring_file: false,
+            pom_models_dir: None,
+            pom_proofless_relay: false,
             sanity: false,
             logdir: None,
             rpclisten: None,
@@ -134,6 +140,7 @@ impl Default for Args {
             add_peers: vec![],
             listen: None,
             user_agent_comments: vec![],
+            ua_rule: vec![],
             yes: false,
             perf_metrics: false,
             perf_metrics_interval_sec: 10,
@@ -171,9 +178,12 @@ impl Args {
         config.enable_mainnet_mining = self.enable_mainnet_mining;
         config.is_archival = self.archival;
         config.pom_proof_ring_file = self.pom_proof_ring_file;
+        config.pom_models_dir = self.pom_models_dir.as_ref().map(Into::into);
+        config.pom_proofless_relay = self.pom_proofless_relay;
         // TODO: change to `config.enable_sanity_checks = self.sanity` when we reach stable versions
         config.enable_sanity_checks = true;
         config.user_agent_comments.clone_from(&self.user_agent_comments);
+        config.user_agent_rules.clone_from(&self.ua_rule);
         config.block_template_cache_lifetime = self.block_template_cache_lifetime;
         config.p2p_listen_address = self.listen.unwrap_or(ContextualNetAddress::unspecified());
         config.externalip = self.externalip.map(|v| v.normalize(config.default_p2p_port()));
@@ -194,7 +204,14 @@ impl Args {
             .map(|i| {
                 (
                     TransactionOutpoint { transaction_id: i.into(), index: 0 },
-                    UtxoEntry { amount: self.prealloc_amount, script_public_key: spk.clone(), block_daa_score: 0, effective_daa: 0, is_coinbase: false },
+                    UtxoEntry {
+                        amount: self.prealloc_amount,
+                        script_public_key: spk.clone(),
+                        block_daa_score: 0,
+                        effective_daa: 0,
+                        is_coinbase: false,
+                        covenant_id: None,
+                    },
                 )
             })
             .collect()
@@ -371,6 +388,16 @@ Setting to 0 prevents the preallocation and sets the maximum to {}, leading to 0
         .arg(arg!(--simnet "Use the simulation test network").env("KERYXD_SIMNET"))
         .arg(arg!(--archival "Run as an archival node: avoids deleting old block data when moving the pruning point (Warning: heavy disk usage)").env("KERYXD_ARCHIVAL"))
         .arg(arg!(--"pom-proof-ring-file" "Keep PoM proofs in a ring file next to the database instead of memory (lower RAM, constant disk writes)").env("KERYXD_POM_PROOF_RING_FILE"))
+        .arg(
+            Arg::new("pom-models-dir")
+                .long("pom-models-dir")
+                .env("KERYXD_POM_MODELS_DIR")
+                .require_equals(true)
+                .value_name("path")
+                .value_parser(clap::value_parser!(String))
+                .help("Directory of model GGUF files (SSD advised). PoM proofs of the matching tiers are rebuilt locally and only compared with the received ones, unless --pom-proofless-relay is set"),
+        )
+        .arg(arg!(--"pom-proofless-relay" "Receive relay blocks without the PoM proofs that the models of --pom-models-dir can rebuild (less download)").env("KERYXD_POM_PROOFLESS_RELAY"))
         .arg(arg!(--sanity "Enable various sanity checks which might be compute-intensive (mostly performed during pruning)").env("KERYXD_SANITY"))
         .arg(arg!(--yes "Answer yes to all interactive console questions").env("KERYXD_NONINTERACTIVE"))
         .arg(
@@ -380,6 +407,15 @@ Setting to 0 prevents the preallocation and sets the maximum to {}, leading to 0
                 .action(ArgAction::Append)
                 .require_equals(true)
                 .help("Comment to add to the user agent -- See BIP 14 for more information."),
+        )
+        .arg(
+            Arg::new("ua_rule")
+                .long("ua-rule")
+                .env("KASPAD_UA_RULE")
+                .value_name("RULE")
+                .action(ArgAction::Append)
+                .require_equals(true)
+                .help("User agent admission rule. Forms: allow;regex:<regex>, reject;regex:<regex>, allow;ver:<name><op><version>, reject;ver:<name><op><version>. Version operators: <, <=, >, >=, ==. Example: --ua-rule='reject;ver:kaspad<1.1.1'. Policy: if allow rules exist and none match, reject; if any reject rule matches, reject; otherwise accept."),
         )
         .arg(
             Arg::new("externalip")
@@ -539,9 +575,12 @@ impl Args {
             simnet: arg_match_unwrap_or::<bool>(&m, "simnet", defaults.simnet),
             archival: arg_match_unwrap_or::<bool>(&m, "archival", defaults.archival),
             pom_proof_ring_file: arg_match_unwrap_or::<bool>(&m, "pom-proof-ring-file", defaults.pom_proof_ring_file),
+            pom_models_dir: m.get_one::<String>("pom-models-dir").cloned().or(defaults.pom_models_dir),
+            pom_proofless_relay: arg_match_unwrap_or::<bool>(&m, "pom-proofless-relay", defaults.pom_proofless_relay),
             sanity: arg_match_unwrap_or::<bool>(&m, "sanity", defaults.sanity),
             yes: arg_match_unwrap_or::<bool>(&m, "yes", defaults.yes),
             user_agent_comments: arg_match_many_unwrap_or::<String>(&m, "user_agent_comments", defaults.user_agent_comments),
+            ua_rule: arg_match_many_unwrap_or::<String>(&m, "ua_rule", defaults.ua_rule),
             externalip: m.get_one::<ContextualNetAddress>("externalip").cloned(),
             perf_metrics: arg_match_unwrap_or::<bool>(&m, "perf-metrics", defaults.perf_metrics),
             perf_metrics_interval_sec: arg_match_unwrap_or::<u64>(&m, "perf-metrics-interval-sec", defaults.perf_metrics_interval_sec),
@@ -571,6 +610,8 @@ impl Args {
             println!("\nNOTE: The flag --enable-mainnet-mining is deprecated and defaults to true also w/o explicit setting\n")
         }
 
+        validate_ua_rules(&args.ua_rule)?;
+
         Ok(args)
     }
 }
@@ -585,6 +626,34 @@ fn arg_match_many_unwrap_or<T: Clone + Send + Sync + 'static>(m: &clap::ArgMatch
     match m.get_many::<T>(arg_id) {
         Some(val_ref) => val_ref.cloned().collect(),
         None => default,
+    }
+}
+
+fn validate_ua_rules(rules: &[String]) -> Result<(), clap::Error> {
+    for rule in rules {
+        UserAgentRule::parse(rule).map_err(|err| {
+            clap::Error::raw(clap::error::ErrorKind::ValueValidation, format!("invalid --ua-rule `{}`: {}", rule, err))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+
+    #[test]
+    fn parses_ua_rules() {
+        let args = Args::parse(["kaspad", r"--ua-rule=allow;regex:(^|/)kaspad:", r"--ua-rule=reject;ver:kaspad<1.1.1"]).unwrap();
+
+        assert_eq!(args.ua_rule, vec![r"allow;regex:(^|/)kaspad:", r"reject;ver:kaspad<1.1.1"]);
+    }
+
+    #[test]
+    fn rejects_invalid_ua_rule() {
+        let err = Args::parse(["kaspad", "--ua-rule=reject;regex:*"]).unwrap_err();
+
+        assert!(err.to_string().contains("invalid --ua-rule"));
     }
 }
 

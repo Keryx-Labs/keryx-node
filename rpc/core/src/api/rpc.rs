@@ -232,6 +232,19 @@ pub trait RpcApi: Sync + Send + AnySync {
     }
     async fn get_block_call(&self, connection: Option<&DynRpcConnection>, request: GetBlockRequest) -> RpcResult<GetBlockResponse>;
 
+    /// Returns the witness required to prove a KIP-21 lane's state against
+    /// `block_hash`'s header `seq_commit`.
+    ///
+    /// `block_hash` must be a chain (selected-parent-chain) block.
+    async fn get_seq_commit_lane_proof(&self, block_hash: RpcHash, lane_key: RpcHash) -> RpcResult<GetSeqCommitLaneProofResponse> {
+        self.get_seq_commit_lane_proof_call(None, GetSeqCommitLaneProofRequest::new(block_hash, lane_key)).await
+    }
+    async fn get_seq_commit_lane_proof_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetSeqCommitLaneProofRequest,
+    ) -> RpcResult<GetSeqCommitLaneProofResponse>;
+
     /// Requests information about a specific subnetwork.
     async fn get_subnetwork(&self, subnetwork_id: RpcSubnetworkId) -> RpcResult<GetSubnetworkResponse> {
         self.get_subnetwork_call(None, GetSubnetworkRequest::new(subnetwork_id)).await
@@ -493,6 +506,26 @@ pub trait RpcApi: Sync + Send + AnySync {
         request: GetTierReserveRequest,
     ) -> RpcResult<GetTierReserveResponse>;
 
+    /// The KRX rate the requests are priced at after chain block `block_hash`, the sink when `None`.
+    async fn get_krx_rate(&self, block_hash: Option<RpcHash>) -> RpcResult<GetKrxRateResponse> {
+        self.get_krx_rate_call(None, GetKrxRateRequest { block_hash }).await
+    }
+    async fn get_krx_rate_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetKrxRateRequest,
+    ) -> RpcResult<GetKrxRateResponse>;
+
+    /// The sealed prompt of the pending request `request_hash`, when it is sent in parts.
+    async fn get_request_prompt(&self, request_hash: RpcHash) -> RpcResult<GetRequestPromptResponse> {
+        self.get_request_prompt_call(None, GetRequestPromptRequest { request_hash }).await
+    }
+    async fn get_request_prompt_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetRequestPromptRequest,
+    ) -> RpcResult<GetRequestPromptResponse>;
+
     async fn get_daa_score_timestamp_estimate(&self, daa_scores: Vec<u64>) -> RpcResult<Vec<u64>> {
         Ok(self.get_daa_score_timestamp_estimate_call(None, GetDaaScoreTimestampEstimateRequest { daa_scores }).await?.timestamps)
     }
@@ -544,6 +577,15 @@ pub trait RpcApi: Sync + Send + AnySync {
         connection: Option<&DynRpcConnection>,
         request: GetCurrentBlockColorRequest,
     ) -> RpcResult<GetCurrentBlockColorResponse>;
+
+    async fn get_block_reward_info(&self, hash: RpcHash) -> RpcResult<GetBlockRewardInfoResponse> {
+        self.get_block_reward_info_call(None, GetBlockRewardInfoRequest::new(hash)).await
+    }
+    async fn get_block_reward_info_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetBlockRewardInfoRequest,
+    ) -> RpcResult<GetBlockRewardInfoResponse>;
 
     async fn get_virtual_chain_from_block_v2(
         &self,

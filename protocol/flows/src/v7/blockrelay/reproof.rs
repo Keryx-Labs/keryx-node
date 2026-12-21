@@ -8,10 +8,10 @@ use keryx_core::{debug, info};
 use keryx_hashes::Hash;
 use keryx_p2p_lib::{
     IncomingRoute, Router,
-    common::ProtocolError,
+    common::{DEFAULT_TIMEOUT, ProtocolError},
     convert::header::{HeaderFormat, Versioned},
-    dequeue_with_timeout, make_request,
-    pb::{RequestRelayBlocksMessage, kaspad_message::Payload},
+    make_request,
+    pb::{KaspadMessage, RequestRelayBlocksMessage, kaspad_message::Payload},
 };
 use std::{sync::Arc, time::Duration};
 
@@ -90,7 +90,6 @@ impl PomReproofFlow {
     /// through the enforcing path — there is no stored header to graft onto).
     async fn try_readopt_pom_proof(&mut self, requested_hash: Hash) -> Result<(), ProtocolError> {
         let Some((block, request_scope)) = self.request_block(requested_hash).await? else {
-            // Another flow owns this request; the candidate would be lost when that scope closes.
             self.ctx.enqueue_pom_reproof(requested_hash);
             return Ok(());
         };
@@ -135,19 +134,66 @@ impl PomReproofFlow {
         self.router
             .enqueue(make_request!(
                 Payload::RequestRelayBlocks,
-                RequestRelayBlocksMessage { hashes: vec![requested_hash.into()] },
+                RequestRelayBlocksMessage { hashes: vec![requested_hash.into()], rebuildable_tiers: 0 },
                 self.msg_route.id()
             ))
             .await?;
-        let msg = dequeue_with_timeout!(self.msg_route, Payload::Block)?;
-        let block: Block = Versioned(self.header_format, msg).try_into()?;
-        if block.hash() != requested_hash {
-            return Err(ProtocolError::OtherOwned(format!(
-                "requested PoM repair block {} but got block {}",
-                requested_hash,
-                block.hash()
-            )));
-        }
+        let msg = tokio::time::timeout(DEFAULT_TIMEOUT, self.msg_route.recv())
+            .await
+            .map_err(|_| ProtocolError::Timeout(DEFAULT_TIMEOUT))?
+            .ok_or(ProtocolError::ConnectionClosed)?;
+        let Some(block) = parse_repair_response(msg, requested_hash, self.header_format)? else {
+            debug!("PoM re-proof: peer {} cannot serve {}", self.router, requested_hash);
+            return Ok(None);
+        };
         Ok(Some((block, request_scope)))
+    }
+}
+
+/// The requested block, or `None` when the peer answers that it cannot serve it.
+fn parse_repair_response(msg: KaspadMessage, requested: Hash, header_format: HeaderFormat) -> Result<Option<Block>, ProtocolError> {
+    let (served, block) = match msg.payload {
+        Some(Payload::Block(block)) => {
+            let block: Block = Versioned(header_format, block).try_into()?;
+            (block.hash(), Some(block))
+        }
+        Some(Payload::BlockNotFound(not_found)) => {
+            let hash = not_found.hash.ok_or(ProtocolError::Other("BlockNotFound without a hash"))?;
+            (hash.try_into()?, None)
+        }
+        payload => return Err(ProtocolError::UnexpectedMessage("Block | BlockNotFound", payload.as_ref().map(|p| p.into()))),
+    };
+    if served != requested {
+        return Err(ProtocolError::OtherOwned(format!("requested PoM repair block {} but got block {}", requested, served)));
+    }
+    Ok(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keryx_consensus_core::header::Header;
+    use keryx_p2p_lib::{
+        convert::block::EncodedPomProof,
+        make_message,
+        pb::{BlockNotFoundMessage, RejectMessage},
+    };
+
+    #[test]
+    fn repair_response_tells_a_missing_block_from_a_bad_answer() {
+        let format = HeaderFormat::Compressed;
+        let mut header = Header::from_precomputed_hash(Default::default(), vec![]);
+        header.finalize();
+        let block = Block::from_header(header);
+        let hash = block.hash();
+        let parse = |msg| parse_repair_response(msg, hash, format);
+
+        let served = make_message!(Payload::Block, (format, EncodedPomProof::default(), &block).into());
+        assert_eq!(parse(served).unwrap().map(|b| b.hash()), Some(hash));
+        let missing = |hash| make_message!(Payload::BlockNotFound, BlockNotFoundMessage { hash });
+        assert!(parse(missing(Some(hash.into()))).unwrap().is_none());
+        assert!(parse(missing(Some(Hash::from_u64_word(9).into()))).is_err());
+        assert!(parse(missing(None)).is_err());
+        assert!(parse(make_message!(Payload::Reject, RejectMessage { reason: String::new() })).is_err());
     }
 }
