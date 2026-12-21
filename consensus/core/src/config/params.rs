@@ -2584,7 +2584,7 @@ pub const TIER_REWARD_BPS_H6: [u64; 5] = [6_000, 7_000, 8_000, 9_000, 10_000];
 pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [4_500, 6_000, 7_500, 8_500, 9_500, 25_000, 28_000, 54_000];
 
 /// H19 (9-tier) tier-reward schedule, gated by `h19_activation`.
-pub const TIER_REWARD_BPS_H19: [u64; H19_TIER_COUNT] = [3_500, 5_000, 6_500, 8_000, 9_500, 25_000, 28_000, 33_000, 100_000];
+pub const TIER_REWARD_BPS_H19: [u64; H19_TIER_COUNT] = [2_500, 4_000, 5_500, 6_000, 9_500, 20_000, 35_000, 40_000, 120_000];
 
 /// Ceiling of the tier reserve, in sompi (about six hours of inflow); inflow above it is burned.
 pub const TIER_RESERVE_CAP_SOMPI: u64 = 360_000 * crate::constants::SOMPI_PER_KASPA;
@@ -4976,7 +4976,7 @@ mod pad_table_tests {
         let bps = tier_reward_bps(true, true, true, true);
         assert_eq!(bps, &TIER_REWARD_BPS_H19);
         assert!(bps.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(bps[6..], [28_000, 33_000, 100_000]);
+        assert_eq!(bps[6..], [35_000, 40_000, 120_000]);
     }
 
     #[test]
