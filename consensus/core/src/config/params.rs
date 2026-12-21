@@ -212,6 +212,9 @@ pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
 /// Testnet H18 gate. Node and miner.
 pub const TESTNET_H18_ACTIVATION_DAA: u64 = 1;
 
+/// Mainnet H19 gate. Node and miner.
+pub const H19_ACTIVATION_DAA: u64 = 189_350_000;
+
 /// Testnet H19 gate. Node and miner.
 pub const TESTNET_H19_ACTIVATION_DAA: u64 = 3_000;
 
@@ -4079,7 +4082,7 @@ pub const MAINNET_PARAMS: Params = Params {
     pad_margin_activation: ForkActivation::new(H16_ACTIVATION_DAA),
     ratio_probation_activation: ForkActivation::new(H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
-    h19_activation: ForkActivation::never(),
+    h19_activation: ForkActivation::new(H19_ACTIVATION_DAA),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
@@ -4099,7 +4102,7 @@ pub const MAINNET_PARAMS: Params = Params {
     coin_age_verification_activation: ForkActivation::new(H4_ACTIVATION_DAA),
     coin_age_maturity_w: COIN_AGE_MATURITY_W,
 
-    toccata_activation: ForkActivation::never(),
+    toccata_activation: ForkActivation::new(H19_ACTIVATION_DAA),
     zk_precompiles_activation: ForkActivation::never(),
 };
 
