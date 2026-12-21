@@ -967,8 +967,18 @@ impl IbdFlow {
     ) -> Result<(), ProtocolError> {
         // A better solution could be to create a copy of the old utxo state for some sort of fallback rather than delete it.
         consensus.async_clear_pruning_utxo_set().await; // this deletes the old pruning utxoset and also sets the pruning utxo as invalidated
+        // The pruning point's state the UTXO import validates against comes first; the import
+        // resets the production index, so that snapshot goes last.
+        let production = self.sync_service_state(consensus, pruning_point, relay_header).await?;
         self.sync_pruning_point_utxoset(consensus, pruning_point).await?;
-        self.sync_service_state(consensus, pruning_point, relay_header).await?;
+        if let Some((bytes, voted)) = production {
+            if !voted {
+                warn!("production-index snapshot at {} is not covered by the chain's commitments yet, importing it unverified", pruning_point);
+            }
+            let len = bytes.len();
+            consensus.clone().spawn_blocking(move |c| c.import_production_index_snapshot(pruning_point, bytes)).await?;
+            info!("imported the production-index snapshot at {} ({} bytes{})", pruning_point, len, if voted { ", verified" } else { "" });
+        }
         // Only if the function has reached here, will the utxo be considered "final"
         consensus.async_set_pruning_utxoset_stable().await;
         // Once a new utxoset is stored, the utxoindex needs to be resynced as well. This happens through the reset handler mechanism.
@@ -1016,10 +1026,10 @@ impl IbdFlow {
         consensus: &ConsensusProxy,
         pruning_point: Hash,
         relay_header: &Header,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<(Vec<u8>, bool)>, ProtocolError> {
         let pp_daa = consensus.async_get_header(pruning_point).await?.daa_score;
         if !keryx_consensus_core::pom::service_commit_active(pp_daa) {
-            return Ok(());
+            return Ok(None);
         }
         // Peers below v10 ship only rows at or below the pruning point: the handoff band above
         // it would be silently missing, and the fold cannot re-derive it (its cohort windows
@@ -1205,22 +1215,6 @@ impl IbdFlow {
         let handoff_rows = rows.len() - prefix_rows;
         consensus.clone().spawn_blocking(move |c| c.import_service_state(rows)).await?;
         info!("imported {} sealed service-state rows ({} verified, {} handoff)", prefix_rows + handoff_rows, prefix_rows, handoff_rows);
-        if let Some(bytes) = production_bytes {
-            if !production_voted {
-                warn!(
-                    "production-index snapshot at {} is not covered by the chain's commitments yet, importing it unverified",
-                    pruning_point
-                );
-            }
-            let len = bytes.len();
-            consensus.clone().spawn_blocking(move |c| c.import_production_index_snapshot(pruning_point, bytes)).await?;
-            info!(
-                "imported the production-index snapshot at {} ({} bytes{})",
-                pruning_point,
-                len,
-                if production_voted { ", verified" } else { "" }
-            );
-        }
         if let Some(bytes) = snapshot_bytes {
             if !snapshot_voted {
                 warn!("service-ledger snapshot at {} is not covered by the chain's commitments yet, importing it unverified", pruning_point);
@@ -1229,7 +1223,7 @@ impl IbdFlow {
             consensus.clone().spawn_blocking(move |c| c.import_service_ledger_snapshot(pruning_point, bytes)).await?;
             info!("imported the service-ledger snapshot at {} ({} bytes{})", pruning_point, len, if snapshot_voted { ", verified" } else { "" });
         }
-        Ok(())
+        Ok(production_bytes.map(|bytes| (bytes, production_voted)))
     }
 
     async fn sync_missing_relay_past_headers(

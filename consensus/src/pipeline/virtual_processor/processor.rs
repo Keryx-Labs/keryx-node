@@ -2043,7 +2043,12 @@ impl VirtualStateProcessor {
         // Local admission policy over the same rules the block check enforces, evaluated at the
         // virtual score: no gate, and no way for it to reject a block a peer would accept.
         if self.model_cap_enforcement_activation.is_active(virtual_daa_score) {
-            check_ai_request_tx_payload_rules(&mutable_tx.tx, self.ai_reward_minimums(virtual_daa_score), self.ai_request_price(virtual_daa_score, selected_parent), self.reward_routing_activation.is_active(virtual_daa_score))
+            let price = match self.ai_request_price_if_known(virtual_daa_score, selected_parent) {
+                Some(price) => price,
+                None if mutable_tx.tx.is_ai_request() => return Err(TxRuleError::AiRequestPayloadRule("the KRX rate is not known yet".into())),
+                None => super::utxo_validation::RequestPrice::PerStep(0),
+            };
+            check_ai_request_tx_payload_rules(&mutable_tx.tx, self.ai_reward_minimums(virtual_daa_score), price, self.reward_routing_activation.is_active(virtual_daa_score))
                 .map_err(|e| TxRuleError::AiRequestPayloadRule(e.to_string()))?;
         }
         // Same admission rules as the block check: signed (v2) AiResponses only after the
@@ -2213,7 +2218,8 @@ impl VirtualStateProcessor {
             check_ai_request_tx_payload_rules(
                 tx,
                 self.ai_reward_minimums(virtual_state.daa_score),
-                self.ai_request_price(virtual_state.daa_score, virtual_state.ghostdag_data.selected_parent),
+                self.ai_request_price_if_known(virtual_state.daa_score, virtual_state.ghostdag_data.selected_parent)
+                    .ok_or_else(|| TxRuleError::AiRequestPayloadRule("the KRX rate is not known yet".into()))?,
                 self.reward_routing_activation.is_active(virtual_state.daa_score),
             )
             .map_err(|e| TxRuleError::AiRequestPayloadRule(e.to_string()))?;

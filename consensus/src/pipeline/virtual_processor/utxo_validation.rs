@@ -873,6 +873,15 @@ impl VirtualStateProcessor {
         self.ai_request_price_at(daa_score, self.krx_rates_before(selected_parent, daa_score).as_ref())
     }
 
+    /// [`Self::ai_request_price`], or `None` while the KRX rates of `selected_parent` are not known yet.
+    pub(super) fn ai_request_price_if_known(&self, daa_score: u64, selected_parent: Hash) -> Option<RequestPrice> {
+        let pending = self.h19_activation.is_active(daa_score)
+            && selected_parent != self.genesis.hash
+            && self.h19_activation.is_active(self.headers_store.get_daa_score(selected_parent).unwrap())
+            && self.krx_rates_store.get(selected_parent).is_err();
+        (!pending).then(|| self.ai_request_price(daa_score, selected_parent))
+    }
+
     fn ai_request_price_at(&self, daa_score: u64, rates: Option<&KrxRates>) -> RequestPrice {
         if let Some(rates) = rates {
             RequestPrice::AtRate(rates.accepted(daa_score, KRX_RATE_INITIAL))
