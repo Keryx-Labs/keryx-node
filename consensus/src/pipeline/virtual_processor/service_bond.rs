@@ -15,9 +15,9 @@ use keryx_consensus_core::collateral::{
     ProductionIndexSnapshot, ServiceLedgerSnapshot,
     ServiceMiss, ServicePenalty, ServiceProvider, ServiceProvidersSnapshot, ServiceReward, ServiceStrikesSnapshot, StrikeEntry,
     MAX_SERVICE_PROVIDERS_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA_V2,
-    PromptPartEvent, RequestPrompt, TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature,
+    PromptPartEvent, RequestPrompt, TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature, strike_key,
 };
-use keryx_consensus_core::config::params::{Lineup, POM_TIERS_H6, POM_TIERS_H14, lineup_tier_replaced, service_tiers, trace_rules};
+use keryx_consensus_core::config::params::{H19_TIER_COUNT, Lineup, POM_TIERS_H6, POM_TIERS_H14, lineup_tier_replaced, service_tiers, trace_rules};
 use keryx_consensus_core::tx::{ScriptPublicKey, Transaction, TransactionOutpoint, TransactionOutput};
 use keryx_consensus_core::utxo::utxo_collection::UtxoCollection;
 use keryx_consensus_core::ChainPath;
@@ -1104,6 +1104,16 @@ impl VirtualStateProcessor {
                 ledger.restore_snapshot(&snapshot);
                 if frontier.is_some() {
                     ledger.set_persisted_baselines(strike_base.clone(), first_seen_base.clone());
+                    // The daa of the frontier is folded again unless its strike is persisted.
+                    let struck_at_frontier = |miner: &Hash| {
+                        std::iter::once(*miner)
+                            .chain((0..H19_TIER_COUNT as u8).map(|tier| strike_key(miner, tier)))
+                            .any(|id| strike_base.get(&id).is_some_and(|e| e.last_daa == cursor_daa))
+                    };
+                    let burned = self.service_burned.read();
+                    ledger.drop_burned_claims(|miner, outpoint| {
+                        burned.get(outpoint).is_some_and(|daa| *daa < cursor_daa || (*daa == cursor_daa && struck_at_frontier(miner)))
+                    });
                 }
                 bottom = sample_idx;
                 snapshot_restored = true;

@@ -2829,6 +2829,83 @@ async fn ledger_reset_to_the_pruning_point_refolds_to_the_tip() {
     assert!(vp.service_ledger_folded_tip());
 }
 
+/// A refold from a sample snapshot leaves out the claims whose burn is already persisted.
+#[tokio::test]
+async fn refold_from_a_sample_leaves_out_the_persisted_burns() {
+    use crate::model::stores::ai_slash::OutpointKey;
+    use crate::model::stores::headers::HeaderStoreReader;
+    use crate::model::stores::pruning::PruningStoreReader;
+    use crate::model::stores::selected_chain::SelectedChainStoreReader;
+    use keryx_consensus_core::ChainPath;
+    use keryx_consensus_core::collateral::{ServiceLedger, ServiceLedgerSnapshot, StrikeEntry, miner_key, strike_key};
+    use keryx_consensus_core::config::params::ForkActivation;
+
+    let config = ConfigBuilder::new(MAINNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| {
+            p.pom_activation = ForkActivation::always();
+            p.pom_v3_activation = ForkActivation::always();
+            p.exact_verification_activation = ForkActivation::always();
+            p.ratio_verification_activation = ForkActivation::always();
+            p.finality_depth = 40;
+        })
+        .build();
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+    let mut extra = ctx.miner_data.extra_data.to_vec();
+    extra.extend_from_slice(format!("/escrow:{}", "11".repeat(32)).as_bytes());
+    ctx.miner_data.extra_data = extra;
+    for i in 0..70 {
+        ctx.build_block_template_row(i..i + 1).validate_and_insert_row().await.assert_valid_utxo_tip();
+    }
+    let vp = ctx.consensus.virtual_processor().clone();
+    let pp = vp.pruning_point_store.read().pruning_point().unwrap();
+    let miner = miner_key(&ctx.miner_data.script_public_key);
+    let vault = || vp.service_vault_claims(&miner).iter().map(|c| c.outpoint).collect::<Vec<_>>();
+    let (sample, tip) = {
+        let sc = vp.selected_chain_store.read();
+        let (tip_idx, _) = sc.get_tip().unwrap();
+        (vp.refold_sample(&*sc, tip_idx, None).expect("a sample above genesis").1, tip_idx)
+    };
+    assert!(tip > 40);
+    let sample_daa = vp.headers_store.get_daa_score(sample).unwrap();
+    let snapshot = ServiceLedgerSnapshot::from_bytes(&vp.service_ledger_snapshot_store.get(sample).unwrap().unwrap()).unwrap();
+    let mut at_sample = ServiceLedger::default();
+    at_sample.restore_snapshot(&snapshot);
+    let held = at_sample.vault_claims(&miner);
+    let full = vault();
+    assert!(held.len() >= 8 && held.iter().all(|c| full.contains(&c.outpoint)));
+
+    let refold = || {
+        vp.load_service_burned();
+        vp.reset_service_ledger_to_pruning_point(pp);
+        vp.advance_service_ledger(&ChainPath::default(), pp);
+    };
+    let persist = |claims: &[keryx_consensus_core::collateral::EscrowClaim], daa: u64| {
+        for c in claims {
+            vp.service_burn_store.set(OutpointKey::new(c.outpoint.transaction_id, c.outpoint.index), daa).unwrap();
+        }
+    };
+    let without = |n: usize| {
+        let gone: Vec<_> = held.iter().rev().take(n).map(|c| c.outpoint).collect();
+        full.iter().copied().filter(|o| !gone.contains(o)).collect::<Vec<_>>()
+    };
+    let newest: Vec<_> = held.iter().rev().copied().collect();
+    let cursor = sample_daa + 6;
+
+    // Burned between the sample and the frontier.
+    persist(&newest[..3], sample_daa + 3);
+    vp.service_strike_store.set(sample_daa + 3, strike_key(&miner, 0), StrikeEntry { count: 1, last_daa: sample_daa + 3 }).unwrap();
+    // At the frontier, without the strike record: the flush of that daa is not complete.
+    persist(&newest[3..5], cursor);
+    refold();
+    assert_eq!(vault(), without(3));
+
+    // The same daa once its strike is recorded.
+    vp.service_strike_store.set(cursor, strike_key(&miner, 1), StrikeEntry { count: 1, last_daa: cursor }).unwrap();
+    refold();
+    assert_eq!(vault(), without(5));
+}
+
 /// A template requested while the ledger is held keeps its wait bound.
 #[tokio::test]
 async fn template_wait_stays_bounded_while_the_ledger_is_held() {

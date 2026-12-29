@@ -2808,6 +2808,14 @@ impl ServiceLedger {
         burned
     }
 
+    /// Drops the vault claims `is_burned` selects by owner and outpoint.
+    pub fn drop_burned_claims(&mut self, is_burned: impl Fn(&Hash, &crate::tx::TransactionOutpoint) -> bool) {
+        for (miner, claims) in self.vault.iter_mut() {
+            claims.retain(|c| !is_burned(miner, &c.outpoint));
+        }
+        self.vault.retain(|_, claims| !claims.is_empty());
+    }
+
     /// The miner's still-locked escrow claims, chain order (newest last).
     pub fn vault_claims(&self, miner: &Hash) -> Vec<EscrowClaim> {
         self.vault.get(miner).map(|claims| claims.iter().copied().collect()).unwrap_or_default()
