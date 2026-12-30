@@ -883,7 +883,8 @@ pub fn seal_request_keyless(
 }
 
 /// [`open_request`] for a keyless request and the key released to this responder; `parts` is the
-/// joined parts of a prompt sent in parts, empty otherwise.
+/// joined parts of a prompt sent in parts, empty otherwise. Whatever was sealed, the committed key
+/// reads a prompt of the announced length.
 pub fn open_request_keyless(
     payload: &AiRequestPayload,
     parts: &[u8],
@@ -894,9 +895,13 @@ pub fn open_request_keyless(
     let envelope = PrivateRequestEnvelope::parse(&payload.prompt)?;
     let keyless = envelope.keyless.as_ref().ok_or(PrivateError::Malformed("the envelope names its recipients"))?;
     let sealed = match &envelope.split {
-        Some(split) if *split != SplitPrompt::of(parts) => return Err(PrivateError::Malformed("the parts do not match the request")),
-        Some(_) => parts,
-        None => &envelope.ciphertext,
+        Some(_) if parts.is_empty() => return Err(PrivateError::Malformed("the parts are missing")),
+        Some(split) => {
+            let mut sealed = parts.to_vec();
+            sealed.resize(split.sealed_len as usize, 0);
+            sealed
+        }
+        None => envelope.ciphertext.clone(),
     };
     release.verify(&keyless.commitment, context)?;
     let root_key = root_key_of(&release.open(&keyless.commitment, escrow_secret)?);
@@ -907,7 +912,7 @@ pub fn open_request_keyless(
     let response_ephemeral = PublicKey::from_slice(&keyless.response_ephemeral).map_err(|_| PrivateError::InvalidKey)?;
     let shared = SharedSecret::new(&response_ephemeral, &sk).secret_bytes();
     let aad = [&payload.header_bytes()[..], &payload.prompt[..envelope.header_len()]].concat();
-    let prompt = aead_decrypt(&hkdf(KDF_SALT_V2, &root_key, &[INFO_PROMPT]), &envelope.nonce, sealed, &aad)?;
+    let prompt = aead_read(&hkdf(KDF_SALT_V2, &root_key, &[INFO_PROMPT]), &envelope.nonce, &sealed, &aad)?;
     let recipient_index = release.escrows().position(|k| *k == responder).ok_or(PrivateError::NotARecipient)?;
     Ok(OpenedRequest { prompt, response_key: ResponseKey { key: response_key_v2(&shared, &root_key, &responder), responder }, recipient_index })
 }
@@ -1073,6 +1078,16 @@ fn aead_decrypt(key: &[u8; 32], nonce: &[u8; PRIVATE_NONCE_LEN], msg: &[u8], aad
         .map_err(|_| PrivateError::Authentication)
 }
 
+/// [`aead_decrypt`], or the bytes under the keystream when the tag does not match.
+fn aead_read(key: &[u8; 32], nonce: &[u8; PRIVATE_NONCE_LEN], msg: &[u8], aad: &[u8]) -> Result<Vec<u8>, PrivateError> {
+    aead_decrypt(key, nonce, msg, aad).or_else(|_| {
+        let len = msg.len().saturating_sub(PRIVATE_TAG_LEN);
+        let mut read = aead_encrypt(key, nonce, &msg[..len], aad)?;
+        read.truncate(len);
+        Ok(read)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,6 +1095,56 @@ mod tests {
     use rand::rngs::StdRng;
 
     const MODEL: [u8; 32] = [0xAB; 32];
+
+    #[test]
+    fn the_released_key_reads_whatever_was_sealed() {
+        let miners: Vec<[u8; 32]> = (1..=3u8).map(|i| [i; 32]).collect();
+        let keys: Vec<[u8; 32]> = miners.iter().map(|s| escrow_pubkey_of(s).unwrap()).collect();
+        let context = ReleaseContext { request_txid: [9; 32], round: 1 };
+        let read = |payload: &AiRequestPayload, parts: &[u8], secret: &PrivateRequestSecret| -> Vec<u8> {
+            let payload = AiRequestPayload::deserialize(&payload.serialize()).unwrap();
+            let release = secret.release_key(&context, &keys).unwrap();
+            let opened: Vec<OpenedRequest> =
+                miners.iter().map(|s| open_request_keyless(&payload, parts, &release, &context, s).unwrap()).collect();
+            assert!(opened.iter().all(|o| o.prompt == opened[0].prompt));
+            for (o, key) in opened.iter().zip(&keys) {
+                let body = seal_response(&o.response_key, &context.request_txid, b"answer");
+                assert_eq!(open_response(secret, &context.request_txid, key, &body).unwrap(), b"answer");
+            }
+            opened[0].prompt.clone()
+        };
+
+        let prompt = vec![b'q'; 1_000];
+        let (good, _, secret) = seal_request_keyless(MODEL, 64, 1_000, 300_000, &prompt, 25, &[5; 36]).unwrap();
+        assert_eq!(read(&good, &[], &secret), prompt);
+        let len = good.prompt.len();
+        // The tag alone, one byte of the text, a cut text, nothing but noise, no text at all.
+        let mut bad = good.clone();
+        bad.prompt[len - 1] ^= 1;
+        assert_eq!(read(&bad, &[], &secret), prompt);
+        bad.prompt[len - PRIVATE_TAG_LEN - 1] ^= 1;
+        assert_eq!(read(&bad, &[], &secret), [&prompt[..999], &[b'q' ^ 1]].concat());
+        bad.prompt.truncate(len - 500);
+        assert_eq!(read(&bad, &[], &secret), prompt[..500]);
+        let sealed_at = len - prompt.len() - PRIVATE_TAG_LEN;
+        bad.prompt[sealed_at..].fill(0xFF);
+        assert_eq!(read(&bad, &[], &secret).len(), 500);
+        bad.prompt.truncate(sealed_at + PRIVATE_TAG_LEN);
+        assert!(read(&bad, &[], &secret).is_empty());
+
+        // Parts that are not cut as announced, too short or too long in all.
+        let prompt = vec![b'q'; MAX_KEYLESS_PROMPT_LEN + 1];
+        let (good, parts, secret) = seal_request_keyless(MODEL, 64, 1_000, 300_000, &prompt, 25, &[5; 36]).unwrap();
+        let sealed = parts.concat();
+        assert_eq!(read(&good, &sealed, &secret), prompt);
+        for parts in [sealed[..10].to_vec(), [&sealed[..], &[7; 5_000]].concat()] {
+            let text = read(&good, &parts, &secret);
+            assert_eq!(text.len(), prompt.len());
+            assert_eq!(text[..10], prompt[..10]);
+        }
+        let release = secret.release_key(&context, &keys).unwrap();
+        assert!(open_request_keyless(&good, &[], &release, &context, &miners[0]).is_err());
+    }
 
     #[test]
     fn a_keyless_request_is_read_by_the_drawn_miners_only() {
