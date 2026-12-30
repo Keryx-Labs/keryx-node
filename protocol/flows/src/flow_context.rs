@@ -110,8 +110,8 @@ struct CountdownActivation {
 }
 
 impl CountdownActivation {
-    fn toccata(toccata_activation: ForkActivation) -> Self {
-        Self { name: "Toccata", activation: toccata_activation }
+    fn ignition(ignition_activation: ForkActivation) -> Self {
+        Self { name: "Ignition", activation: ignition_activation }
     }
 }
 
@@ -530,7 +530,7 @@ impl FlowContext {
                 tick_service,
                 notification_root,
                 user_agent_rules,
-                block_event_logger: Some(BlockEventLogger::new(bps, CountdownActivation::toccata(config.toccata_activation))),
+                block_event_logger: Some(BlockEventLogger::new(bps, CountdownActivation::ignition(config.ignition_activation))),
                 bps,
                 orphan_resolution_range,
                 max_orphans,

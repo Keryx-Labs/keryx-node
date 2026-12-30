@@ -210,6 +210,7 @@ pub struct VirtualStateProcessor {
 
     /// Ignition rules (see `params.ignition_activation`).
     pub(super) ignition_activation: ForkActivation,
+    ignition_logger: ForkLogger,
     /// Key release rules (see `params.key_release_activation`).
     pub(super) key_release_activation: ForkActivation,
     pub(super) service_control_key: Hash,
@@ -505,6 +506,7 @@ impl VirtualStateProcessor {
             h18_activation: params.h18_activation,
             h19_activation: params.h19_activation,
             ignition_activation: params.ignition_activation,
+            ignition_logger: ForkLogger::ignition("virtual state processing rules"),
             key_release_activation: params.key_release_activation,
             service_control_key: params.service_control_key,
             krx_rate_key: params.krx_rate_key,
@@ -1034,6 +1036,9 @@ impl VirtualStateProcessor {
 
         if self.toccata_activation.is_within_range_from_activation(virtual_daa_window.daa_score, 10_000) {
             self.toccata_logger.report_activation();
+        }
+        if self.ignition_activation.is_within_range_from_activation(virtual_daa_window.daa_score, 10_000) {
+            self.ignition_logger.report_activation();
         }
 
         // Compute accepted_id_digests
