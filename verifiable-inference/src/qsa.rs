@@ -308,7 +308,7 @@ mod tests {
             n_products: NP,
         };
         let ctx = ChainCtx {
-            resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 1, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 2, embd_entry: 0,
+            resid_rms_min: crate::chain::RESID_RMS_MIN, resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 1, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 2, embd_entry: 0,
             eps: EPS as f64, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 1, n_recur: 0, seq_heads: 1,
         };
         let iq: Vec<Vec<f32>> = (0..NPOS as u64).map(|t| vals(400 + t, NH * DK)).collect();

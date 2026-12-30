@@ -120,6 +120,11 @@ impl HcTier {
 
     /// A tier whose embedding rows are quantized at `embd_scale`.
     pub fn with_embd_scale(lag: bool, embd_scale: f32) -> Self {
+        Self::with_scales(lag, embd_scale, 0.0)
+    }
+
+    /// [`Self::with_embd_scale`], with `pre_shift` added to the logits of the input mix weights.
+    pub fn with_scales(lag: bool, embd_scale: f32, pre_shift: f32) -> Self {
         let mut weights: Vec<u8> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
         let push = |weights: &mut Vec<u8>, bytes: Vec<u8>| {
@@ -172,7 +177,7 @@ impl HcTier {
         for l in 0..N_LAYERS {
             for (i, (name, k)) in [("attn_norm", D), ("ffn_norm", D), ("hc_attn_base", N_MIX), ("hc_ffn_base", N_MIX)].iter().enumerate() {
                 let v: Vec<f32> = match (*name, *k) {
-                    (_, N_MIX) => (0..N_MIX).map(|j| 0.3 * ((j * 7 + l + i) % 5) as f32 - 0.6).collect(),
+                    (_, N_MIX) => (0..N_MIX).map(|j| 0.3 * ((j * 7 + l + i) % 5) as f32 - 0.6 + if j < N_HC { pre_shift } else { 0.0 }).collect(),
                     _ => (0..*k).map(|j| 1.0 + 0.001 * ((j + 3 * i) % 17) as f32).collect(),
                 };
                 let (off, n) = push(&mut weights, v.iter().flat_map(|a| a.to_le_bytes()).collect());
@@ -229,7 +234,7 @@ impl HcTier {
     }
 
     pub fn chain_ctx(&self) -> ChainCtx {
-        ChainCtx { resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ChainCtx { resid_rms_min: crate::chain::RESID_RMS_MIN, resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: N_LAYERS as u32,
             layer_base: LAYERS as u32,
             embd_entry: EMBD as u32,
@@ -532,6 +537,9 @@ mod tests {
         (0..12u32).map(|i| (i * 37 + 5) % VOCAB as u32).collect()
     }
 
+    /// Brings the RMS of some mixed inputs between 1e-4 and `RESID_RMS_MIN`.
+    const PRE_SHIFT: f32 = -11.0;
+
     fn seeds() -> impl Iterator<Item = Hash> {
         (0..64u32).map(|s| *blake3::hash(&s.to_le_bytes()).as_bytes())
     }
@@ -563,9 +571,9 @@ mod tests {
         assert!(sites.iter().any(|s| s.2) && sites.iter().any(|s| !s.2) && sites.iter().any(|s| s.3 % 2 == 1), "{sites:?}");
     }
 
-    /// Openings of `trace` that pass and that are refused over every seed, at the bound `max`.
-    fn verdicts(tier: &HcTier, trace: &HcTrace, max: f64) -> (usize, usize) {
-        let (tc, cc, rc) = (tier.tier(), ChainCtx { resid_rms_max: max, ..tier.chain_ctx() }, response(trace));
+    /// Openings of `trace` that pass and that are refused over every seed, within the bounds `min` and `max`.
+    fn verdicts(tier: &HcTier, trace: &HcTrace, min: f64, max: f64) -> (usize, usize) {
+        let (tc, cc, rc) = (tier.tier(), ChainCtx { resid_rms_min: min, resid_rms_max: max, ..tier.chain_ctx() }, response(trace));
         let (mut passed, mut refused) = (0, 0);
         let mut count = |ok: Result<(), Fail>| match ok {
             Ok(()) => passed += 1,
@@ -592,8 +600,31 @@ mod tests {
             let v: Vec<f32> = last.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
             let rms = chain::rms(&v);
             assert!((2.0 * chain::RESID_RMS_MAX..32_768.0).contains(&rms), "{rms}");
-            assert!(verdicts(&tier, &trace, chain::RESID_RMS_MAX).1 > 0);
-            assert_eq!(verdicts(&tier, &trace, 32_768.0).1, 0);
+            assert!(verdicts(&tier, &trace, chain::RESID_RMS_MIN, chain::RESID_RMS_MAX).1 > 0);
+            assert_eq!(verdicts(&tier, &trace, chain::RESID_RMS_MIN, 32_768.0).1, 0);
+        }
+    }
+
+    #[test]
+    fn a_small_mixed_input_passes_only_under_the_bound_of_its_tier() {
+        for (lag, pre_shift) in [(false, PRE_SHIFT), (true, -8.0)] {
+            let tier = HcTier::with_scales(lag, 0.02, pre_shift);
+            let trace = tier.trace(&tokens(), 12, Faults::default());
+            assert!(verdicts(&tier, &trace, chain::RESID_RMS_MIN, chain::RESID_RMS_MAX).1 > 0);
+            assert_eq!(verdicts(&tier, &trace, 1e-4, chain::RESID_RMS_MAX).1, 0);
+        }
+    }
+
+    #[test]
+    fn a_forged_small_mixed_input_is_refused_whatever_the_bound() {
+        for faults in [
+            Faults { inflated: 1.001, ..Default::default() },
+            Faults { dropped_ffn: true, ..Default::default() },
+            Faults { post_as_pre: true, ..Default::default() },
+        ] {
+            let tier = HcTier::with_scales(false, 0.02, PRE_SHIFT);
+            let trace = tier.trace(&tokens(), 12, faults);
+            assert!(verdicts(&tier, &trace, 1e-4, chain::RESID_RMS_MAX).1 > 0);
         }
     }
 
@@ -608,7 +639,7 @@ mod tests {
         ] {
             let tier = HcTier::with_embd_scale(false, embd_scale);
             let trace = tier.trace(&tokens(), 12, faults);
-            let (passed, refused) = verdicts(&tier, &trace, 32_768.0);
+            let (passed, refused) = verdicts(&tier, &trace, chain::RESID_RMS_MIN, 32_768.0);
             eprintln!("embedding {embd_scale}, inflated {}, dropped {}: {passed} passed, {refused} refused", faults.inflated, faults.dropped_ffn);
             assert!(refused > 0);
         }
@@ -899,7 +930,7 @@ mod moe_tests {
             n_entries: entries.len() as u64,
             n_products: np,
         };
-        let ctx = ChainCtx { resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 9, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: U as u32, n_attn: 0, n_recur: 0, seq_heads: 0 };
+        let ctx = ChainCtx { resid_rms_min: crate::chain::RESID_RMS_MIN, resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 9, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: U as u32, n_attn: 0, n_recur: 0, seq_heads: 0 };
 
         // FFN half of the layer: streams after attention, their mix, then the routed FFN.
         let r: Vec<f32> = vecf(3, N_HC * D, 2.0);

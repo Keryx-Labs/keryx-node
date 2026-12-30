@@ -50,6 +50,8 @@ pub struct ChainCtx {
     pub recur_out_f16: bool,
     /// An output-role product may feed the split feed-forward of the trimmed last layer.
     pub output_role_feed: bool,
+    /// Lower RMS bound of a whole residual vector past the embedding.
+    pub resid_rms_min: f64,
     /// Upper RMS bound of a residual vector, or of one chunk of it.
     pub resid_rms_max: f64,
 }
@@ -170,7 +172,7 @@ pub fn peak_bounded(x: &[u8], layout: u8, k: u64, slot: u64) -> bool {
 }
 
 /// `v / rms(v)` in f64.
-/// Lower RMS bound of a whole residual vector past the embedding.
+/// Default `ChainCtx::resid_rms_min`.
 pub const RESID_RMS_MIN: f64 = 1e-3;
 /// Default `ChainCtx::resid_rms_max`.
 pub const RESID_RMS_MAX: f64 = 1024.0;
@@ -575,7 +577,7 @@ pub fn verify_chain_point_half(
                 _ => return Err(Fail::Shape),
             };
             let h = whole_leaf(&o.pos_root, &shape, leaf, src, 4 * k)?;
-            if !(RESID_RMS_MIN..=ctx.resid_rms_max).contains(&rms(&h)) {
+            if !(ctx.resid_rms_min..=ctx.resid_rms_max).contains(&rms(&h)) {
                 return Err(Fail::Mismatch);
             }
             let x_one = crate::verify::x_len(k, o.layout) as usize;
@@ -630,7 +632,7 @@ pub fn verify_chain_point_half(
             let r = whole_leaf(&o.pos_root, &shape, resid_leaf(np, n_layers - 1, Resid::Out), src, 4 * n_hc * k)?;
             let ku = k as usize;
             let h: Vec<f32> = (0..ku).map(|j| ((0..n_hc as usize).map(|s| r[s * ku + j] as f64).sum::<f64>() / n_hc as f64) as f32).collect();
-            if !(RESID_RMS_MIN..=ctx.resid_rms_max).contains(&rms(&h)) {
+            if !(ctx.resid_rms_min..=ctx.resid_rms_max).contains(&rms(&h)) {
                 return Err(Fail::Mismatch);
             }
             let (b0, n) = norm_fragment(link_block(seed, i, &p.x, o.layout, k).ok_or(Fail::Shape)?, k);
@@ -648,7 +650,7 @@ pub fn verify_chain_point_half(
             let mix = hc_mix_at(tier, &o.pos_root, &shape, &hc, fn_rank, mixes, si, (base, bi))?;
             let ku = k as usize;
             let h: Vec<f32> = (0..ku).map(|j| (0..nh as usize).map(|s| mix.pre[s] * r[s * ku + j] as f64).sum::<f64>() as f32).collect();
-            if !(RESID_RMS_MIN..=ctx.resid_rms_max).contains(&rms(&h)) {
+            if !(ctx.resid_rms_min..=ctx.resid_rms_max).contains(&rms(&h)) {
                 return Err(Fail::Mismatch);
             }
             let (b0, n) = norm_fragment(link_block(seed, i, &p.x, o.layout, k).ok_or(Fail::Shape)?, k);
@@ -793,7 +795,7 @@ pub fn verify_chain_point_half(
                 }
                 _ => unreachable!(),
             };
-            if leaf.is_some() && !(RESID_RMS_MIN..=ctx.resid_rms_max).contains(&rms(&x)) {
+            if leaf.is_some() && !(ctx.resid_rms_min..=ctx.resid_rms_max).contains(&rms(&x)) {
                 return Err(Fail::Mismatch);
             }
             let w = match link {
@@ -922,7 +924,7 @@ fn mix_state(tier: &TierCtx, ctx: &ChainCtx, lp: &manifest::LoopLinks, pos_root:
         (MixSrc::Attn(s), MixState::Leaf(b)) if s < ctx.n_layers => whole_leaf(pos_root, shape, resid_leaf(np, s as u64, Resid::Attn), b, 4 * k)?.iter().map(|&x| x as f64).collect(),
         _ => return Err(Fail::Shape),
     };
-    if !(RESID_RMS_MIN..=ctx.resid_rms_max).contains(&libm::sqrt(v.iter().map(|x| x * x).sum::<f64>() / k as f64)) {
+    if !(ctx.resid_rms_min..=ctx.resid_rms_max).contains(&libm::sqrt(v.iter().map(|x| x * x).sum::<f64>() / k as f64)) {
         return Err(Fail::Mismatch);
     }
     Ok(v)
@@ -2081,6 +2083,7 @@ mod tests {
             n_moe_out: 0,
             recur_out_f16: false,
             output_role_feed,
+            resid_rms_min: RESID_RMS_MIN,
             resid_rms_max: RESID_RMS_MAX,
         };
         for (trim, rule) in [(false, false), (false, true), (true, false), (true, true)] {

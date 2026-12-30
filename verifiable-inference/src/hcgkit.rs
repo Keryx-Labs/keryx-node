@@ -219,7 +219,7 @@ impl HcgTier {
 
     pub fn chain_ctx(&self) -> ChainCtx {
         ChainCtx {
-            resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false,
+            resid_rms_min: crate::chain::RESID_RMS_MIN, resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false,
             recur_out_f16: false,
             n_sel: 0,
             n_comp: 0,
