@@ -1065,6 +1065,68 @@ async fn a_template_drops_a_request_the_price_outran() {
     tc.shutdown(handles);
 }
 
+/// Across the Ignition gate a request priced by one rule is refused under the other, by the mempool
+/// and by the templates, and the whole price reaches the reward vault after it.
+#[tokio::test]
+async fn the_ignition_gate_switches_the_request_price() {
+    use keryx_consensus_core::api::args::TransactionValidationArgs;
+    use keryx_consensus_core::config::params::{GEMMA_4_26B_A4B_SMALL_MODEL_ID, KRX_RATE_INITIAL, inference_price_h19, inference_price_ignition};
+    use keryx_consensus_core::subnets::SUBNETWORK_ID_AI_REQUEST;
+    use keryx_consensus_core::tx::{MutableTransaction, TransactionInput, TransactionOutput};
+
+    const GATE: u64 = 10;
+    let mut params = h19_params_at(0);
+    params.ignition_activation = ForkActivation::new(GATE);
+    let config = ConfigBuilder::new(params).skip_proof_of_work().build();
+    let tc = TestConsensus::new(&config);
+    let handles = tc.init();
+    let spk = ScriptPublicKey::new(0, ScriptVec::from_slice(&[0x51]));
+    let miner = MinerData::new(spk.clone(), keryx_inference::gen_opoi_extra_data(0));
+    let prompt = [b'p'; 1_000];
+    let keys = [keryx_inference::escrow_pubkey_of(&[7; 32]).unwrap()];
+    let model = &GEMMA_4_26B_A4B_SMALL_MODEL_ID;
+    let old = inference_price_h19(model, prompt.len(), 1_000, 256, KRX_RATE_INITIAL).unwrap();
+    let new = inference_price_ignition(model, prompt.len(), 1_000, 256, KRX_RATE_INITIAL).unwrap();
+    assert_eq!(new.0, old.0 + old.1);
+
+    let mut tip = config.genesis.hash;
+    let mut requests = Vec::new();
+    let mut seen = [0; 2];
+    for n in 1..=14u64 {
+        let block = tc.build_utxo_valid_block_with_parents(n.into(), vec![tip], miner.clone(), vec![]);
+        tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap();
+        tip = n.into();
+        if n == 6 {
+            let (outpoint, entry) = tc.get_virtual_utxos(None, 1_000, false).into_iter().find(|(_, e)| e.script_public_key == spk).unwrap();
+            for (reward, fee) in [old, new] {
+                let payload = keryx_inference::seal_request_h19(*model, 256, reward, fee, &prompt, 1_000, &keys).unwrap().0;
+                let vault = ScriptPublicKey::new(0, ScriptVec::from_slice(&keryx_inference::INFERENCE_VAULT_SCRIPT[..]));
+                let outputs = vec![TransactionOutput::new(entry.amount - reward - fee, spk.clone()), TransactionOutput::new(reward, vault)];
+                let input = TransactionInput::new(outpoint, vec![], 0, 0);
+                requests.push(Transaction::new(TX_VERSION, vec![input], outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.serialize()));
+            }
+        }
+        let active = tc.get_virtual_daa_score() >= GATE;
+        for (i, tx) in requests.iter_mut().enumerate() {
+            let expected = active == (i == 1);
+            let mut mtx = MutableTransaction::from_tx(tx.clone());
+            let admitted = tc.validate_mempool_transaction(&mut mtx, &TransactionValidationArgs::new(None));
+            assert_eq!(admitted.is_ok(), expected, "block {n}, request {i}: {admitted:?}");
+            if expected {
+                *tx = mtx.tx.as_ref().clone();
+            }
+            let selector = RejectAwareSelector { txs: Some(vec![tx.clone()]), rejected: 0 };
+            let block = tc.build_block_template(miner.clone(), Box::new(selector), TemplateBuildMode::Infallible).unwrap().block;
+            assert_eq!(block.transactions.iter().any(|t| t.id() == tx.id()), expected, "block {n}, request {i}");
+        }
+        if !requests.is_empty() {
+            seen[active as usize] += 1;
+        }
+    }
+    assert!(seen.iter().all(|blocks| *blocks > 1), "{seen:?}");
+    tc.shutdown(handles);
+}
+
 /// From H19 an underpaid request is neither valid in a chain block nor accepted from a merged one.
 #[tokio::test]
 async fn an_underpaid_request_is_not_accepted_from_a_merged_block() {

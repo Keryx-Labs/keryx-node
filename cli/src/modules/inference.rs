@@ -5,11 +5,12 @@ use keryx_consensus_core::collateral::{
 use keryx_consensus_core::config::params::{
     CERNO_27B_MODEL_ID, GEMMA_4_26B_A4B_SMALL_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
     GLM_5_3_FLASH_MODEL_ID, INFERENCE_PRICE_MIN_TOKENS_H19, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
-    inference_price_h19, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
+    inference_price_h19, inference_price_ignition, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
     QWEN3_5_9B_ABLITERATED_MODEL_ID, QWEN3_6_27B_MODEL_ID, QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
     max_split_prompt_len_h19, safe_prompt_len, service_tiers,
 };
 use keryx_consensus_core::constants::{SOMPI_PER_KASPA, TX_VERSION};
+use keryx_consensus_core::mass::{ContextualMasses, Mass, MassCalculator as ConsensusMassCalculator};
 use keryx_consensus_core::sign::{Signed, sign_with_multiple_v2};
 use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART, SUBNETWORK_ID_AI_RESPONSE};
 use keryx_consensus_core::tx::{
@@ -25,6 +26,7 @@ use keryx_verifiable_inference::decision::{
     ANSWER_MAGIC, CERNO_REPEAT_CHARS, DecisionAnswer, DecisionOption, DecisionRequest, MAX_OPTIONS, QuestionType, probabilities,
 };
 use keryx_wallet_core::account::{BIP32_ACCOUNT_KIND, KEYPAIR_ACCOUNT_KIND};
+use keryx_wallet_core::tx::mass::MassCalculator;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use workflow_core::task::sleep;
@@ -216,6 +218,7 @@ impl Inference {
     ) -> Result<()> {
         let params = Params::from(ctx.wallet().network_id()?);
         let h19 = params.h19_activation.is_active(daa);
+        let ignition = params.ignition_activation.is_active(daa);
         let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
         let estimate = match decision {
             Some(request) => decision_token_estimate(request, model_id == CERNO_27B_MODEL_ID),
@@ -232,7 +235,8 @@ impl Inference {
             if !rate.active {
                 return Err(Error::custom("the node has no KRX rate yet: try again in a moment"));
             }
-            inference_price_h19(&model_id, plain.len(), prompt_tokens, max_tokens, rate.rate)
+            let price_of = if ignition { inference_price_ignition } else { inference_price_h19 };
+            price_of(&model_id, plain.len(), prompt_tokens, max_tokens, rate.rate)
         } else {
             None
         };
@@ -306,7 +310,6 @@ impl Inference {
         }
         .map_err(|e| Error::custom(e.to_string()))?;
 
-        let change = total - reward - fee;
         let change_address = account.change_address()?;
         let mut addresses: Vec<Address> = selected.iter().filter_map(|u| u.address.clone()).collect();
         addresses.sort();
@@ -316,19 +319,33 @@ impl Inference {
 
         let inputs: Vec<TransactionInput> =
             selected.iter().map(|u| TransactionInput::new(TransactionOutpoint::from(&u.outpoint), vec![], 0, 1)).collect();
-        let outputs = vec![
-            TransactionOutput::new(change, pay_to_address_script(&change_address)),
-            TransactionOutput::new(reward, ScriptPublicKey::new(0, INFERENCE_VAULT_SCRIPT.to_vec().into())),
-        ];
         let entries: Vec<UtxoEntry> =
             selected.iter().map(|u| UtxoEntry::new(u.amount, u.script_public_key.clone(), u.block_daa_score, u.is_coinbase, u.covenant_id)).collect();
-        let tx = Transaction::new_non_finalized(TX_VERSION, inputs, outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload);
-
-        let mut tx = match sign_with_multiple_v2(MutableTransaction::with_entries(tx, entries), &keys) {
-            Signed::Fully(mtx) => mtx.tx,
-            Signed::Partially(_) => return Err(Error::custom("could not sign every input with the account keys")),
+        let signed = |fee: u64| -> Result<Transaction> {
+            let change = total.checked_sub(reward + fee).filter(|c| *c > 0).ok_or_else(|| Error::custom("insufficient mature funds for the network fee"))?;
+            let outputs = vec![
+                TransactionOutput::new(change, pay_to_address_script(&change_address)),
+                TransactionOutput::new(reward, ScriptPublicKey::new(0, INFERENCE_VAULT_SCRIPT.to_vec().into())),
+            ];
+            let tx = Transaction::new_non_finalized(TX_VERSION, inputs.clone(), outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.clone());
+            let mut tx = match sign_with_multiple_v2(MutableTransaction::with_entries(tx, entries.clone()), &keys) {
+                Signed::Fully(mtx) => mtx.tx,
+                Signed::Partially(_) => return Err(Error::custom("could not sign every input with the account keys")),
+            };
+            tx.finalize();
+            Ok(tx)
         };
-        tx.finalize();
+        let mut tx = signed(fee)?;
+        let mut fee = fee;
+        if ignition {
+            // The flat fee may not cover the size of the sealed prompt.
+            let masses = ConsensusMassCalculator::new_with_consensus_params(&params).calc_non_contextual_masses(&tx);
+            let network_fee = MassCalculator::new_at(&params, Some(daa)).calc_minimum_relay_fee(&Mass::new(masses, ContextualMasses::new(0)));
+            if network_fee > fee {
+                fee = network_fee;
+                tx = signed(fee)?;
+            }
+        }
         let request_id = tx.id();
 
         let rpc = ctx.wallet().rpc_api();

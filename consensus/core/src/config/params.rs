@@ -560,9 +560,25 @@ fn priced_prompt_tokens_h19(tier: u8, sealed_len: usize, prompt_tokens: u32) -> 
 /// `(inference_reward, priority_fee)`, in sompi, a request to `model_id` must pay at `rate`: its
 /// prompt takes `sealed_len` bytes, it announces `prompt_tokens` (0 = none) and asks for `max_tokens`.
 pub fn inference_price_h19(model_id: &[u8; 32], sealed_len: usize, prompt_tokens: u32, max_tokens: u32, rate: u64) -> Option<(u64, u64)> {
+    let (per_kilotoken, units) = inference_units_h19(model_id, sealed_len, prompt_tokens, max_tokens)?;
+    Some(crate::krx_rate::price_at_rate(per_kilotoken, units, rate))
+}
+
+/// Minimum `priority_fee` from `ignition_activation`, in sompi: the flat minimum transaction fee.
+pub const INFERENCE_FEE_MIN_IGNITION: u64 = 300_000;
+
+/// [`inference_price_h19`] from `ignition_activation`: the whole price is the `inference_reward`,
+/// the `priority_fee` is the flat network fee.
+pub fn inference_price_ignition(model_id: &[u8; 32], sealed_len: usize, prompt_tokens: u32, max_tokens: u32, rate: u64) -> Option<(u64, u64)> {
+    let (per_kilotoken, units) = inference_units_h19(model_id, sealed_len, prompt_tokens, max_tokens)?;
+    Some((crate::krx_rate::full_price_at_rate(per_kilotoken, units, rate), INFERENCE_FEE_MIN_IGNITION))
+}
+
+/// Price per 1 000 tokens of `model_id` and the prompt tokens a request to it pays for.
+fn inference_units_h19(model_id: &[u8; 32], sealed_len: usize, prompt_tokens: u32, max_tokens: u32) -> Option<(u64, u64)> {
     let tier = INFERENCE_PRICES_H19.iter().position(|(id, _)| id == model_id)?;
     let units = priced_prompt_tokens_h19(tier as u8, sealed_len, prompt_tokens) + max_tokens as u64 * INFERENCE_ANSWER_PRICE_FACTOR_H19;
-    Some(crate::krx_rate::price_at_rate(INFERENCE_PRICES_H19[tier].1, units, rate))
+    Some((INFERENCE_PRICES_H19[tier].1, units))
 }
 
 // --- Proof-of-Model possession (post-PoW). See POM_CONSENSUS_SPEC.md. ---
@@ -3474,7 +3490,8 @@ pub struct Params {
     pub h18_activation: ForkActivation,
     /// H19 rules. On mainnet and testnet `toccata_activation` carries the same score.
     pub h19_activation: ForkActivation,
-    /// Ignition: tier reserve under `TIER_RESERVE_RULE_IGNITION`.
+    /// Ignition: tier reserve under `TIER_RESERVE_RULE_IGNITION`, requests priced by
+    /// `inference_price_ignition`.
     pub ignition_activation: ForkActivation,
     /// Key of the address that pays for control requests.
     pub service_control_key: keryx_hashes::Hash,
@@ -4983,6 +5000,19 @@ mod pad_table_tests {
         assert_eq!((units(0, 0), units(1_000, 0), units(50_000, 0)), (1_000, 10_000, 65_536));
         // At the rate of 2026-12-19: 4.21 KRX for a 62 500-token prompt on the top tier.
         assert_eq!(inference_price_h19(&DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 0, 62_500, 256, KRX_RATE_INITIAL), Some((379_160_526, 42_128_948)));
+    }
+
+    #[test]
+    fn ignition_pays_the_whole_price_to_the_responder() {
+        for (model, _) in INFERENCE_PRICES_H19 {
+            for (sealed, tokens, answer) in [(0, 0, 0), (0, 1_001, 256), (23_606, 62_500, 4_096), (250_000, 62_500, 0)] {
+                for rate in [crate::krx_rate::MIN_RATE, KRX_RATE_INITIAL, crate::krx_rate::MAX_RATE] {
+                    let (reward, fee) = inference_price_h19(model, sealed, tokens, answer, rate).unwrap();
+                    assert_eq!(inference_price_ignition(model, sealed, tokens, answer, rate), Some((reward + fee, 300_000)));
+                }
+            }
+        }
+        assert_eq!(inference_price_ignition(&QWEN3_8_27B_MODEL_ID, 0, 1_000, 0, KRX_RATE_INITIAL), None);
     }
 
     #[test]

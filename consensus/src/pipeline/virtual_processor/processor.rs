@@ -207,6 +207,9 @@ pub struct VirtualStateProcessor {
     pub(super) h18_activation: ForkActivation,
     /// H19 rules (see `params.h19_activation`).
     pub(super) h19_activation: ForkActivation,
+
+    /// Ignition rules (see `params.ignition_activation`).
+    pub(super) ignition_activation: ForkActivation,
     pub(super) service_control_key: Hash,
     pub(super) krx_rate_key: Hash,
     /// Verifiable-inference activation (see `params.verifiable_inference_activation`).
@@ -499,6 +502,7 @@ impl VirtualStateProcessor {
             private_inference_activation: params.private_inference_activation,
             h18_activation: params.h18_activation,
             h19_activation: params.h19_activation,
+            ignition_activation: params.ignition_activation,
             service_control_key: params.service_control_key,
             krx_rate_key: params.krx_rate_key,
             verifiable_inference_activation: params.verifiable_inference_activation,
