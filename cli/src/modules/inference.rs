@@ -10,7 +10,6 @@ use keryx_consensus_core::config::params::{
     max_split_prompt_len_h19, safe_prompt_len, service_tiers,
 };
 use keryx_consensus_core::constants::{SOMPI_PER_KASPA, TX_VERSION};
-use keryx_consensus_core::mass::{ContextualMasses, Mass, MassCalculator as ConsensusMassCalculator};
 use keryx_consensus_core::sign::{Signed, sign_with_multiple_v2};
 use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART, SUBNETWORK_ID_AI_RESPONSE};
 use keryx_consensus_core::tx::{
@@ -27,7 +26,6 @@ use keryx_verifiable_inference::decision::{
     ANSWER_MAGIC, CERNO_REPEAT_CHARS, DecisionAnswer, DecisionOption, DecisionRequest, MAX_OPTIONS, QuestionType, probabilities,
 };
 use keryx_wallet_core::account::{BIP32_ACCOUNT_KIND, KEYPAIR_ACCOUNT_KIND};
-use keryx_wallet_core::tx::mass::MassCalculator;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use workflow_core::task::sleep;
@@ -343,17 +341,7 @@ impl Inference {
             tx.finalize();
             Ok(tx)
         };
-        let mut tx = signed(fee)?;
-        let mut fee = fee;
-        if ignition {
-            // The flat fee may not cover the size of the sealed prompt.
-            let masses = ConsensusMassCalculator::new_with_consensus_params(&params).calc_non_contextual_masses(&tx);
-            let network_fee = MassCalculator::new_at(&params, Some(daa)).calc_minimum_relay_fee(&Mass::new(masses, ContextualMasses::new(0)));
-            if network_fee > fee {
-                fee = network_fee;
-                tx = signed(fee)?;
-            }
-        }
+        let tx = signed(fee)?;
         let request_id = tx.id();
 
         let rpc = ctx.wallet().rpc_api();
