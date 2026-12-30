@@ -38,6 +38,8 @@ pub(crate) struct ConsensusMock {
     drawn_requests: RwLock<std::collections::HashSet<[u8; 32]>>,
     /// Parts each request held by the ledger still misses.
     missing_parts: RwLock<HashMap<[u8; 32], Vec<u8>>>,
+    /// Key release each keyless request awaits, without escrow keys while it is not drawn.
+    awaited_keys: RwLock<HashMap<[u8; 32], keryx_consensus_core::collateral::AwaitedKey>>,
     opening_deadlines: RwLock<HashMap<[u8; 32], u64>>,
     private_recipients: RwLock<HashMap<[u8; 32], Vec<[u8; 32]>>>,
     response_rule: RwLock<bool>,
@@ -60,6 +62,7 @@ impl ConsensusMock {
             awaited_responses: RwLock::new(HashMap::default()),
             drawn_requests: RwLock::new(std::collections::HashSet::default()),
             missing_parts: RwLock::new(HashMap::default()),
+            awaited_keys: RwLock::new(HashMap::default()),
             opening_deadlines: RwLock::new(HashMap::default()),
             private_recipients: RwLock::new(HashMap::default()),
             response_rule: RwLock::new(false),
@@ -88,6 +91,12 @@ impl ConsensusMock {
 
     pub(crate) fn set_missing_parts(&self, request_hash: [u8; 32], indexes: Vec<u8>) {
         self.missing_parts.write().insert(request_hash, indexes);
+    }
+
+    pub(crate) fn await_key(&self, request_hash: [u8; 32], round: u8, escrows: &[[u8; 32]]) {
+        let escrows = escrows.iter().copied().map(Hash::from_bytes).collect();
+        let key = keryx_consensus_core::collateral::AwaitedKey { round, escrows, deadline_daa: 700 };
+        self.awaited_keys.write().insert(request_hash, key);
     }
 
     pub(crate) fn set_response_rule(&self, active: bool) {
@@ -201,6 +210,21 @@ impl ConsensusApi for ConsensusMock {
 
     fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, _part_hash: &[u8; 32]) -> Option<bool> {
         self.missing_parts.read().get(request_hash).map(|missing| missing.contains(&index))
+    }
+
+    fn key_release_use(&self, payload: &[u8]) -> Option<keryx_consensus_core::collateral::KeyReleaseUse> {
+        use keryx_consensus_core::collateral::KeyReleaseUse;
+        let (context, escrows) = keryx_inference::AiKeyRelease::peek(payload)?;
+        let keys = self.awaited_keys.read();
+        let key = keys.get(&context.request_txid).filter(|key| key.round == context.round)?;
+        if key.escrows.is_empty() {
+            return Some(KeyReleaseUse::Early);
+        }
+        key.escrows.iter().map(|e| e.as_bytes()).eq(escrows).then_some(KeyReleaseUse::Awaited)
+    }
+
+    fn get_awaited_key(&self, request_hash: &[u8; 32]) -> Option<keryx_consensus_core::collateral::AwaitedKey> {
+        self.awaited_keys.read().get(request_hash).filter(|key| !key.escrows.is_empty()).cloned()
     }
 
     fn ai_request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {

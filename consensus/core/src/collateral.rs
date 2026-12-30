@@ -1426,6 +1426,10 @@ impl RequestKey {
         escrows.dedup();
         escrows
     }
+
+    fn awaits(&self, escrow: &Hash) -> bool {
+        self.awaited.iter().any(|(_, miners)| miners.iter().any(|(_, e)| e == escrow))
+    }
 }
 
 /// The escrow keys of `pool` a key is released to: those that produced most, the same number for
@@ -2115,7 +2119,10 @@ impl ServiceLedger {
                         let stage_ok = rules.as_ref().is_none_or(|r| r.chain.is_none() || (ev.stage == keryx_verifiable_inference::chain::STAGE_CHAIN && ev.tokens));
                         if !stage_ok || !trace_shape_ok(req, &shape, rules.as_ref(), lineup_from(self.lineup_gates, req.accepted_daa)) {
                             misshaped.push((ev.request_hash, ev.responder));
-                        } else if (tr.context || tr.window_v3) && req.audit.is_none() {
+                        } else if (tr.context || tr.window_v3)
+                            && req.audit.is_none()
+                            && req.key.as_ref().is_none_or(|key| key.awaits(&ev.responder))
+                        {
                             self.early_shapes.insert((ev.request_hash, ev.responder), shape);
                         }
                     }
@@ -2177,6 +2184,9 @@ impl ServiceLedger {
                 let req_max_tokens = req.max_tokens;
                 req_accepted = req.accepted_daa;
                 let Some(audit) = req.audit.as_mut() else {
+                    if req.key.as_ref().is_some_and(|key| !key.awaits(r)) {
+                        continue;
+                    }
                     if !req.early_responders.contains(r) {
                         req.early_responders.push(*r);
                     }
@@ -3442,8 +3452,13 @@ impl ServiceLedger {
             }
         }
         for (_, other) in self.pending.iter().filter(|(h, _)| *h != rh) {
-            let Some(audit) = other.audit.as_ref() else { continue };
             let work = other.reference_work(self.lineup_at(other.accepted_daa));
+            if let Some((_, miners)) = other.key.as_ref().and_then(|key| key.awaited.as_ref()) {
+                for keys in miners.chunk_by(|a, b| a.0 == b.0) {
+                    load.entry(keys[0].0).or_default().1 += OPEN_AUDIT_WORK_PASSES * work;
+                }
+            }
+            let Some(audit) = other.audit.as_ref() else { continue };
             for id in audit.cohort.iter().filter(|id| !audit.responded.contains(id)) {
                 load.entry(*id).or_default().1 += OPEN_AUDIT_WORK_PASSES * work;
             }
@@ -3534,6 +3549,7 @@ impl ServiceLedger {
     fn trace_response_known(&self, ev: &TraceResponseEvent) -> bool {
         self.pending.get(&ev.request_hash).is_some_and(|r| {
             (r.recipients.is_empty() || r.recipients.contains(&ev.responder))
+                && (r.audit.is_some() || r.key.as_ref().is_none_or(|key| key.awaits(&ev.responder)))
                 && (r.service_draw.is_none() || r.audit.as_ref().is_none_or(|a| a.delegations.iter().any(|(e, _)| *e == ev.responder)))
         })
     }
@@ -9040,6 +9056,40 @@ mod tests {
                 assert_eq!(net.ledger.pending, other.ledger.pending);
             }
             assert_eq!((net.ledger.pending_len(), awaited, armed), (0, 3, 3));
+        }
+
+        #[test]
+        fn an_awaited_key_keeps_the_audit_room_of_its_miners() {
+            let taken = |keyless: bool| {
+                let mut net = draw_net(3);
+                (net.tier, net.prompt_len) = (5, Some(60_000));
+                let requests: Vec<([u8; 32], u32)> = (1..=60u8).map(|i| ([i; 32], 4_096)).collect();
+                if keyless {
+                    net.key_requests = requests.iter().map(|(rh, _)| (*rh, [7; 66])).collect();
+                }
+                net.fold(100, chain(1), &requests, &[]);
+                (101..=100 + SERVICE_DRAW_DELAY_DAA + 5).for_each(|daa| { net.fold(daa, chain(2), &[], &[]); });
+                requests.iter().filter(|(rh, _)| if keyless { net.ledger.awaited_key(rh).is_some() } else { !cohort(&net, rh).is_empty() }).count()
+            };
+            let armed = taken(false);
+            assert!(armed > 0 && armed < 60, "{armed}");
+            assert_eq!(taken(true), armed);
+        }
+
+        #[test]
+        fn only_the_miners_awaited_may_answer_before_the_key_is_taken() {
+            let mut net = keyless_net(10);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            let strangers: Vec<Answer> = (50..=250).map(|i| (RH, id(i), Some((10, 200)))).collect();
+            net.fold(101, chain(2), &[], &strangers);
+            (102..=111).for_each(|daa| { net.fold(daa, chain(2), &[], &[]); });
+            let drawn = net.ledger.awaited_key(&RH).unwrap().escrows;
+            net.fold(112, chain(2), &[], &strangers);
+            assert!(net.ledger.pending[&RH].early_responders.is_empty() && net.ledger.trace_audits.is_empty());
+
+            net.key_releases = vec![release(&net, true)];
+            net.fold(113, chain(2), &[], &[(RH, drawn[0], Some((10, 200)))]);
+            assert_eq!(net.ledger.pending[&RH].audit.as_ref().unwrap().responded, vec![drawn[0]], "one block carries the key and the answer");
         }
 
         #[test]

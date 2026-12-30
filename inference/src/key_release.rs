@@ -80,10 +80,11 @@ fn lift(key: &[u8; 32]) -> Result<PublicKey, PrivateError> {
     Ok(PublicKey::from_x_only_public_key(x, Parity::Even))
 }
 
-/// `R0`: the first valid x coordinate among the counter hashes of its domain.
+/// `R0`: the first valid x coordinate among the counter hashes of its domain, with the odd y no
+/// escrow key is lifted to.
 fn base_point() -> &'static PublicKey {
     static BASE: OnceLock<PublicKey> = OnceLock::new();
-    BASE.get_or_init(|| (0u32..).find_map(|i| lift(&digest(DOMAIN_BASE, &[&i.to_le_bytes()])).ok()).unwrap())
+    BASE.get_or_init(|| (0u32..).find_map(|i| lift(&digest(DOMAIN_BASE, &[&i.to_le_bytes()])).ok()).unwrap().negate(SECP256K1))
 }
 
 /// `nonce + challenge * secret`.
@@ -226,6 +227,13 @@ impl KeyRelease {
         out
     }
 
+    /// The escrow keys of a serialized release, its length checked and nothing else.
+    pub fn peek_escrows(bytes: &[u8]) -> Option<impl Iterator<Item = [u8; 32]> + '_> {
+        let n = *bytes.first()? as usize;
+        (n > 0 && n <= MAX_PRIVATE_RECIPIENTS && bytes.len() == 1 + n * RELEASED_KEY_LEN + KEY_PROOF_LEN)
+            .then(|| bytes[1..1 + n * RELEASED_KEY_LEN].chunks_exact(RELEASED_KEY_LEN).map(|entry| entry[..32].try_into().unwrap()))
+    }
+
     /// Strict parse: exact length, valid points, keys strictly ascending.
     pub fn parse(bytes: &[u8]) -> Result<Self, PrivateError> {
         let n = *bytes.first().ok_or(PrivateError::Malformed("empty key release"))? as usize;
@@ -323,6 +331,32 @@ mod tests {
             bad.proof[at] ^= 1;
             assert!(bad.verify(&commitment, &CONTEXT).is_err());
         }
+    }
+
+    #[test]
+    fn every_valid_escrow_key_takes_a_release() {
+        let (key, e, commitment, _) = setup(1);
+        let base = base_point().x_only_public_key().0.serialize();
+        for escrows in [vec![base], vec![base, escrow(1), escrow(2)]] {
+            let release = KeyRelease::seal(&key, &e, &CONTEXT, &escrows).unwrap();
+            release.verify(&commitment, &CONTEXT).unwrap();
+        }
+        let release = KeyRelease::seal(&key, &e, &CONTEXT, &[base, escrow(1)]).unwrap();
+        assert_eq!(release.open(&commitment, &secret(1).secret_bytes()).unwrap(), key);
+    }
+
+    #[test]
+    fn peeking_agrees_with_parsing() {
+        let (_, _, _, release) = setup(3);
+        let bytes = release.serialize();
+        assert!(KeyRelease::peek_escrows(&bytes).unwrap().eq(release.escrows().copied()));
+        assert!(KeyRelease::peek_escrows(&bytes[..bytes.len() - 1]).is_none());
+        for n in [0u8, 2, 129] {
+            let mut bad = bytes.clone();
+            bad[0] = n;
+            assert!(KeyRelease::peek_escrows(&bad).is_none() && KeyRelease::parse(&bad).is_err());
+        }
+        assert!(KeyRelease::peek_escrows(&[]).is_none());
     }
 
     #[test]

@@ -1155,13 +1155,17 @@ async fn the_key_of_a_request_is_released_to_the_drawn_miners() {
     };
     let everyone: Vec<[u8; 32]> = (1..=MINERS).map(|i| keryx_inference::escrow_pubkey_of(&[i; 32]).unwrap()).collect();
     let (_, _, stranger) = seal_request_keyless(model, 256, reward, fee, &prompt, 1_000, &private_cohort_seed(&outpoint)).unwrap();
-    for (bad, why) in [
-        (release_tx(&stranger, 1, &escrows).0, "another key"),
-        (release_tx(&secret, 1, &everyone).0, "the whole cohort"),
-        (release_tx(&secret, 1, &escrows[..2]).0, "one drawn miner left out"),
-        (release_tx(&secret, 2, &escrows).0, "another round"),
+    for (bad, usage, why) in [
+        (release_tx(&stranger, 1, &escrows).0, Some(KeyReleaseUse::Awaited), "another key"),
+        (release_tx(&secret, 1, &everyone).0, None, "the whole cohort"),
+        (release_tx(&secret, 1, &escrows[..2]).0, None, "one drawn miner left out"),
+        (release_tx(&secret, 2, &escrows).0, None, "another round"),
     ] {
-        assert_eq!(tc.key_release_use(&bad.payload), None, "{why}");
+        assert_eq!(tc.key_release_use(&bad.payload), usage, "{why}");
+        if usage.is_some() {
+            let mut mtx = MutableTransaction::from_tx(bad.clone());
+            assert!(tc.validate_mempool_transaction(&mut mtx, &TransactionValidationArgs::new(None)).is_err(), "{why}");
+        }
         mine(vec![bad]).await;
         assert_eq!(tc.get_awaited_key(&request_hash).as_ref(), Some(&awaited), "{why}");
     }

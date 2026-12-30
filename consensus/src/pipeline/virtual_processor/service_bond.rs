@@ -25,7 +25,7 @@ use keryx_consensus_core::blockhash::BlockHashExtensions;
 use keryx_core::{error, info, warn};
 use keryx_hashes::Hash;
 use keryx_inference::private::PRIVATE_TAG_LEN;
-use keryx_inference::key_release::KeyCommitment;
+use keryx_inference::key_release::{KeyCommitment, ReleaseContext};
 use keryx_inference::{AiKeyRelease, AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, PrivateResponseEnvelope, part_hash};
 use keryx_txscript::{pay_to_address_script, script_class::ScriptClass};
 
@@ -673,24 +673,23 @@ impl VirtualStateProcessor {
         self.service_ledger.lock().ledger.prompt_part_awaited(request_hash, index, part_hash)
     }
 
-    /// What the key release `payload` is worth to the ledger.
+    /// What the key release `payload` is worth to the ledger, its proof aside.
     pub(crate) fn key_release_use(&self, payload: &[u8]) -> Option<KeyReleaseUse> {
-        let release = AiKeyRelease::deserialize(payload)?;
-        let event = release_event(&release, Hash::default());
-        let (commitment, usage) = {
-            let sync = self.service_ledger.lock();
-            let ledger = &sync.ledger;
-            let commitment = ledger.key_commitment(&event.request_hash)?;
-            let usage = if ledger.key_release_awaited(&event.request_hash, event.round, &event.escrows)? {
-                KeyReleaseUse::Awaited
-            } else if ledger.next_key_round(&event.request_hash) == Some(event.round) {
-                KeyReleaseUse::Early
-            } else {
-                return None;
-            };
-            (commitment, usage)
-        };
-        release_valid(&commitment, &release).then_some(usage)
+        let (context, escrows) = AiKeyRelease::peek(payload)?;
+        let escrows: Vec<Hash> = escrows.into_iter().map(Hash::from_bytes).collect();
+        let sync = self.service_ledger.lock();
+        if sync.ledger.key_release_awaited(&context.request_txid, context.round, &escrows)? {
+            Some(KeyReleaseUse::Awaited)
+        } else {
+            (sync.ledger.next_key_round(&context.request_txid) == Some(context.round)).then_some(KeyReleaseUse::Early)
+        }
+    }
+
+    /// Whether a key release holds the key its pending request commits to.
+    pub(super) fn key_release_opens(&self, payload: &[u8]) -> bool {
+        let Some(release) = AiKeyRelease::deserialize(payload) else { return false };
+        let commitment = self.service_ledger.lock().ledger.key_commitment(&release.context.request_txid);
+        commitment.is_some_and(|c| release_valid(&c, &release))
     }
 
     pub(crate) fn awaited_key(&self, request_hash: &[u8; 32]) -> Option<AwaitedKey> {
@@ -713,13 +712,17 @@ impl VirtualStateProcessor {
             sync.ledger.key_commitment(request_hash)?;
             (sync.ledger.awaited_key(request_hash), sync.ledger.key_release_block(request_hash))
         };
-        let Some((round, block)) = released else { return Some(RequestKeyInfo { awaited, ..Default::default() }) };
-        let txs = self.block_transactions_store.get(block).ok()?;
-        let release = txs
-            .iter()
-            .filter(|tx| tx.is_ai_request_part())
-            .find(|tx| AiKeyRelease::deserialize(&tx.payload).is_some_and(|r| r.context.request_txid == *request_hash && r.context.round == round))?;
-        Some(RequestKeyInfo { awaited, released_round: round, release: release.payload.clone() })
+        let release = released.and_then(|(round, block)| {
+            let txs = self.block_transactions_store.get(block).ok()?;
+            let wanted = ReleaseContext { request_txid: *request_hash, round };
+            let tx = txs
+                .iter()
+                .filter(|tx| tx.is_ai_request_part() && AiKeyRelease::peek(&tx.payload).is_some_and(|(context, _)| context == wanted))
+                .find(|tx| self.key_release_opens(&tx.payload))?;
+            Some((round, tx.payload.clone()))
+        });
+        let (released_round, release) = release.unwrap_or_default();
+        Some(RequestKeyInfo { awaited, released_round, release })
     }
 
     /// The sealed prompt of a pending request sent in parts, read back from the blocks that

@@ -2098,6 +2098,12 @@ impl VirtualStateProcessor {
         })?;
         check_verifiable_inference_era(&mutable_tx.tx, virtual_daa_score, self.verifiable_inference_activation, self.trace_chain_activation, self.trace_seed_bind_activation, self.attention_activation, self.h18_activation)
             .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
+        if mutable_tx.tx.is_ai_request_part()
+            && keryx_inference::AiKeyRelease::is_release(&mutable_tx.tx.payload)
+            && !self.key_release_opens(&mutable_tx.tx.payload)
+        {
+            return Err(TxRuleError::AiRequestPayloadRule("key release without effect".to_string()));
+        }
         self.validate_mempool_transaction_in_utxo_context(mutable_tx, virtual_utxo_view, virtual_daa_score, args, selected_parent)?;
         if mutable_tx.tx.is_krx_rate() {
             let entries: Vec<_> = mutable_tx.entries.iter().flatten().cloned().collect();

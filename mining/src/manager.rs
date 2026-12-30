@@ -642,6 +642,11 @@ impl MiningManager {
         self.mempool.read().leading_transactions(consensus)
     }
 
+    /// Request parts in the mempool the ledger awaits, the first `max` of them.
+    pub fn awaited_request_parts(&self, consensus: &dyn ConsensusApi, max: usize) -> Vec<TransactionId> {
+        self.mempool.read().awaited_request_parts(consensus, max)
+    }
+
     pub fn expire_low_priority_transactions(&self, consensus: &dyn ConsensusApi) {
         // very fine-grained write locks on mempool
         debug!("<> Expiring low priority transactions...");
@@ -999,6 +1004,10 @@ impl MiningManagerProxy {
             .clone()
             .spawn_blocking(move |c| self.inner.handle_new_block_transactions(c, block_daa_score, &block_transactions))
             .await
+    }
+
+    pub async fn awaited_request_parts(self, consensus: &ConsensusProxy, max: usize) -> Vec<TransactionId> {
+        consensus.clone().spawn_blocking(move |c| self.inner.awaited_request_parts(c, max)).await
     }
 
     pub async fn expire_low_priority_transactions(self, consensus: &ConsensusProxy) {

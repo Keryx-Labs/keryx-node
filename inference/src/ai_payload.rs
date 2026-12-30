@@ -150,17 +150,26 @@ impl AiKeyRelease {
     }
 
     pub fn serialize(&self) -> Vec<u8> {
+        debug_assert!((1..KEY_RELEASE_PART_INDEX).contains(&self.context.round));
         let mut out = self.context.request_txid.to_vec();
-        out.push(KEY_RELEASE_PART_INDEX + self.context.round);
+        out.push(KEY_RELEASE_PART_INDEX | self.context.round);
         out.extend_from_slice(&self.release.serialize());
         out
     }
 
+    /// The context and escrow keys of a release payload. Cheap; says nothing about validity.
+    pub fn peek(payload: &[u8]) -> Option<(ReleaseContext, Vec<[u8; 32]>)> {
+        let escrows = KeyRelease::peek_escrows(payload.get(AI_REQUEST_PART_HEADER_LEN..)?)?.collect();
+        Some((Self::peek_context(payload)?, escrows))
+    }
+
+    fn peek_context(payload: &[u8]) -> Option<ReleaseContext> {
+        Self::is_release(payload)
+            .then(|| ReleaseContext { request_txid: payload[..32].try_into().unwrap(), round: payload[32] - KEY_RELEASE_PART_INDEX })
+    }
+
     pub fn deserialize(payload: &[u8]) -> Option<Self> {
-        if !Self::is_release(payload) {
-            return None;
-        }
-        let context = ReleaseContext { request_txid: payload[..32].try_into().unwrap(), round: payload[32] - KEY_RELEASE_PART_INDEX };
+        let context = Self::peek_context(payload)?;
         Some(Self { context, release: KeyRelease::parse(&payload[AI_REQUEST_PART_HEADER_LEN..]).ok()? })
     }
 }

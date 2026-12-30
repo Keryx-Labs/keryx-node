@@ -1,6 +1,6 @@
 use crate::imports::*;
 use keryx_consensus_core::collateral::{
-    PrivateCohortSeed, private_cohort_rank, private_cohort_seed, private_target_cohort,
+    PrivateCohortSeed, SERVICE_DRAW_ROUNDS, private_cohort_rank, private_cohort_seed, private_target_cohort,
 };
 use keryx_consensus_core::config::params::{
     CERNO_27B_MODEL_ID, GEMMA_4_26B_A4B_SMALL_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
@@ -58,8 +58,8 @@ const MODEL_NAMES: [([u8; 32], &str); 19] = [
 /// storage mass of the transaction exceed the standard limit and the mempool rejects it.
 const MIN_CHANGE_SOMPI: u64 = SOMPI_PER_KASPA;
 
-/// How long a request waits for its first draw to take its key.
-const KEY_RELEASE_TIMEOUT_SECS: u64 = 90;
+/// Attempts at sending one part of a prompt.
+const PART_SUBMIT_TRIES: usize = 10;
 const MAX_INPUTS: usize = 32;
 const DEFAULT_MAX_TOKENS: u32 = 256;
 /// Tokens the template of a decision adds to each option, at most.
@@ -380,26 +380,26 @@ impl Inference {
         for (index, data) in parts.into_iter().enumerate() {
             let payload = AiRequestPart { request_txid: request_id.as_bytes(), index: index as u8, data }.serialize();
             let part = Transaction::new(0, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, payload);
-            rpc.submit_transaction((&part).into(), false).await?;
+            let mut tries = 0;
+            while let Err(e) = rpc.submit_transaction((&part).into(), false).await {
+                tries += 1;
+                if tries == PART_SUBMIT_TRIES {
+                    tprintln!(ctx, "  prompt     : part {} of {parts_total} was refused ({e})", index + 1);
+                    break;
+                }
+                sleep(Duration::from_secs(1)).await;
+            }
         }
         if parts_total > 0 {
             tprintln!(ctx, "  prompt     : sent in {parts_total} parts");
         }
-        if keyless {
-            tprintln!(ctx, "  key        : waiting for the draw, do not close...");
-            let deadline = Instant::now() + Duration::from_secs(KEY_RELEASE_TIMEOUT_SECS);
-            while !self.release_key(ctx, request_id, &secret).await? {
-                if Instant::now() >= deadline {
-                    tprintln!(ctx, "  key        : not taken yet; run the fetch command below to go on");
-                    break;
-                }
-                sleep(Duration::from_millis(500)).await;
-            }
-        }
         tprintln!(ctx, "");
+        if keyless {
+            tprintln!(ctx, "Keep this command running until the answer: it sends the key to the miners drawn.");
+        }
         tprintln!(ctx, "Fetch the answer later with: inference fetch {request_id} {} --since {since}", secret.to_hex());
 
-        if let Some(timeout) = options.wait {
+        if let Some(timeout) = options.wait.or(keyless.then_some(DEFAULT_TIMEOUT_SECS)) {
             tprintln!(ctx, "");
             self.wait_for_answer(ctx, request_id.as_bytes(), &secret, since, timeout, decision).await?;
         }
@@ -465,23 +465,25 @@ impl Inference {
     }
 
     /// Releases the key of a request sealed without recipients to the miners it awaits, if any.
-    /// Returns whether the last draw has its key.
+    /// Returns whether the node still holds the request.
     async fn release_key(&self, ctx: &Arc<KaspaCli>, request_id: RpcHash, secret: &PrivateRequestSecret) -> Result<bool> {
         let rpc = ctx.wallet().rpc_api();
         let key = rpc.get_request_key(request_id).await?;
         if key.awaited_round == 0 {
-            return Ok(key.released_round > 0);
+            return Ok(key.pending);
         }
-        let context = ReleaseContext { request_txid: request_id.as_bytes(), round: key.awaited_round as u8 };
+        let round = u8::try_from(key.awaited_round).ok().filter(|r| *r <= SERVICE_DRAW_ROUNDS).ok_or_else(|| Error::custom("unknown draw"))?;
+        let context = ReleaseContext { request_txid: request_id.as_bytes(), round };
         let escrows: Vec<[u8; 32]> = key.awaited_escrows.iter().map(|e| e.as_bytes()).collect();
         let release = secret.release_key(&context, &escrows).map_err(|e| Error::custom(e.to_string()))?;
         let payload = AiKeyRelease { context, release }.serialize();
         let tx = Transaction::new(0, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, payload);
-        // Already sent when the node holds it: it stays awaited until a block carries it.
-        if rpc.submit_transaction((&tx).into(), false).await.is_ok() {
-            tprintln!(ctx, "  key        : sent to {} miners (draw {})", escrows.len(), key.awaited_round);
+        // It stays awaited until a block carries it.
+        if rpc.get_mempool_entry(tx.id(), false, false).await.is_err() {
+            rpc.submit_transaction((&tx).into(), false).await?;
+            tprintln!(ctx, "  key        : sent to {} miners (draw {round})", escrows.len());
         }
-        Ok(false)
+        Ok(true)
     }
 
     /// Polls the mempool and every block past `since` for a signed `AiResponse` to
@@ -500,20 +502,42 @@ impl Inference {
         let mut low = since;
         let mut reported: Vec<RpcHash> = Vec::new();
         tprintln!(ctx, "Waiting up to {timeout}s for a sealed answer to {}...", hex::encode(request_hash));
+        let mut key_error = String::new();
+        let mut held = false;
         loop {
             if secret.is_keyless() {
-                self.release_key(ctx, RpcHash::from_bytes(request_hash), secret).await?;
+                let error = match self.release_key(ctx, RpcHash::from_bytes(request_hash), secret).await {
+                    Ok(pending) => {
+                        if held && !pending {
+                            tprintln!(ctx, "The request is over: answered, or expired without its key or an answer.");
+                        }
+                        held = pending;
+                        String::new()
+                    }
+                    Err(e) => e.to_string(),
+                };
+                if !error.is_empty() && error != key_error {
+                    tprintln!(ctx, "  key        : not sent yet ({error}), trying again");
+                }
+                key_error = error;
             }
             let mut candidates: Vec<RpcTransaction> = Vec::new();
-            for entry in rpc.get_mempool_entries(false, false).await? {
-                candidates.push(entry.transaction);
+            match rpc.get_mempool_entries(false, false).await {
+                Ok(entries) => candidates.extend(entries.into_iter().map(|entry| entry.transaction)),
+                Err(e) if !secret.is_keyless() => return Err(e.into()),
+                Err(_) => {}
             }
-            let blocks = rpc.get_blocks(Some(low), true, true).await?;
-            for block in blocks.blocks {
-                candidates.extend(block.transactions);
-            }
-            if let Some(last) = blocks.block_hashes.last() {
-                low = *last;
+            match rpc.get_blocks(Some(low), true, true).await {
+                Ok(blocks) => {
+                    for block in blocks.blocks {
+                        candidates.extend(block.transactions);
+                    }
+                    if let Some(last) = blocks.block_hashes.last() {
+                        low = *last;
+                    }
+                }
+                Err(e) if !secret.is_keyless() => return Err(e.into()),
+                Err(_) => {}
             }
             for tx in candidates {
                 if tx.subnetwork_id != SUBNETWORK_ID_AI_RESPONSE {
@@ -578,7 +602,7 @@ impl Inference {
                 );
                 return Ok(());
             }
-            sleep(Duration::from_secs(2)).await;
+            sleep(Duration::from_millis(if secret.is_keyless() { 500 } else { 2_000 })).await;
         }
     }
 

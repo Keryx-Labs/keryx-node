@@ -1,7 +1,7 @@
 use crate::flowcontext::{
     orphans::{OrphanBlocksPool, OrphanOutput},
     process_queue::ProcessQueue,
-    transactions::TransactionsSpread,
+    transactions::{MAX_REQUEST_PARTS_REBROADCAST, TransactionsSpread},
 };
 use crate::pom_rebuild::PomRebuilder;
 use crate::user_agent_rule::{UserAgentRuleRejectReason, UserAgentRuleSet};
@@ -787,6 +787,10 @@ impl FlowContext {
         }
 
         // TODO: Throttle these transactions as well if needed
+        if self.transactions_spread.write().await.should_rebroadcast_request_parts() {
+            let parts = self.mining_manager().clone().awaited_request_parts(consensus, MAX_REQUEST_PARTS_REBROADCAST).await;
+            transactions_to_broadcast.enqueue_chunk(parts);
+        }
         self.broadcast_transactions(transactions_to_broadcast, false).await;
 
         if self.should_run_mempool_scanning_task().await {
