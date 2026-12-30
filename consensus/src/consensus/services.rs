@@ -141,6 +141,7 @@ impl ConsensusServices {
             params.pom_v3_activation,
             params.toccata_activation,
             params.h19_activation,
+            params.ignition_activation,
         );
 
         let mass_calculator =

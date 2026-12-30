@@ -1218,6 +1218,82 @@ async fn a_block_merged_across_the_h19_gate_keeps_its_old_tier() {
     tc.shutdown(handles);
 }
 
+/// The reserve goes through the Ignition gate without a reset, and a coinbase of the previous rule is
+/// refused after it by a verifying node and by a trusting one.
+#[tokio::test]
+async fn the_ignition_gate_switches_the_reserve_rule() {
+    use crate::model::stores::tier_reserve::TierReserveStoreReader;
+    use keryx_consensus_core::config::params::{RATIO_REWARD_BPS_V3, TIER_REWARD_BPS_H19};
+    use keryx_consensus_core::merkle::calc_hash_merkle_root;
+
+    const GATE: u64 = 5;
+    for verifying in [false, true] {
+        let mut params = h19_params_at(0);
+        params.pom_activation = ForkActivation::always();
+        params.ratio_reward_activation = ForkActivation::always();
+        params.ignition_activation = ForkActivation::new(GATE);
+        if verifying {
+            params.ratio_verification_activation = ForkActivation::always();
+            params.exact_verification_activation = ForkActivation::always();
+        }
+        let config = ConfigBuilder::new(params).skip_proof_of_work().build();
+        let tc = TestConsensus::new(&config);
+        let handles = tc.init();
+        let vp = tc.virtual_processor().clone();
+        assert_eq!(vp.trust_coinbase_at(GATE), !verifying);
+
+        let miner = new_miner_data();
+        let mut parent = config.genesis.hash;
+        let mut reserve = 0u64;
+        for n in 1..=9u64 {
+            let block = tc.build_utxo_valid_block_with_parents(n.into(), vec![parent], miner.clone(), vec![]);
+            let daa = block.header.daa_score;
+            if daa >= GATE {
+                // The same block with the coinbase of the previous rule.
+                let mut forged = block.clone();
+                let cut = vp.coinbase_manager.base_miner_cut(daa - 1);
+                let earned = cut * TIER_REWARD_BPS_H19[0] / 10_000;
+                let withheld = earned - earned * RATIO_REWARD_BPS_V3[0] / 10_000;
+                forged.transactions[0].outputs.push(keryx_consensus_core::tx::TransactionOutput::new(withheld, crate::processes::coinbase::burn_script_public_key()));
+                forged.transactions[0].finalize();
+                forged.header.hash_merkle_root = calc_hash_merkle_root(forged.transactions.iter());
+                forged.header.hash = (100 + n).into();
+                let status = tc.validate_and_insert_block(forged.to_immutable()).virtual_state_task.await.unwrap();
+                assert_eq!(status, BlockStatus::StatusDisqualifiedFromChain, "daa {daa}, verifying {verifying}");
+            }
+            let status = tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap();
+            assert_eq!(status, BlockStatus::StatusUTXOValid, "daa {daa}, verifying {verifying}");
+            let after = vp.tier_reserve_store.get(n.into()).unwrap().reserve;
+            if n > 1 {
+                let cut = vp.coinbase_manager.base_miner_cut(daa - 1);
+                let earned = cut * TIER_REWARD_BPS_H19[0] / 10_000;
+                let withheld = earned - earned * RATIO_REWARD_BPS_V3[0] / 10_000;
+                let kept = if daa >= GATE { withheld } else { 0 };
+                assert_eq!(after - reserve, cut - earned + kept, "daa {daa}, verifying {verifying}");
+            }
+            reserve = after;
+            parent = n.into();
+        }
+
+        // Reorgs across the gate, away and back, give every branch the same reserve per DAA score.
+        let mut tips = [Hash::from(9), Hash::from(3)];
+        for (branch, base, len) in [(1usize, 200u64, 8u64), (0, 300, 5)] {
+            for n in base..base + len {
+                let block = tc.build_utxo_valid_block_with_parents(n.into(), vec![tips[branch]], miner.clone(), vec![]);
+                tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap();
+                tips[branch] = n.into();
+            }
+            assert_eq!(tc.get_sink(), tips[branch], "verifying {verifying}");
+            assert_eq!(tc.block_status(tips[branch]), BlockStatus::StatusUTXOValid);
+        }
+        for daa in 3..9u64 {
+            let side = vp.tier_reserve_store.get((200 + daa - 3).into()).unwrap();
+            assert_eq!(side, vp.tier_reserve_store.get((daa + 1).into()).unwrap(), "daa {daa}, verifying {verifying}");
+        }
+        tc.shutdown(handles);
+    }
+}
+
 /// Gold-standard prefix-sum production index E2E: maintained in lockstep through the real
 /// `commit_virtual_state` path, its windowed value at the sink (Case A of
 /// `windowed_production_for_block`) accumulates one base miner cut per in-window selected-chain block

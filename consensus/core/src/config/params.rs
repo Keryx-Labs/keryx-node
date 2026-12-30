@@ -2589,8 +2589,22 @@ pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [4_500, 6_000, 7_500, 8_5
 /// H19 (9-tier) tier-reward schedule, gated by `h19_activation`.
 pub const TIER_REWARD_BPS_H19: [u64; H19_TIER_COUNT] = [2_500, 4_000, 5_500, 6_000, 9_500, 20_000, 35_000, 40_000, 120_000];
 
-/// Ceiling of the tier reserve, in sompi (about six hours of inflow); inflow above it is burned.
+/// Ceiling of the tier reserve before `ignition_activation`, in sompi; inflow above it is burned.
 pub const TIER_RESERVE_CAP_SOMPI: u64 = 360_000 * crate::constants::SOMPI_PER_KASPA;
+
+/// Rules of the tier reserve for a block, chosen from its own DAA score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TierReserveRule {
+    /// Ceiling above which inflow is burned, if any.
+    pub cap: Option<u64>,
+    /// The part of a miner cut its holder ratio withholds feeds the reserve instead of the burn.
+    pub keeps_ratio_shortfall: bool,
+}
+
+pub const TIER_RESERVE_RULE_H18: TierReserveRule =
+    TierReserveRule { cap: Some(TIER_RESERVE_CAP_SOMPI), keeps_ratio_shortfall: false };
+
+pub const TIER_RESERVE_RULE_IGNITION: TierReserveRule = TierReserveRule { cap: None, keeps_ratio_shortfall: true };
 
 /// Chain blocks over which the tier excess average of the reserve is taken.
 pub const TIER_RESERVE_AVERAGE_BLOCKS: u64 = 3_000;
@@ -3460,6 +3474,8 @@ pub struct Params {
     pub h18_activation: ForkActivation,
     /// H19 rules. On mainnet and testnet `toccata_activation` carries the same score.
     pub h19_activation: ForkActivation,
+    /// Ignition: tier reserve under `TIER_RESERVE_RULE_IGNITION`.
+    pub ignition_activation: ForkActivation,
     /// Key of the address that pays for control requests.
     pub service_control_key: keryx_hashes::Hash,
     /// Key of the address whose KRX rate publications count.
@@ -3836,6 +3852,7 @@ impl Params {
             ratio_probation_activation: self.ratio_probation_activation,
             h18_activation: self.h18_activation,
             h19_activation: self.h19_activation,
+            ignition_activation: self.ignition_activation,
             service_control_key: overrides.service_control_key.unwrap_or(self.service_control_key),
             krx_rate_key: overrides.krx_rate_key.unwrap_or(self.krx_rate_key),
             service_burnable_window_daa: overrides.service_burnable_window_daa.unwrap_or(self.service_burnable_window_daa),
@@ -4083,6 +4100,7 @@ pub const MAINNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::new(H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(H19_ACTIVATION_DAA),
+    ignition_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
@@ -4250,6 +4268,7 @@ pub const TESTNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::new(TESTNET_H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(TESTNET_H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(TESTNET_H19_ACTIVATION_DAA),
+    ignition_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: 6_000,
@@ -4381,6 +4400,7 @@ pub const SIMNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::never(),
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
+    ignition_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
@@ -4506,6 +4526,7 @@ pub const DEVNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::never(),
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
+    ignition_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
@@ -5044,6 +5065,13 @@ mod pad_table_tests {
         for p in [&MAINNET_PARAMS, &TESTNET_PARAMS] {
             assert_eq!(p.h19_activation, p.toccata_activation);
             assert!(p.h19_activation == ForkActivation::never() || p.h19_activation.daa_score() > p.h18_activation.daa_score());
+        }
+    }
+
+    #[test]
+    fn ignition_follows_h19() {
+        for p in [&MAINNET_PARAMS, &TESTNET_PARAMS, &SIMNET_PARAMS, &DEVNET_PARAMS] {
+            assert!(p.ignition_activation == ForkActivation::never() || p.ignition_activation.daa_score() > p.h19_activation.daa_score());
         }
     }
 

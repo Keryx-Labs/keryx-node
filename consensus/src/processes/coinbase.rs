@@ -4,8 +4,8 @@ use keryx_consensus_core::{
     coinbase::*,
     collateral::{CHALLENGE_WINDOW_BLOCKS, SERVICE_BOND_CSV_WINDOW_BLOCKS},
     config::params::{
-        ForkActivation, RATIO_REWARD_BPS_DIVISOR, TIER_RESERVE_AVERAGE_BLOCKS, TIER_RESERVE_CAP_SOMPI, TIER_RESERVE_HORIZON_BLOCKS,
-        TIER_REWARD_BPS_DIVISOR,
+        ForkActivation, RATIO_REWARD_BPS_DIVISOR, RATIO_REWARD_BPS_V3, TIER_RESERVE_AVERAGE_BLOCKS, TIER_RESERVE_HORIZON_BLOCKS,
+        TIER_RESERVE_RULE_H18, TIER_RESERVE_RULE_IGNITION, TIER_REWARD_BPS_DIVISOR, TierReserveRule,
     },
     errors::coinbase::{CoinbaseError, CoinbaseResult},
     subnets,
@@ -47,6 +47,11 @@ fn tier_excess(miner_cut: u64, tier_bps: u64) -> u128 {
     miner_cut as u128 * tier_bps.saturating_sub(TIER_REWARD_BPS_DIVISOR) as u128 / TIER_REWARD_BPS_DIVISOR as u128
 }
 
+/// Part of an earned miner cut its holder ratio pays.
+fn ratio_paid(earned: u64, ratio_bps: u64) -> u64 {
+    earned * ratio_bps / RATIO_REWARD_BPS_DIVISOR
+}
+
 /// Fill applied to every ask of a block, fixed by the state before it: full while the reserve holds
 /// `TIER_RESERVE_HORIZON_BLOCKS` of average excess, proportional below.
 fn tier_fill(before: &TierReserve, ask: u128) -> u128 {
@@ -65,22 +70,34 @@ fn tier_ask_average(before: &TierReserve, rewarded: &[(Hash, u64, u64)]) -> u64 
 }
 
 /// Reserve fold over `(blue, miner cut, tier bps)` entries (see `CoinbaseManager::tier_reserve_entries`).
-/// Every blue below the divisor adds its tier shortfall. Every blue above it asks for its tier excess
-/// scaled by its holder ratio, and receives that ask times the fill fixed by the state before the
-/// block, the same wherever the blue is merged; if the block's draws exceed the reserve they are
-/// shared pro rata. What is not drawn stays; inflow above `TIER_RESERVE_CAP_SOMPI` is burned.
+/// Every blue below the divisor adds its tier shortfall, and under `keeps_ratio_shortfall` every blue
+/// adds what its holder ratio withholds from its earned cut. Every blue above the divisor asks for its
+/// tier excess scaled by its holder ratio, and receives that ask times the fill fixed by the state
+/// before the block, the same wherever the blue is merged; if the block's draws exceed the reserve they
+/// are shared pro rata. What is not drawn stays; inflow above the ceiling of the rule is burned.
 pub fn fold_tier_reserve(
+    rule: &TierReserveRule,
     before: TierReserve,
     rewarded: &[(Hash, u64, u64)],
     ratio_bps_by_block: &BlockHashMap<u64>,
 ) -> TierReserveFold {
-    let available = before.reserve.saturating_add(tier_inflow(rewarded));
+    let ratio_of = |blue: &Hash| ratio_bps_by_block.get(blue).copied().unwrap_or(RATIO_REWARD_BPS_DIVISOR);
+    let mut available = before.reserve.saturating_add(tier_inflow(rewarded));
+    if rule.keeps_ratio_shortfall {
+        available += rewarded
+            .iter()
+            .map(|(blue, cut, bps)| {
+                let earned = tier_earned(*cut, *bps);
+                earned - ratio_paid(earned, ratio_of(blue))
+            })
+            .sum::<u64>();
+    }
     let mut wanted: Vec<(Hash, u128)> = rewarded
         .iter()
         .filter(|(_, _, bps)| *bps > TIER_REWARD_BPS_DIVISOR)
         .map(|(blue, cut, bps)| {
-            let ratio = ratio_bps_by_block.get(blue).copied().unwrap_or(RATIO_REWARD_BPS_DIVISOR);
-            (*blue, tier_fill(&before, tier_excess(*cut, *bps) * ratio as u128 / RATIO_REWARD_BPS_DIVISOR as u128))
+            let ask = tier_excess(*cut, *bps) * ratio_of(blue) as u128 / RATIO_REWARD_BPS_DIVISOR as u128;
+            (*blue, tier_fill(&before, ask))
         })
         .collect();
     let total: u128 = wanted.iter().map(|(_, w)| *w).sum();
@@ -91,7 +108,7 @@ pub fn fold_tier_reserve(
     }
     let draws: BlockHashMap<u64> = wanted.into_iter().filter(|(_, w)| *w > 0).map(|(b, w)| (b, w as u64)).collect();
     let left = available - draws.values().sum::<u64>();
-    let overflow = left.saturating_sub(TIER_RESERVE_CAP_SOMPI);
+    let overflow = rule.cap.map_or(0, |cap| left.saturating_sub(cap));
     TierReserveFold {
         after: TierReserve { reserve: left - overflow, ask_average: tier_ask_average(&before, rewarded) },
         draws,
@@ -99,15 +116,26 @@ pub fn fold_tier_reserve(
     }
 }
 
-/// Bounds of the reserve after a block over every holder ratio: no draw at most, full-ratio draws
-/// at least.
-pub fn tier_reserve_bounds(before: TierReserve, rewarded: &[(Hash, u64, u64)]) -> TierReserveBounds {
+/// Bounds of the reserve after a block over every holder ratio: no draw and the lowest ratio at most,
+/// full-ratio draws at least.
+pub fn tier_reserve_bounds(rule: &TierReserveRule, before: TierReserve, rewarded: &[(Hash, u64, u64)]) -> TierReserveBounds {
     let available = before.reserve.saturating_add(tier_inflow(rewarded)) as u128;
     let full: u128 = rewarded.iter().map(|(_, cut, bps)| tier_fill(&before, tier_excess(*cut, *bps))).sum();
-    let cap = TIER_RESERVE_CAP_SOMPI as u128;
+    let withheld: u128 = if rule.keeps_ratio_shortfall {
+        rewarded
+            .iter()
+            .map(|(_, cut, bps)| {
+                let earned = tier_earned(*cut, *bps);
+                (earned - ratio_paid(earned, RATIO_REWARD_BPS_V3[0])) as u128
+            })
+            .sum()
+    } else {
+        0
+    };
+    let cap = rule.cap.unwrap_or(u64::MAX) as u128;
     TierReserveBounds {
         min: (available - full.min(available)).min(cap) as u64,
-        max: available.min(cap) as u64,
+        max: (available + withheld).min(cap) as u64,
         ask_average: tier_ask_average(&before, rewarded),
     }
 }
@@ -296,6 +324,7 @@ pub struct CoinbaseManager {
     toccata_activation: ForkActivation,
     /// From this gate the escrow cut of a suspended producer is burned with his miner cut.
     h19_activation: ForkActivation,
+    ignition_activation: ForkActivation,
 }
 
 /// Struct used to streamline payload parsing
@@ -326,6 +355,7 @@ impl CoinbaseManager {
         pom_v3_activation: ForkActivation,
         toccata_activation: ForkActivation,
         h19_activation: ForkActivation,
+        ignition_activation: ForkActivation,
     ) -> Self {
         let emission_schedule = build_emission_schedule(bps);
         let tail_emission_per_block = KRX_TAIL_EMISSION_PER_SECOND.div_ceil(bps);
@@ -352,7 +382,13 @@ impl CoinbaseManager {
             delegation_cache: Default::default(),
             toccata_activation,
             h19_activation,
+            ignition_activation,
         }
+    }
+
+    /// Tier reserve rules of a chain block at `daa_score`.
+    pub fn tier_reserve_rule(&self, daa_score: u64) -> &'static TierReserveRule {
+        if self.ignition_activation.is_active(daa_score) { &TIER_RESERVE_RULE_IGNITION } else { &TIER_RESERVE_RULE_H18 }
     }
 
     /// Cached escrow-delegation verification (see `collateral::verify_escrow_delegation`).
@@ -414,10 +450,11 @@ impl CoinbaseManager {
         // in a single output below. Keeps the total block reward equal to the schedule subsidy —
         // only the miner's share is penalised.
         let mut reward_burn_total = 0u64;
+        let reserve_rule = self.tier_reserve_rule(daa_score);
         let reserve = tier_reserve.map(|before| {
             let rewarded =
                 self.tier_reserve_entries(ghostdag_data, mergeset_rewards, mergeset_non_daa, tier_bps_by_block, suspended_blues);
-            fold_tier_reserve(before, &rewarded, ratio_bps_by_block)
+            fold_tier_reserve(reserve_rule, before, &rewarded, ratio_bps_by_block)
         });
 
         // Add outputs for each mergeset blue block (∩ DAA window).
@@ -453,13 +490,16 @@ impl CoinbaseManager {
                     0
                 } else if let Some(fold) = &reserve {
                     // Under the reserve rule the tier shortfall went to the reserve and the draw is
-                    // already ratio-scaled (`tier_reserve_fold`); only the ratio part of the base burns.
+                    // already ratio-scaled (`fold_tier_reserve`). The ratio part of the base burns, unless
+                    // the rule keeps it in the reserve.
                     let earned = tier_earned(miner_subsidy, tier_bps);
-                    let paid = earned * ratio_bps / RATIO_REWARD_BPS_DIVISOR;
-                    reward_burn_total += earned - paid;
+                    let paid = ratio_paid(earned, ratio_bps);
+                    if !reserve_rule.keeps_ratio_shortfall {
+                        reward_burn_total += earned - paid;
+                    }
                     paid + fold.draws.get(blue).copied().unwrap_or(0)
                 } else {
-                    let paid = tier_earned(miner_subsidy, tier_bps) * ratio_bps / RATIO_REWARD_BPS_DIVISOR;
+                    let paid = ratio_paid(tier_earned(miner_subsidy, tier_bps), ratio_bps);
                     reward_burn_total += miner_subsidy - paid;
                     paid
                 };
@@ -607,6 +647,40 @@ impl CoinbaseManager {
         }
         let outputs: u128 = coinbase.outputs.iter().map(|o| o.value as u128).sum();
         inputs.checked_sub(outputs).and_then(|after| u64::try_from(after).ok())
+    }
+
+    /// Reserve overflow a coinbase burned under `keeps_ratio_shortfall`: its miner-cut burn output
+    /// minus the cuts of its suspended blues. `None` when the coinbase does not carry them.
+    pub fn tier_reserve_overflow(
+        &self,
+        coinbase: &Transaction,
+        ghostdag_data: &GhostdagData,
+        mergeset_rewards: &BlockHashMap<BlockRewardData>,
+        mergeset_non_daa: &BlockHashSet,
+        suspended_blues: &BlockHashSet,
+        reward_mints: &[(ScriptPublicKey, u64)],
+    ) -> Option<u64> {
+        let (mut rd_total, mut suspended_cuts) = (0u64, 0u64);
+        for blue in ghostdag_data.mergeset_blues.iter().filter(|h| !mergeset_non_daa.contains(h)) {
+            let subsidy = mergeset_rewards.get(blue).unwrap().subsidy;
+            let rd_cut = subsidy * RD_ALLOCATION_BPS / RD_ALLOCATION_BPS_DIVISOR;
+            rd_total += rd_cut;
+            if suspended_blues.contains(blue) {
+                suspended_cuts += subsidy - rd_cut;
+            }
+        }
+        if rd_total == 0 {
+            return Some(0);
+        }
+        // The R&D output is followed by the miner-cut burn, if any, then by the mints.
+        let outputs = &coinbase.outputs[..coinbase.outputs.len().checked_sub(reward_mints.len())?];
+        let is_rd = |o: &TransactionOutput| o.script_public_key == self.rd_allocation_script_public_key && o.value == rd_total;
+        let burned = match outputs {
+            [.., rd] if is_rd(rd) => 0,
+            [.., rd, burn] if is_rd(rd) && burn.script_public_key == self.burn_script_public_key => burn.value,
+            _ => return None,
+        };
+        burned.checked_sub(suspended_cuts)
     }
 
     pub fn serialize_coinbase_payload<T: AsRef<[u8]>>(&self, data: &CoinbaseData<T>) -> CoinbaseResult<Vec<u8>> {
@@ -809,6 +883,7 @@ mod tests {
             params.pom_v3_activation,
             params.toccata_activation,
             params.h19_activation,
+            params.ignition_activation,
         )
     }
 
@@ -964,13 +1039,13 @@ mod tests {
             assert_eq!(cbm.tier_reserve_implied(before, &t.tx, &ghostdag, &mergeset_rewards, &none, &[]), Some(after));
             let suspended = if std::ptr::eq(t, &sus) { sus_set.clone() } else { none.clone() };
             let rewarded = cbm.tier_reserve_entries(&ghostdag, &mergeset_rewards, &none, &tier_bps, &suspended);
-            let bounds = tier_reserve_bounds(TierReserve { reserve: before, ask_average: 0 }, &rewarded);
+            let bounds = tier_reserve_bounds(&TIER_RESERVE_RULE_H18, TierReserve { reserve: before, ask_average: 0 }, &rewarded);
             assert!((bounds.min..=bounds.max).contains(&after));
         }
         // Full holder ratio is the lowest the reserve can end.
         let rewarded = cbm.tier_reserve_entries(&ghostdag, &mergeset_rewards, &none, &tier_bps, &none);
         assert_eq!(
-            tier_reserve_bounds(TierReserve { reserve: 10 * wanted, ask_average: 0 }, &rewarded).min,
+            tier_reserve_bounds(&TIER_RESERVE_RULE_H18, TierReserve { reserve: 10 * wanted, ask_average: 0 }, &rewarded).min,
             full.tier_reserve_after.unwrap().reserve
         );
         // A coinbase paying out more than it had to distribute implies no reserve.
@@ -987,48 +1062,188 @@ mod tests {
         let full = BlockHashMap::new();
         let two = [(a, cut, 20_000), (b, cut, 20_000)];
         // Enough for everyone: each drawer gets its whole ask.
-        let rich = fold_tier_reserve(at(5_000, 0), &two, &full);
+        let rich = fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(5_000, 0), &two, &full);
         assert_eq!((rich.draws.get(&a), rich.draws.get(&b), rich.after.reserve), (Some(&1_000), Some(&1_000), 3_000));
         // Below the horizon every ask gets the same fill, whatever it is merged with.
         let avg = 10;
         let budget = TIER_RESERVE_HORIZON_BLOCKS * avg;
-        let together = fold_tier_reserve(at(budget / 6, avg), &two, &full);
-        let alone = fold_tier_reserve(at(budget / 6, avg), &[(c, cut, 20_000)], &full);
+        let together = fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(budget / 6, avg), &two, &full);
+        let alone = fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(budget / 6, avg), &[(c, cut, 20_000)], &full);
         assert_eq!(together.draws.get(&a), Some(&166));
         assert_eq!(together.draws.get(&b), Some(&166));
         assert_eq!(alone.draws.get(&c), Some(&166));
         // Draws above what the block can pay are shared pro rata, the remainder stays.
-        let short = fold_tier_reserve(at(1_500, 0), &two, &full);
+        let short = fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(1_500, 0), &two, &full);
         assert_eq!((short.draws.get(&a), short.draws.get(&b), short.after.reserve), (Some(&750), Some(&750), 0));
-        let swapped = fold_tier_reserve(at(1_500, 0), &[(b, cut, 20_000), (a, cut, 20_000)], &full);
+        let swapped = fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(1_500, 0), &[(b, cut, 20_000), (a, cut, 20_000)], &full);
         assert_eq!(swapped.draws, short.draws);
-        let odd = fold_tier_reserve(at(1_001, 0), &two, &full);
+        let odd = fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(1_001, 0), &two, &full);
         assert_eq!((odd.draws.get(&a), odd.draws.get(&b), odd.after.reserve), (Some(&500), Some(&500), 1));
         // A low holder ratio asks less; what it leaves stays in the reserve.
         let mut half = BlockHashMap::new();
         half.insert(a, RATIO_REWARD_BPS_DIVISOR / 2);
-        let weighted = fold_tier_reserve(at(600, 0), &two, &half);
+        let weighted = fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(600, 0), &two, &half);
         assert_eq!((weighted.draws.get(&a), weighted.draws.get(&b)), (Some(&200), Some(&400)));
-        let rich_half = fold_tier_reserve(at(5_000, 0), &two, &half);
+        let rich_half = fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(5_000, 0), &two, &half);
         assert_eq!((rich_half.draws.get(&a), rich_half.after.reserve), (Some(&500), 3_500));
         // Trusted bounds hold for any ratio, rounding included.
         for (before, ratios) in [(at(1_001, 0), &full), (at(600, 0), &half), (at(budget / 6, avg), &half), (at(5_000, 0), &half)] {
-            let bounds = tier_reserve_bounds(before, &two);
-            let fold = fold_tier_reserve(before, &two, ratios);
+            let bounds = tier_reserve_bounds(&TIER_RESERVE_RULE_H18, before, &two);
+            let fold = fold_tier_reserve(&TIER_RESERVE_RULE_H18, before, &two, ratios);
             assert!((bounds.min..=bounds.max).contains(&fold.after.reserve));
             assert_eq!(bounds.ask_average, fold.after.ask_average);
         }
         // A small blue of the same block feeds the drawers.
-        let fed = fold_tier_reserve(at(0, 0), &[(a, cut, 6_000), (b, cut, 20_000)], &full);
+        let fed = fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(0, 0), &[(a, cut, 6_000), (b, cut, 20_000)], &full);
         assert_eq!((fed.draws.get(&b), fed.after.reserve), (Some(&400), 0));
         // Inflow above the ceiling is burned, not kept.
         let cap = keryx_consensus_core::config::params::TIER_RESERVE_CAP_SOMPI;
-        let over = fold_tier_reserve(at(cap, 0), &[(a, cut, 6_000)], &full);
+        let over = fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(cap, 0), &[(a, cut, 6_000)], &full);
         assert_eq!((over.after.reserve, over.overflow), (cap, 400));
         // The average follows the excess of every chain block, drawn or not.
         let n = TIER_RESERVE_AVERAGE_BLOCKS;
-        assert_eq!(fold_tier_reserve(at(0, 0), &[(a, n * 1_000, 20_000)], &full).after.ask_average, 1_000);
-        assert_eq!(fold_tier_reserve(at(0, n), &[(a, cut, 6_000)], &full).after.ask_average, n - 1);
+        assert_eq!(fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(0, 0), &[(a, n * 1_000, 20_000)], &full).after.ask_average, 1_000);
+        assert_eq!(fold_tier_reserve(&TIER_RESERVE_RULE_H18, at(0, n), &[(a, cut, 6_000)], &full).after.ask_average, n - 1);
+    }
+
+    #[test]
+    fn ignition_reserve_keeps_the_ratio_shortfall() {
+        use keryx_consensus_core::config::params::{TIER_RESERVE_CAP_SOMPI, TIER_REWARD_BPS_H19};
+        let rule = &TIER_RESERVE_RULE_IGNITION;
+        let (a, b, c): (Hash, Hash, Hash) = (1.into(), 2.into(), 3.into());
+        let cut = 1_000_000u64;
+        let at = |reserve: u64, ask_average: u64| TierReserve { reserve, ask_average };
+        let entries = [(a, cut, TIER_REWARD_BPS_H19[5]), (b, cut, TIER_REWARD_BPS_H19[8]), (c, cut, TIER_REWARD_BPS_H19[0])];
+        let low: BlockHashMap<u64> = [(a, 500), (b, 5_000), (c, 500)].into_iter().collect();
+        let (first, last) = (cut, 11 * cut);
+
+        // What a holder ratio withholds from the earned cut is kept, once.
+        let before = at(TIER_RESERVE_CAP_SOMPI, 0);
+        let fold = fold_tier_reserve(rule, before, &entries, &low);
+        let earned = cut / 4;
+        let inflow = (cut - earned) + (cut - cut / 20) + cut / 2 + (earned - earned / 20);
+        assert_eq!([a, b].map(|h| fold.draws[&h]), [first / 20, last / 2]);
+        assert_eq!(fold.after.reserve, before.reserve + inflow - first / 20 - last / 2);
+
+        // Below the horizon every tier gets the same fill.
+        let average = 100_000_000_000u64;
+        let budget = TIER_RESERVE_HORIZON_BLOCKS * average;
+        for (reserve, part) in [(budget, 1), (budget / 2, 2), (budget / 4, 4)] {
+            let fold = fold_tier_reserve(rule, at(reserve, average), &entries, &BlockHashMap::new());
+            assert_eq!([a, b].map(|h| fold.draws[&h]), [first / part, last / part]);
+        }
+
+        // Nothing is burned, however large the reserve.
+        for reserve in [TIER_RESERVE_CAP_SOMPI, 100_000_000_000_000_000] {
+            let over = fold_tier_reserve(rule, at(reserve, 0), &entries[2..], &low);
+            assert_eq!((over.after.reserve, over.overflow), (reserve + cut - earned / 20, 0));
+        }
+    }
+
+    #[test]
+    fn reserve_bounds_hold_for_every_ratio() {
+        use keryx_consensus_core::config::params::TIER_REWARD_BPS_H19;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for round in 0..20_000 {
+            let rule = [&TIER_RESERVE_RULE_H18, &TIER_RESERVE_RULE_IGNITION][round % 2];
+            let entries: Vec<(Hash, u64, u64)> =
+                (0..1 + next(12)).map(|i| ((i + 1).into(), 1 + next(400_000_000), TIER_REWARD_BPS_H19[next(9) as usize])).collect();
+            let uniform = next(3);
+            let ratios: BlockHashMap<u64> = entries
+                .iter()
+                .map(|(h, _, _)| {
+                    let step = if uniform == 0 { 0 } else if uniform == 1 { 12 } else { next(13) as usize };
+                    (*h, RATIO_REWARD_BPS_V3[step])
+                })
+                .collect();
+            let top = rule.cap.unwrap_or(100_000_000_000_000_000);
+            let scale = [1, 1_000_000_000, 2_000_000_000_000, top][next(4) as usize];
+            let near_cap = next(4) == 0;
+            let reserve = if near_cap { top - next(1_000_000_000) } else { next(scale + 1) };
+            let before = TierReserve { reserve, ask_average: next(3_000_000_000) * next(2) };
+            let fold = fold_tier_reserve(rule, before, &entries, &ratios);
+            let bounds = tier_reserve_bounds(rule, before, &entries);
+            assert!((bounds.min..=bounds.max).contains(&fold.after.reserve), "{rule:?} {before:?} {entries:?} {ratios:?} {bounds:?} {fold:?}");
+            assert_eq!(bounds.ask_average, fold.after.ask_average);
+            assert!(fold.overflow == 0 || Some(fold.after.reserve) == rule.cap);
+            // What the block earns either pays, stays in the reserve or burns.
+            let paid: u64 = entries
+                .iter()
+                .map(|(h, cut, bps)| ratio_paid(tier_earned(*cut, *bps), ratios[h]) + fold.draws.get(h).copied().unwrap_or(0))
+                .sum();
+            let ratio_burn: u64 = if rule.keeps_ratio_shortfall {
+                0
+            } else {
+                entries.iter().map(|(h, cut, bps)| tier_earned(*cut, *bps) - ratio_paid(tier_earned(*cut, *bps), ratios[h])).sum()
+            };
+            let cuts: u64 = entries.iter().map(|(_, cut, _)| cut).sum();
+            assert_eq!(before.reserve + cuts, fold.after.reserve + fold.overflow + paid + ratio_burn);
+        }
+    }
+
+    #[test]
+    fn ignition_coinbase_burns_only_suspended_cuts() {
+        use keryx_consensus_core::config::params::TIER_RESERVE_CAP_SOMPI;
+        let mut params = MAINNET_PARAMS;
+        params.h19_activation = ForkActivation::always();
+        params.ignition_activation = ForkActivation::new(1_000);
+        let cbm = create_manager(&params);
+        let subsidy = 1_000_000_000u64;
+        let (small, big, bad): (Hash, Hash, Hash) = (1.into(), 2.into(), 3.into());
+        let spk = |b: u8| ScriptPublicKey::from_vec(0, vec![b]);
+        let mut rewards = BlockHashMap::new();
+        for (h, b) in [(small, 0xa0), (big, 0xb0), (bad, 0xc0)] {
+            rewards.insert(h, BlockRewardData::new_with_escrow(subsidy, 9, spk(b), Some(spk(b + 1))));
+        }
+        let ghostdag = ghostdag_with_blues(vec![small, big, bad]);
+        let none = BlockHashSet::new();
+        let one: BlockHashSet = [bad].into_iter().collect();
+        let tiers: BlockHashMap<u64> = [(small, 2_500), (big, 120_000), (bad, 9_500)].into_iter().collect();
+        let ratios: BlockHashMap<u64> = [(small, 500), (big, 10_000), (bad, 2_000)].into_iter().collect();
+        let mints = [(spk(0xd0), 77u64)];
+        let cap = TIER_RESERVE_CAP_SOMPI;
+        for suspended in [&none, &one] {
+            for reserve in [0, cap / 2, cap, 1_000 * cap] {
+                let before = TierReserve { reserve, ask_average: 0 };
+                let build = |daa: u64, big_ratio: u64| {
+                    let mut ratios = ratios.clone();
+                    ratios.insert(big, big_ratio);
+                    let miner = MinerData::new(spk(0xee), vec![]);
+                    cbm.expected_coinbase_transaction(daa, miner, &ghostdag, &rewards, &none, &tiers, &ratios, Some(before), suspended, &mints)
+                        .unwrap()
+                };
+                let overflow = |tx: &Transaction| cbm.tier_reserve_overflow(tx, &ghostdag, &rewards, &none, suspended, &mints);
+                for big_ratio in [500, 10_000] {
+                    let new = build(1_000, big_ratio);
+                    let after = new.tier_reserve_after.unwrap().reserve;
+                    let total: u64 = new.tx.outputs.iter().map(|o| o.value).sum();
+                    assert_eq!(total as i128 + after as i128 - reserve as i128, (3 * (subsidy + 9) + 77) as i128);
+                    assert_eq!(cbm.tier_reserve_implied(reserve, &new.tx, &ghostdag, &rewards, &none, &mints), Some(after));
+                    assert_eq!(overflow(&new.tx), Some(0));
+                    assert!(new.tx.outputs.iter().all(|o| o.value > 0));
+                }
+                // The previous rule burns the ratio shortfall: told apart.
+                if reserve <= cap {
+                    let old = build(999, 10_000);
+                    assert!(overflow(&old.tx).unwrap() > 0);
+                    assert!(old.tier_reserve_after.unwrap().reserve <= cap);
+                }
+            }
+        }
+        // A coinbase without its R&D output carries no readable burn.
+        let mut cut_short = cbm
+            .expected_coinbase_transaction(1_000, MinerData::new(spk(0xee), vec![]), &ghostdag, &rewards, &none, &tiers, &ratios, Some(TierReserve::default()), &none, &[])
+            .unwrap()
+            .tx;
+        assert_eq!(cbm.tier_reserve_overflow(&cut_short, &ghostdag, &rewards, &none, &none, &[]), Some(0));
+        cut_short.outputs.pop();
+        assert_eq!(cbm.tier_reserve_overflow(&cut_short, &ghostdag, &rewards, &none, &none, &[]), None);
     }
 
     #[test]
@@ -1451,6 +1666,7 @@ mod tests {
             ForkActivation::never(),
             ForkActivation::new(100),
             ForkActivation::never(),
+            ForkActivation::never(),
         );
         let version = |daa_score| {
             cbm.expected_coinbase_transaction(
@@ -1504,6 +1720,7 @@ mod tests {
                 MAINNET_PARAMS.pre_deflationary_phase_base_subsidy,
                 MAINNET_PARAMS.bps_history().after(),
                 gate,
+                ForkActivation::never(),
                 ForkActivation::never(),
                 ForkActivation::never(),
             );

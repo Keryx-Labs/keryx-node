@@ -422,7 +422,8 @@ impl VirtualStateProcessor {
                 &tier_bps_by_block,
                 &suspended_blues,
             );
-            let bounds = tier_reserve_bounds(before, &rewarded);
+            let rule = self.coinbase_manager.tier_reserve_rule(header.daa_score);
+            let bounds = tier_reserve_bounds(rule, before, &rewarded);
             let implied = self.coinbase_manager.tier_reserve_implied(
                 before.reserve,
                 &txs[0],
@@ -436,6 +437,19 @@ impl VirtualStateProcessor {
                     ctx.tier_reserve_after = Some(TierReserve { reserve, ask_average: bounds.ask_average })
                 }
                 _ => return Err(BadCoinbaseTransaction),
+            }
+            if rule.keeps_ratio_shortfall {
+                let overflow = self.coinbase_manager.tier_reserve_overflow(
+                    &txs[0],
+                    &ctx.ghostdag_data,
+                    &ctx.mergeset_rewards,
+                    &mergeset_non_daa,
+                    &suspended_blues,
+                    &reward_mints,
+                );
+                if !overflow.is_some_and(|burned| burned == 0 || rule.cap.is_some_and(|cap| implied == Some(cap))) {
+                    return Err(BadCoinbaseTransaction);
+                }
             }
         }
         if enforce || std::env::var("KERYX_RATIO_DEBUG").is_ok() {
