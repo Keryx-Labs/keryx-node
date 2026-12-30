@@ -16,9 +16,10 @@ use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_R
 use keryx_consensus_core::tx::{
     MutableTransaction, ScriptPublicKey, Transaction, TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry,
 };
+use keryx_inference::key_release::ReleaseContext;
 use keryx_inference::{
-    AiRequestPart, AiResponsePayload, INFERENCE_REWARD_TOKEN_STEP, INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
-    PrivateRequestSecret, open_response, seal_request, seal_request_h19, seal_request_v1,
+    AiKeyRelease, AiRequestPart, AiResponsePayload, INFERENCE_REWARD_TOKEN_STEP, INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
+    PrivateRequestSecret, open_response, seal_request, seal_request_h19, seal_request_keyless, seal_request_v1,
 };
 use keryx_rpc_core::{RpcHash, RpcTransaction};
 use keryx_txscript::pay_to_address_script;
@@ -56,6 +57,9 @@ const MODEL_NAMES: [([u8; 32], &str); 19] = [
 /// A request always leaves at least this much change: a tiny change output makes the KIP-9
 /// storage mass of the transaction exceed the standard limit and the mempool rejects it.
 const MIN_CHANGE_SOMPI: u64 = SOMPI_PER_KASPA;
+
+/// How long a request waits for its first draw to take its key.
+const KEY_RELEASE_TIMEOUT_SECS: u64 = 90;
 const MAX_INPUTS: usize = 32;
 const DEFAULT_MAX_TOKENS: u32 = 256;
 /// Tokens the template of a decision adds to each option, at most.
@@ -299,11 +303,15 @@ impl Inference {
             )));
         }
         let seed = private_cohort_seed(&TransactionOutpoint::from(&selected[0].outpoint));
-        let recipients = cohort_recipients(ctx, &model_id, &seed).await?;
+        let keyless = params.key_release_activation.is_active(daa);
+        let recipients = if keyless { Vec::new() } else { cohort_recipients(ctx, &model_id, &seed).await? };
 
-        // Seal the prompt: only the tier's escrow keys can open it, and only this secret opens the answers.
+        // Seal the prompt: only the escrow keys it is sealed to, or released to once drawn, can open
+        // it, and only this secret opens the answers.
         let seal = if params.verifiable_inference_activation.is_active(daa) { seal_request } else { seal_request_v1 };
-        let (payload, parts, secret) = if h19 {
+        let (payload, parts, secret) = if keyless {
+            seal_request_keyless(model_id, max_tokens, reward, fee, plain, prompt_tokens, &seed)
+        } else if h19 {
             seal_request_h19(model_id, max_tokens, reward, fee, plain, prompt_tokens, &recipients)
         } else {
             seal(model_id, max_tokens, reward, fee, plain, &recipients).map(|(payload, secret)| (payload, Vec::new(), secret))
@@ -364,7 +372,9 @@ impl Inference {
             sompi_to_kaspa_string(reward),
             sompi_to_kaspa_string(fee)
         );
-        tprintln!(ctx, "  sealed to  : {} escrow keys of the tier cohort", recipients.len());
+        if !keyless {
+            tprintln!(ctx, "  sealed to  : {} escrow keys of the tier cohort", recipients.len());
+        }
         tprintln!(ctx, "  since block: {since}");
         let parts_total = parts.len();
         for (index, data) in parts.into_iter().enumerate() {
@@ -374,6 +384,17 @@ impl Inference {
         }
         if parts_total > 0 {
             tprintln!(ctx, "  prompt     : sent in {parts_total} parts");
+        }
+        if keyless {
+            tprintln!(ctx, "  key        : waiting for the draw, do not close...");
+            let deadline = Instant::now() + Duration::from_secs(KEY_RELEASE_TIMEOUT_SECS);
+            while !self.release_key(ctx, request_id, &secret).await? {
+                if Instant::now() >= deadline {
+                    tprintln!(ctx, "  key        : not taken yet; run the fetch command below to go on");
+                    break;
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
         }
         tprintln!(ctx, "");
         tprintln!(ctx, "Fetch the answer later with: inference fetch {request_id} {} --since {since}", secret.to_hex());
@@ -443,6 +464,26 @@ impl Inference {
         self.wait_for_answer(ctx, request_hash, &secret, since, timeout, None).await
     }
 
+    /// Releases the key of a request sealed without recipients to the miners it awaits, if any.
+    /// Returns whether the last draw has its key.
+    async fn release_key(&self, ctx: &Arc<KaspaCli>, request_id: RpcHash, secret: &PrivateRequestSecret) -> Result<bool> {
+        let rpc = ctx.wallet().rpc_api();
+        let key = rpc.get_request_key(request_id).await?;
+        if key.awaited_round == 0 {
+            return Ok(key.released_round > 0);
+        }
+        let context = ReleaseContext { request_txid: request_id.as_bytes(), round: key.awaited_round as u8 };
+        let escrows: Vec<[u8; 32]> = key.awaited_escrows.iter().map(|e| e.as_bytes()).collect();
+        let release = secret.release_key(&context, &escrows).map_err(|e| Error::custom(e.to_string()))?;
+        let payload = AiKeyRelease { context, release }.serialize();
+        let tx = Transaction::new(0, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, payload);
+        // Already sent when the node holds it: it stays awaited until a block carries it.
+        if rpc.submit_transaction((&tx).into(), false).await.is_ok() {
+            tprintln!(ctx, "  key        : sent to {} miners (draw {})", escrows.len(), key.awaited_round);
+        }
+        Ok(false)
+    }
+
     /// Polls the mempool and every block past `since` for a signed `AiResponse` to
     /// `request_hash`, and decrypts the first inline body that opens with `secret`.
     async fn wait_for_answer(
@@ -460,6 +501,9 @@ impl Inference {
         let mut reported: Vec<RpcHash> = Vec::new();
         tprintln!(ctx, "Waiting up to {timeout}s for a sealed answer to {}...", hex::encode(request_hash));
         loop {
+            if secret.is_keyless() {
+                self.release_key(ctx, RpcHash::from_bytes(request_hash), secret).await?;
+            }
             let mut candidates: Vec<RpcTransaction> = Vec::new();
             for entry in rpc.get_mempool_entries(false, false).await? {
                 candidates.push(entry.transaction);

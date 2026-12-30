@@ -57,7 +57,7 @@ use keryx_consensus_core::{
     blockhash::BlockHashExtensions,
     blockstatus::BlockStatus,
     coinbase::MinerData,
-    collateral::{ServiceProvidersSnapshot, ServiceStrikesSnapshot},
+    collateral::{AwaitedKey, KeyReleaseUse, ServiceProvidersSnapshot, ServiceStrikesSnapshot},
     daa_score_timestamp::DaaScoreTimestamp,
     errors::{
         coinbase::CoinbaseResult,
@@ -821,8 +821,20 @@ impl ConsensusApi for Consensus {
         self.virtual_processor.ai_request_is_drawn(request_hash)
     }
 
+    fn key_release_use(&self, payload: &[u8]) -> Option<KeyReleaseUse> {
+        self.virtual_processor.key_release_use(payload)
+    }
+
+    fn get_awaited_key(&self, request_hash: &[u8; 32]) -> Option<AwaitedKey> {
+        self.virtual_processor.awaited_key(request_hash)
+    }
+
     fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
         self.virtual_processor.prompt_part_awaited(request_hash, index, part_hash)
+    }
+
+    fn request_key(&self, request_hash: &[u8; 32]) -> Option<keryx_consensus_core::collateral::RequestKeyInfo> {
+        self.virtual_processor.request_key(request_hash)
     }
 
     fn request_prompt(&self, request_hash: &[u8; 32]) -> Option<keryx_consensus_core::collateral::RequestPrompt> {

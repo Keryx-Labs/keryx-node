@@ -1284,6 +1284,24 @@ message GetKrxRateResponseMessage {
   RPCError error = 1000;
 }
 
+message GetRequestKeyRequestMessage {
+  string requestHash = 1;
+}
+
+message GetRequestKeyResponseMessage {
+  // false when the node holds no such pending request sealed without recipients
+  bool pending = 1;
+  // round and escrow keys the key is awaited for; zero and empty when it is not
+  uint32 awaitedRound = 2;
+  repeated string awaitedEscrows = 3;
+  uint64 deadlineDaa = 4;
+  // round and payload of the last accepted release; zero and empty before
+  uint32 releasedRound = 5;
+  bytes release = 6;
+
+  RPCError error = 1000;
+}
+
 message GetRequestPromptRequestMessage {
   string requestHash = 1;
 }

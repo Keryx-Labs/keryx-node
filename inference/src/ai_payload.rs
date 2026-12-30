@@ -3,6 +3,8 @@
 //! Shared between the consensus validator (node) and the miner so both
 //! sides always agree on the binary layout.
 
+use crate::key_release::{KeyRelease, ReleaseContext};
+
 /// Binary payload layout for `SUBNETWORK_ID_AI_REQUEST` transactions:
 /// `[model_id: 32] [max_tokens: 4 LE] [inference_reward: 8 LE] [priority_fee: 8 LE] [prompt…]`
 ///
@@ -128,6 +130,38 @@ impl AiRequestPart {
             index,
             data: payload[AI_REQUEST_PART_HEADER_LEN..].to_vec(),
         })
+    }
+}
+
+/// First index of the parts that release the key of a request: this plus the draw round.
+pub const KEY_RELEASE_PART_INDEX: u8 = 0x80;
+
+/// The key release of one draw round, carried as a request part from `key_release_activation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiKeyRelease {
+    pub context: ReleaseContext,
+    pub release: KeyRelease,
+}
+
+impl AiKeyRelease {
+    /// Whether a part payload announces a key release. Cheap; says nothing about validity.
+    pub fn is_release(payload: &[u8]) -> bool {
+        payload.get(32).is_some_and(|i| *i > KEY_RELEASE_PART_INDEX)
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = self.context.request_txid.to_vec();
+        out.push(KEY_RELEASE_PART_INDEX + self.context.round);
+        out.extend_from_slice(&self.release.serialize());
+        out
+    }
+
+    pub fn deserialize(payload: &[u8]) -> Option<Self> {
+        if !Self::is_release(payload) {
+            return None;
+        }
+        let context = ReleaseContext { request_txid: payload[..32].try_into().unwrap(), round: payload[32] - KEY_RELEASE_PART_INDEX };
+        Some(Self { context, release: KeyRelease::parse(&payload[AI_REQUEST_PART_HEADER_LEN..]).ok()? })
     }
 }
 

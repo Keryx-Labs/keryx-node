@@ -1065,6 +1065,127 @@ async fn a_template_drops_a_request_the_price_outran() {
     tc.shutdown(handles);
 }
 
+/// A keyless request is drawn, awaits its key, refuses the ones it does not commit to, and is armed
+/// for the drawn miners by the right one, which opens the prompt.
+#[tokio::test]
+async fn the_key_of_a_request_is_released_to_the_drawn_miners() {
+    use keryx_consensus_core::api::args::TransactionValidationArgs;
+    use keryx_consensus_core::collateral::{KeyReleaseUse, private_cohort_seed};
+    use keryx_consensus_core::config::params::{KRX_RATE_INITIAL, POM_TIERS_H19, inference_price_h19};
+    use keryx_consensus_core::pom::PomProof;
+    use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART};
+    use keryx_consensus_core::tx::{MutableTransaction, TransactionInput, TransactionOutput};
+    use keryx_inference::key_release::ReleaseContext;
+    use keryx_inference::{AiKeyRelease, open_request_keyless, seal_request_keyless};
+
+    const TIER: u8 = 5;
+    const MINERS: u8 = 5;
+    let mut params = h19_params_at(0);
+    params.pom_activation = ForkActivation::always();
+    params.verifiable_inference_activation = ForkActivation::always();
+    params.key_release_activation = ForkActivation::always();
+    let config = ConfigBuilder::new(params).skip_proof_of_work().build();
+    let tc = TestConsensus::new(&config);
+    let handles = tc.init();
+
+    let spk = |i: u8| ScriptPublicKey::new(0, ScriptVec::from_slice(&[0x50 + i]));
+    let miner = |i: u8| {
+        let key = keryx_inference::escrow_pubkey_of(&[i; 32]).unwrap();
+        let mut data = MinerData::new(spk(i), keryx_inference::gen_opoi_extra_data(0));
+        data.extra_data.extend_from_slice(format!("/escrow:{}", key.iter().map(|b| format!("{b:02x}")).collect::<String>()).as_bytes());
+        data
+    };
+    let proof = || PomProof {
+        tier: TIER,
+        trace_root: [0; 32],
+        pow_value: [0; 32],
+        final_state: 0,
+        initial_trace_path: vec![],
+        final_trace_path: vec![],
+        openings: vec![],
+        steps_v2: None,
+        v3: None,
+        v4: None,
+        task: None,
+    };
+    let mut tip = config.genesis.hash;
+    let mut n = 0u64;
+    let mut mine = async |txs: Vec<Transaction>| {
+        n += 1;
+        let mut block = tc.build_utxo_valid_block_with_parents(n.into(), vec![tip], miner(1 + (n % MINERS as u64) as u8), vec![]);
+        block.transactions.extend(txs);
+        block.header.hash_merkle_root = keryx_consensus_core::merkle::calc_hash_merkle_root(block.transactions.iter());
+        block.header.pom_tier = TIER;
+        let status = tc.validate_and_insert_block(block.to_immutable().with_pom_proof(proof())).virtual_state_task.await.unwrap();
+        assert_eq!(status, BlockStatus::StatusUTXOValid);
+        tip = n.into();
+    };
+    for _ in 0..10 {
+        mine(vec![]).await;
+    }
+
+    let (outpoint, entry) = tc.get_virtual_utxos(None, 1_000, false).into_iter().find(|(_, e)| e.script_public_key == spk(1)).unwrap();
+    let model = POM_TIERS_H19[TIER as usize].model_id;
+    let prompt = [b'p'; 1_000];
+    let (reward, fee) = inference_price_h19(&model, prompt.len(), 1_000, 256, KRX_RATE_INITIAL).unwrap();
+    let (payload, _, secret) = seal_request_keyless(model, 256, reward, fee, &prompt, 1_000, &private_cohort_seed(&outpoint)).unwrap();
+    let vault = ScriptPublicKey::new(0, ScriptVec::from_slice(&keryx_inference::INFERENCE_VAULT_SCRIPT[..]));
+    let outputs = vec![TransactionOutput::new(entry.amount - reward - fee, spk(1)), TransactionOutput::new(reward, vault)];
+    let tx = Transaction::new(TX_VERSION, vec![TransactionInput::new(outpoint, vec![], 0, 0)], outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.serialize());
+    let mut mtx = MutableTransaction::from_tx(tx);
+    tc.validate_mempool_transaction(&mut mtx, &TransactionValidationArgs::new(None)).unwrap();
+    let request = mtx.tx.as_ref().clone();
+    let request_hash = request.id().as_bytes();
+    mine(vec![request]).await;
+
+    let mut waited = 0;
+    while tc.get_awaited_key(&request_hash).is_none() {
+        mine(vec![]).await;
+        waited += 1;
+        assert!(waited < 30, "never drawn");
+    }
+    let awaited = tc.get_awaited_key(&request_hash).unwrap();
+    let escrows: Vec<[u8; 32]> = awaited.escrows.iter().map(|e| e.as_bytes()).collect();
+    assert_eq!((awaited.round, escrows.len()), (1, 3));
+
+    let release_tx = |secret: &keryx_inference::PrivateRequestSecret, round: u8, escrows: &[[u8; 32]]| {
+        let context = ReleaseContext { request_txid: request_hash, round };
+        let release = AiKeyRelease { context, release: secret.release_key(&context, escrows).unwrap() };
+        (Transaction::new(0, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, release.serialize()), release)
+    };
+    let everyone: Vec<[u8; 32]> = (1..=MINERS).map(|i| keryx_inference::escrow_pubkey_of(&[i; 32]).unwrap()).collect();
+    let (_, _, stranger) = seal_request_keyless(model, 256, reward, fee, &prompt, 1_000, &private_cohort_seed(&outpoint)).unwrap();
+    for (bad, why) in [
+        (release_tx(&stranger, 1, &escrows).0, "another key"),
+        (release_tx(&secret, 1, &everyone).0, "the whole cohort"),
+        (release_tx(&secret, 1, &escrows[..2]).0, "one drawn miner left out"),
+        (release_tx(&secret, 2, &escrows).0, "another round"),
+    ] {
+        assert_eq!(tc.key_release_use(&bad.payload), None, "{why}");
+        mine(vec![bad]).await;
+        assert_eq!(tc.get_awaited_key(&request_hash).as_ref(), Some(&awaited), "{why}");
+    }
+    assert!(escrows.iter().all(|e| tc.awaited_response_deadline(&request_hash, e).is_none()));
+
+    let (good, release) = release_tx(&secret, 1, &escrows);
+    assert_eq!(tc.key_release_use(&good.payload), Some(KeyReleaseUse::Awaited));
+    tc.validate_mempool_transaction(&mut MutableTransaction::from_tx(good.clone()), &TransactionValidationArgs::new(None)).unwrap();
+    mine(vec![good.clone()]).await;
+    mine(vec![]).await;
+    assert_eq!(tc.get_awaited_key(&request_hash), None);
+    assert_eq!(tc.key_release_use(&good.payload), None, "taken once");
+    let info = tc.request_key(&request_hash).unwrap();
+    assert_eq!((info.awaited, info.released_round, info.release), (None, 1, good.payload.clone()));
+    for i in 1..=MINERS {
+        let key = keryx_inference::escrow_pubkey_of(&[i; 32]).unwrap();
+        let drawn = escrows.contains(&key);
+        assert_eq!(tc.awaited_response_deadline(&request_hash, &key).is_some(), drawn);
+        let opened = open_request_keyless(&payload, &[], &release.release, &release.context, &[i; 32]);
+        assert_eq!(opened.map(|o| o.prompt.clone()).ok(), drawn.then(|| prompt.to_vec()));
+    }
+    tc.shutdown(handles);
+}
+
 /// Across the Ignition gate a request priced by one rule is refused under the other, by the mempool
 /// and by the templates, and the whole price reaches the reward vault after it.
 #[tokio::test]

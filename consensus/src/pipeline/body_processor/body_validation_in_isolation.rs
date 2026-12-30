@@ -203,7 +203,7 @@ impl BlockBodyProcessor {
     fn check_private_inference_era(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
         let mut parts = 0usize;
         for tx in block.transactions.iter().skip(1) {
-            if let Err(v) = check_private_inference_era(tx, block.header.daa_score, self.private_inference_activation, self.h19_activation) {
+            if let Err(v) = check_private_inference_era(tx, block.header.daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation) {
                 return Err(match v {
                     PrivateEraViolation::RequestTooLongBeforeActivation(len) | PrivateEraViolation::RequestTooLongBeforeH19(len) => RuleError::AiRequestTooLongBeforeActivation(tx.id(), len),
                     PrivateEraViolation::ResponseBodyBeforeActivation(_) => RuleError::AiResponseBodyBeforeActivation(tx.id()),

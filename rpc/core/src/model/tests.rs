@@ -1287,6 +1287,29 @@ mod mockery {
 
     test!(GetKrxRateResponse);
 
+    impl Mock for GetRequestKeyRequest {
+        fn mock() -> Self {
+            GetRequestKeyRequest { request_hash: mock() }
+        }
+    }
+
+    test!(GetRequestKeyRequest);
+
+    impl Mock for GetRequestKeyResponse {
+        fn mock() -> Self {
+            GetRequestKeyResponse {
+                pending: true,
+                awaited_round: 2,
+                awaited_escrows: vec![mock(), mock()],
+                deadline_daa: mock(),
+                released_round: 1,
+                release: vec![1, 2, 3],
+            }
+        }
+    }
+
+    test!(GetRequestKeyResponse);
+
     impl Mock for GetRequestPromptRequest {
         fn mock() -> Self {
             GetRequestPromptRequest { request_hash: mock() }

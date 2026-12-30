@@ -341,6 +341,43 @@ try_from! ( args: GetAwaitedOpeningsResponse, IGetAwaitedOpeningsResponse, {
 });
 
 declare! {
+    IGetRequestKeyRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRequestKeyRequest {
+        requestHash: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: IGetRequestKeyRequest, GetRequestKeyRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetRequestKeyResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRequestKeyResponse {
+        pending: boolean;
+        awaitedRound: number;
+        awaitedEscrows: HexString[];
+        deadlineDaa: bigint;
+        releasedRound: number;
+        release: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: GetRequestKeyResponse, IGetRequestKeyResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+declare! {
     IGetRequestPromptRequest,
     r#"
     /**

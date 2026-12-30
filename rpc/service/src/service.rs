@@ -1218,6 +1218,27 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         Ok(GetKrxRateResponse { block_hash, daa_score, active: rates.is_some(), rate, accepted_rate })
     }
 
+    async fn get_request_key_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetRequestKeyRequest,
+    ) -> RpcResult<GetRequestKeyResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let Some(key) = session.async_get_request_key(request.request_hash.as_bytes()).await else {
+            return Ok(GetRequestKeyResponse::default());
+        };
+        let (awaited_round, awaited_escrows, deadline_daa) =
+            key.awaited.map_or((0, Vec::new(), 0), |a| (a.round as u32, a.escrows, a.deadline_daa));
+        Ok(GetRequestKeyResponse {
+            pending: true,
+            awaited_round,
+            awaited_escrows,
+            deadline_daa,
+            released_round: key.released_round as u32,
+            release: key.release,
+        })
+    }
+
     async fn get_request_prompt_call(
         &self,
         _connection: Option<&DynRpcConnection>,

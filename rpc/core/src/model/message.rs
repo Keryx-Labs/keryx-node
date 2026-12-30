@@ -2318,6 +2318,72 @@ impl Deserializer for GetKrxRateResponse {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GetRequestKeyRequest {
+    /// Transaction id of the request.
+    pub request_hash: RpcHash,
+}
+
+impl Serializer for GetRequestKeyRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.request_hash, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRequestKeyRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let request_hash = load!(RpcHash, reader)?;
+        Ok(Self { request_hash })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRequestKeyResponse {
+    /// Whether the node holds the request, pending and sealed without recipients.
+    pub pending: bool,
+    /// Round the key is awaited for; zero when it is not.
+    pub awaited_round: u32,
+    /// Escrow keys to release the key to, ascending.
+    pub awaited_escrows: Vec<RpcHash>,
+    pub deadline_daa: u64,
+    /// Round of the last accepted release; zero before.
+    pub released_round: u32,
+    /// Payload of that release.
+    #[serde(with = "hex::serde")]
+    pub release: Vec<u8>,
+}
+
+impl Serializer for GetRequestKeyResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(bool, &self.pending, writer)?;
+        store!(u32, &self.awaited_round, writer)?;
+        store!(Vec<RpcHash>, &self.awaited_escrows, writer)?;
+        store!(u64, &self.deadline_daa, writer)?;
+        store!(u32, &self.released_round, writer)?;
+        store!(Vec<u8>, &self.release, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRequestKeyResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let pending = load!(bool, reader)?;
+        let awaited_round = load!(u32, reader)?;
+        let awaited_escrows = load!(Vec<RpcHash>, reader)?;
+        let deadline_daa = load!(u64, reader)?;
+        let released_round = load!(u32, reader)?;
+        let release = load!(Vec<u8>, reader)?;
+        Ok(Self { pending, awaited_round, awaited_escrows, deadline_daa, released_round, release })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GetRequestPromptRequest {
     /// Transaction id of the request.
     pub request_hash: RpcHash,

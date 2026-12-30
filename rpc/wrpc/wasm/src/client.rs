@@ -951,6 +951,8 @@ build_wrpc_wasm_bindgen_interface!(
         GetKrxRate,
         /// Retrieves the sealed prompt of a pending request sent in parts.
         GetRequestPrompt,
+        /// Retrieves the key of a pending request sealed without recipients.
+        GetRequestKey,
         /// Retrieves information about the peers connected to the Kaspa node.
         /// Returned information: Peer ID, IP address and port, connection
         /// status, protocol version.

@@ -15,7 +15,7 @@ use keryx_consensus_core::collateral::{
     ProductionIndexSnapshot, ServiceLedgerSnapshot,
     ServiceMiss, ServicePenalty, ServiceProvider, ServiceProvidersSnapshot, ServiceReward, ServiceStrikesSnapshot, StrikeEntry,
     MAX_SERVICE_PROVIDERS_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA_V2,
-    PromptPartEvent, RequestPrompt, TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature, strike_key,
+    AwaitedKey, KeyCommitmentBytes, KeyReleaseEvent, KeyReleaseUse, PromptPartEvent, RequestKeyInfo, RequestPrompt, TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature, strike_key,
 };
 use keryx_consensus_core::config::params::{H19_TIER_COUNT, Lineup, POM_TIERS_H6, POM_TIERS_H14, lineup_tier_replaced, service_tiers, trace_rules};
 use keryx_consensus_core::tx::{ScriptPublicKey, Transaction, TransactionOutpoint, TransactionOutput};
@@ -25,7 +25,8 @@ use keryx_consensus_core::blockhash::BlockHashExtensions;
 use keryx_core::{error, info, warn};
 use keryx_hashes::Hash;
 use keryx_inference::private::PRIVATE_TAG_LEN;
-use keryx_inference::{AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, PrivateResponseEnvelope, part_hash};
+use keryx_inference::key_release::KeyCommitment;
+use keryx_inference::{AiKeyRelease, AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, PrivateResponseEnvelope, part_hash};
 use keryx_txscript::{pay_to_address_script, script_class::ScriptClass};
 
 const _: () = assert!(keryx_consensus_core::collateral::PRIVATE_COHORT_TARGET == keryx_inference::private::MAX_PRIVATE_RECIPIENTS);
@@ -379,6 +380,8 @@ impl VirtualStateProcessor {
         let mut split_prompts = Vec::new();
         let mut prompt_parts = Vec::new();
         let mut prompt_tokens = Vec::new();
+        let mut key_requests = Vec::new();
+        let mut key_releases = Vec::new();
         let mut responses = Vec::new();
         let acceptance = self.acceptance_data_store.get(hash).unwrap();
         for mbad in acceptance.iter() {
@@ -418,13 +421,18 @@ impl VirtualStateProcessor {
                             if let Some(tokens) = envelope.prompt_tokens {
                                 prompt_tokens.push((request_hash, tokens));
                             }
+                            if let Some(keyless) = &envelope.keyless {
+                                key_requests.push((request_hash, commitment_bytes(&keyless.commitment)));
+                            }
                             if let Some(split) = envelope.split {
                                 split_prompts.push((request_hash, split.parts));
                             }
                         }
                     }
                 } else if tx.is_ai_request_part() {
-                    if let Some(part) = AiRequestPart::deserialize(&tx.payload) {
+                    if let Some(release) = AiKeyRelease::deserialize(&tx.payload) {
+                        key_releases.push((release, mbad.block_hash));
+                    } else if let Some(part) = AiRequestPart::deserialize(&tx.payload) {
                         prompt_parts.push(PromptPartEvent {
                             request_hash: part.request_txid,
                             index: part.index,
@@ -439,7 +447,7 @@ impl VirtualStateProcessor {
                 }
             }
         }
-        ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, responses }
+        ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, key_requests, key_releases, responses }
     }
 
     /// Traced responses with a verified responder, and correctly signed openings, accepted by
@@ -665,10 +673,53 @@ impl VirtualStateProcessor {
         self.service_ledger.lock().ledger.prompt_part_awaited(request_hash, index, part_hash)
     }
 
+    /// What the key release `payload` is worth to the ledger.
+    pub(crate) fn key_release_use(&self, payload: &[u8]) -> Option<KeyReleaseUse> {
+        let release = AiKeyRelease::deserialize(payload)?;
+        let event = release_event(&release, Hash::default());
+        let (commitment, usage) = {
+            let sync = self.service_ledger.lock();
+            let ledger = &sync.ledger;
+            let commitment = ledger.key_commitment(&event.request_hash)?;
+            let usage = if ledger.key_release_awaited(&event.request_hash, event.round, &event.escrows)? {
+                KeyReleaseUse::Awaited
+            } else if ledger.next_key_round(&event.request_hash) == Some(event.round) {
+                KeyReleaseUse::Early
+            } else {
+                return None;
+            };
+            (commitment, usage)
+        };
+        release_valid(&commitment, &release).then_some(usage)
+    }
+
+    pub(crate) fn awaited_key(&self, request_hash: &[u8; 32]) -> Option<AwaitedKey> {
+        self.service_ledger.lock().ledger.awaited_key(request_hash)
+    }
+
     /// Whether the request part `tx` is one the ledger still misses.
     pub(crate) fn request_part_awaited(&self, tx: &Transaction) -> bool {
+        if AiKeyRelease::is_release(&tx.payload) {
+            return self.key_release_use(&tx.payload) == Some(KeyReleaseUse::Awaited);
+        }
         AiRequestPart::deserialize(&tx.payload)
             .is_some_and(|p| self.prompt_part_awaited(&p.request_txid, p.index, &part_hash(&p.data)) == Some(true))
+    }
+
+    /// The key of a pending keyless request, its last release read back from the block that carried it.
+    pub(crate) fn request_key(&self, request_hash: &[u8; 32]) -> Option<RequestKeyInfo> {
+        let (awaited, released) = {
+            let sync = self.service_ledger.lock();
+            sync.ledger.key_commitment(request_hash)?;
+            (sync.ledger.awaited_key(request_hash), sync.ledger.key_release_block(request_hash))
+        };
+        let Some((round, block)) = released else { return Some(RequestKeyInfo { awaited, ..Default::default() }) };
+        let txs = self.block_transactions_store.get(block).ok()?;
+        let release = txs
+            .iter()
+            .filter(|tx| tx.is_ai_request_part())
+            .find(|tx| AiKeyRelease::deserialize(&tx.payload).is_some_and(|r| r.context.request_txid == *request_hash && r.context.round == round))?;
+        Some(RequestKeyInfo { awaited, released_round: round, release: release.payload.clone() })
     }
 
     /// The sealed prompt of a pending request sent in parts, read back from the blocks that
@@ -832,7 +883,7 @@ impl VirtualStateProcessor {
         ledger.set_h19_activation(self.h19_activation.daa_score());
         ledger.set_burnable_window(self.service_burnable_window_daa);
         ledger.set_strike_interval(self.service_strike_interval_daa);
-        let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, responses } = self
+        let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, key_requests, key_releases, responses } = self
             .service_events_of_chain_block(
                 hash,
                 self.reward_routing_activation.is_active(daa),
@@ -894,6 +945,7 @@ impl VirtualStateProcessor {
                     None
                 }
             };
+            let release_events: Vec<KeyReleaseEvent> = key_releases.iter().map(|(release, block)| release_event(release, *block)).collect();
             let traces = TraceInputs {
                 chain_hash: hash,
                 responses: &trace_responses,
@@ -917,6 +969,9 @@ impl VirtualStateProcessor {
                 split_prompts: &split_prompts,
                 prompt_parts: &prompt_parts,
                 prompt_tokens: &prompt_tokens,
+                key_requests: &key_requests,
+                key_releases: &release_events,
+                key_release_valid: &|commitment, i| release_valid(commitment, &key_releases[i].0),
             };
             if warmup {
                 let burned = self.service_burned.read();
@@ -1917,7 +1972,29 @@ struct ServiceEvents {
     split_prompts: Vec<([u8; 32], Vec<[u8; 32]>)>,
     prompt_parts: Vec<PromptPartEvent>,
     prompt_tokens: Vec<([u8; 32], u32)>,
+    key_requests: Vec<([u8; 32], KeyCommitmentBytes)>,
+    key_releases: Vec<(AiKeyRelease, Hash)>,
     responses: Vec<([u8; 32], Option<Hash>)>,
+}
+
+fn commitment_bytes(commitment: &KeyCommitment) -> KeyCommitmentBytes {
+    let mut bytes = [0u8; 66];
+    bytes[..33].copy_from_slice(&commitment.ephemeral.serialize());
+    bytes[33..].copy_from_slice(&commitment.commitment.serialize());
+    bytes
+}
+
+fn release_event(release: &AiKeyRelease, block: Hash) -> KeyReleaseEvent {
+    KeyReleaseEvent {
+        request_hash: release.context.request_txid,
+        round: release.context.round,
+        escrows: release.release.escrows().map(escrow_miner_key).collect(),
+        block,
+    }
+}
+
+fn release_valid(commitment: &KeyCommitmentBytes, release: &AiKeyRelease) -> bool {
+    KeyCommitment::parse(commitment).is_ok_and(|c| release.release.verify(&c, &release.context).is_ok())
 }
 
 /// Whether `tx` spends an output of the P2PK address of `key`, among the `spent` outputs of its

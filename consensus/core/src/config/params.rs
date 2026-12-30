@@ -3493,6 +3493,10 @@ pub struct Params {
     /// Ignition: tier reserve under `TIER_RESERVE_RULE_IGNITION`, requests priced by
     /// `inference_price_ignition`.
     pub ignition_activation: ForkActivation,
+
+    /// Requests are sealed without recipients, their key released to the drawn miners. Not before
+    /// `h19_activation`.
+    pub key_release_activation: ForkActivation,
     /// Key of the address that pays for control requests.
     pub service_control_key: keryx_hashes::Hash,
     /// Key of the address whose KRX rate publications count.
@@ -3870,6 +3874,7 @@ impl Params {
             h18_activation: self.h18_activation,
             h19_activation: self.h19_activation,
             ignition_activation: self.ignition_activation,
+            key_release_activation: self.key_release_activation,
             service_control_key: overrides.service_control_key.unwrap_or(self.service_control_key),
             krx_rate_key: overrides.krx_rate_key.unwrap_or(self.krx_rate_key),
             service_burnable_window_daa: overrides.service_burnable_window_daa.unwrap_or(self.service_burnable_window_daa),
@@ -4118,6 +4123,7 @@ pub const MAINNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(H19_ACTIVATION_DAA),
     ignition_activation: ForkActivation::never(),
+    key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
@@ -4286,6 +4292,7 @@ pub const TESTNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::new(TESTNET_H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(TESTNET_H19_ACTIVATION_DAA),
     ignition_activation: ForkActivation::never(),
+    key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: 6_000,
@@ -4418,6 +4425,7 @@ pub const SIMNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
     ignition_activation: ForkActivation::never(),
+    key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
@@ -4544,6 +4552,7 @@ pub const DEVNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
     ignition_activation: ForkActivation::never(),
+    key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
@@ -5101,6 +5110,7 @@ mod pad_table_tests {
     #[test]
     fn ignition_follows_h19() {
         for p in [&MAINNET_PARAMS, &TESTNET_PARAMS, &SIMNET_PARAMS, &DEVNET_PARAMS] {
+            assert!(p.key_release_activation == ForkActivation::never() || p.key_release_activation.daa_score() > p.h19_activation.daa_score());
             assert!(p.ignition_activation == ForkActivation::never() || p.ignition_activation.daa_score() > p.h19_activation.daa_score());
         }
     }

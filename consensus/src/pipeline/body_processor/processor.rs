@@ -107,6 +107,7 @@ pub struct BlockBodyProcessor {
     pub(super) private_inference_activation: ForkActivation,
     pub(super) h18_activation: ForkActivation,
     pub(super) h19_activation: ForkActivation,
+    pub(super) key_release_activation: ForkActivation,
     pub(super) verifiable_inference_activation: ForkActivation,
 
     // Stores
@@ -267,6 +268,7 @@ impl BlockBodyProcessor {
             private_inference_activation: params.private_inference_activation,
             h18_activation: params.h18_activation,
             h19_activation: params.h19_activation,
+            key_release_activation: params.key_release_activation,
             verifiable_inference_activation: params.verifiable_inference_activation,
 
             statuses_store: storage.statuses_store.clone(),

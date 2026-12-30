@@ -160,6 +160,8 @@ pub enum RpcApiOps {
     GetRequestPrompt = 161,
     /// Get the KRX rate the requests are priced at
     GetKrxRate = 162,
+    /// Key of a pending request sealed without recipients
+    GetRequestKey = 163,
 }
 
 impl RpcApiOps {

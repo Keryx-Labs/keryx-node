@@ -71,6 +71,7 @@ impl Factory {
                 GetTierReserve,
                 GetKrxRate,
                 GetRequestPrompt,
+                GetRequestKey,
                 GetBalanceByAddress,
                 GetBalancesByAddresses,
                 GetSinkBlueScore,

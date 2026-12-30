@@ -252,6 +252,48 @@ pub struct PromptPartEvent {
     pub block: Hash,
 }
 
+/// Key point commitment of a keyless request: its ephemeral key and commitment, compressed.
+pub type KeyCommitmentBytes = [u8; 66];
+
+/// A well-formed key release accepted in a chain block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyReleaseEvent {
+    pub request_hash: [u8; 32],
+    pub round: u8,
+    /// Escrow keys it is sealed to, ascending.
+    pub escrows: Vec<Hash>,
+    /// Block that carries the release.
+    pub block: Hash,
+}
+
+/// What a valid key release is worth to a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyReleaseUse {
+    /// The ledger awaits it.
+    Awaited,
+    /// The ledger may await it once the next round of its request is drawn.
+    Early,
+}
+
+/// The miners a keyless request awaits its key for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AwaitedKey {
+    pub round: u8,
+    /// Escrow keys to seal the key to, ascending.
+    pub escrows: Vec<Hash>,
+    pub deadline_daa: u64,
+}
+
+/// The key of a pending keyless request, as far as it was released.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestKeyInfo {
+    pub awaited: Option<AwaitedKey>,
+    /// Round of the last accepted release; zero before.
+    pub released_round: u8,
+    /// Payload of that release.
+    pub release: Vec<u8>,
+}
+
 /// The sealed prompt of a pending request sent in parts, as far as it was accepted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestPrompt {
@@ -320,6 +362,12 @@ pub struct TraceInputs<'a> {
     pub prompt_parts: &'a [PromptPartEvent],
     /// Most tokens a responder reads of the prompt of the accepted requests that announce it.
     pub prompt_tokens: &'a [([u8; 32], u32)],
+    /// Key commitments of the accepted keyless requests.
+    pub key_requests: &'a [([u8; 32], KeyCommitmentBytes)],
+    /// Key releases accepted by this block.
+    pub key_releases: &'a [KeyReleaseEvent],
+    /// Whether the release at an index of `key_releases` holds the key a commitment commits to.
+    pub key_release_valid: &'a dyn Fn(&KeyCommitmentBytes, usize) -> bool,
 }
 
 const TRACE_TIER_UNKNOWN: u8 = u8::MAX;
@@ -1077,6 +1125,10 @@ pub const SERVICE_DRAW_MINERS: usize = 3;
 pub const SERVICE_DRAW_ROUNDS: u8 = 3;
 /// DAA after the acceptance of a request sent in parts by which they must all be accepted.
 pub const PROMPT_PARTS_WINDOW_DAA: u64 = 600;
+/// DAA after a draw by which the key of a keyless request must be released to the drawn miners.
+pub const KEY_RELEASE_WINDOW_DAA: u64 = 600;
+/// Escrow keys a release is sealed to, at most.
+pub const KEY_RELEASE_MAX_ESCROWS: usize = 128;
 /// Delay between a request's acceptance, or that of its last part, and the chain block that seeds
 /// its first round.
 pub const SERVICE_DRAW_DELAY_DAA: u64 = 10;
@@ -1351,6 +1403,44 @@ struct PendingRequest {
     parts: Option<PromptParts>,
     /// Most tokens a responder reads of the prompt; zero when the request does not announce it.
     prompt_tokens: u32,
+    /// Present for a keyless request.
+    key: Option<RequestKey>,
+}
+
+/// Progress of the key of a keyless request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequestKey {
+    commitment: KeyCommitmentBytes,
+    /// Draws made so far.
+    round: u8,
+    /// The draw waiting for its release: its DAA score and `(identity, escrow key)` pairs, sorted.
+    awaited: Option<(u64, Vec<(Hash, Hash)>)>,
+    /// Block that carried the last accepted release.
+    block: Option<Hash>,
+}
+
+impl RequestKey {
+    fn awaited_escrows(&self) -> Vec<Hash> {
+        let mut escrows: Vec<Hash> = self.awaited.iter().flat_map(|(_, miners)| miners.iter().map(|(_, escrow)| *escrow)).collect();
+        escrows.sort_unstable();
+        escrows.dedup();
+        escrows
+    }
+}
+
+/// The escrow keys of `pool` a key is released to: those that produced most, the same number for
+/// every identity, [`KEY_RELEASE_MAX_ESCROWS`] in all at most. Sorted.
+fn key_holders(mut pool: Vec<(Hash, Hash, u64)>) -> Vec<(Hash, Hash)> {
+    pool.sort_unstable_by_key(|(id, escrow, n)| (*id, std::cmp::Reverse(*n), *escrow));
+    let identities = pool.chunk_by(|a, b| a.0 == b.0).count().max(1);
+    let share = (KEY_RELEASE_MAX_ESCROWS / identities).max(1);
+    let mut kept: Vec<(Hash, Hash)> = pool
+        .chunk_by(|a, b| a.0 == b.0)
+        .take(KEY_RELEASE_MAX_ESCROWS)
+        .flat_map(|keys| keys.iter().take(share).map(|(id, escrow, _)| (*id, *escrow)))
+        .collect();
+    kept.sort_unstable();
+    kept
 }
 
 /// The accepted parts of a long prompt.
@@ -1928,6 +2018,9 @@ impl ServiceLedger {
                     .and_then(|tr| tr.split_prompts.iter().find(|(h, _)| h == rh))
                     .map(|(_, hashes)| PromptParts::new(hashes.clone())),
                 prompt_tokens: traces.and_then(|tr| tr.prompt_tokens.iter().find(|(h, _)| h == rh)).map(|(_, t)| *t).unwrap_or(0),
+                key: traces
+                    .and_then(|tr| tr.key_requests.iter().find(|(h, _)| h == rh))
+                    .map(|(_, commitment)| RequestKey { commitment: *commitment, round: 0, awaited: None, block: None }),
             });
             if let Some(tr) = traces.filter(|tr| tr.shape) {
                 let rules = (tr.tier)(entry.tier, daa);
@@ -1980,6 +2073,20 @@ impl ServiceLedger {
         for part in traces.map(|tr| tr.prompt_parts).unwrap_or_default() {
             if let Some(parts) = self.pending.get_mut(&part.request_hash).and_then(|req| req.parts.as_mut()) {
                 parts.accept(part, daa);
+            }
+        }
+
+        let mut released: std::collections::BTreeSet<[u8; 32]> = Default::default();
+        if let Some(tr) = traces {
+            for (i, ev) in tr.key_releases.iter().enumerate() {
+                if self.key_release_awaited(&ev.request_hash, ev.round, &ev.escrows) != Some(true) || released.contains(&ev.request_hash) {
+                    continue;
+                }
+                let key = self.pending.get_mut(&ev.request_hash).and_then(|req| req.key.as_mut()).unwrap();
+                if (tr.key_release_valid)(&key.commitment, i) {
+                    key.block = Some(ev.block);
+                    released.insert(ev.request_hash);
+                }
             }
         }
 
@@ -2299,7 +2406,18 @@ impl ServiceLedger {
                 }
                 Some(_) => {}
                 None if daa > ready_daa => {
-                    let drawn = match traces.and_then(|tr| tr.service_draw.filter(|_| req.service_draw.is_some()).map(|pool| (tr, pool))) {
+                    let awaited = req.key.as_ref().and_then(|key| key.awaited.as_ref());
+                    if let Some((since, _)) = awaited
+                        && !released.contains(&rh)
+                    {
+                        if daa > since + KEY_RELEASE_WINDOW_DAA {
+                            self.pending.remove(&rh);
+                            self.early_shapes.retain(|(h, _), _| *h != rh);
+                        }
+                        continue;
+                    }
+                    let keyed = awaited.map(|(_, miners)| miners.clone());
+                    let drawn = if keyed.is_some() { keyed } else { match traces.and_then(|tr| tr.service_draw.filter(|_| req.service_draw.is_some()).map(|pool| (tr, pool))) {
                         Some((tr, pool)) => {
                             let waits = req.service_draw.as_ref().is_some_and(|d| d.checked && d.round == 0);
                             if waits && daa < ready_daa + SERVICE_DRAW_DELAY_DAA {
@@ -2313,6 +2431,26 @@ impl ServiceLedger {
                             }
                         }
                         None => None,
+                    }};
+                    let key = self.pending.get_mut(&rh).unwrap().key.as_mut();
+                    let drawn = match key {
+                        Some(key) => {
+                            if key.awaited.take().is_some() {
+                                drawn
+                            } else {
+                                // A control request awaits its key for the whole cohort.
+                                let set = drawn.unwrap_or_else(|| {
+                                    key_holders(traces.and_then(|tr| tr.service_draw).map(|pool| pool(miss_tier)).unwrap_or_default())
+                                });
+                                if !set.is_empty() {
+                                    key.round += 1;
+                                    key.awaited = Some((daa, set));
+                                    continue;
+                                }
+                                Some(set)
+                            }
+                        }
+                        None => drawn,
                     };
                     let req = self.pending.get(&rh).unwrap();
                     let is_drawn = drawn.is_some();
@@ -2882,6 +3020,38 @@ impl ServiceLedger {
         Some(self.pending.get(request_hash)?.parts.as_ref()?.blocks.clone())
     }
 
+    /// Whether `request_hash` awaits the release of its key in `round` to exactly `escrows`
+    /// (ascending); `None` when the request is not pending.
+    pub fn key_release_awaited(&self, request_hash: &[u8; 32], round: u8, escrows: &[Hash]) -> Option<bool> {
+        let key = self.pending.get(request_hash)?.key.as_ref();
+        Some(key.is_some_and(|key| key.awaited.is_some() && key.round == round && key.awaited_escrows() == escrows))
+    }
+
+    /// The release a pending keyless request awaits, if any.
+    pub fn awaited_key(&self, request_hash: &[u8; 32]) -> Option<AwaitedKey> {
+        let key = self.pending.get(request_hash)?.key.as_ref()?;
+        let (since, _) = key.awaited.as_ref()?;
+        Some(AwaitedKey { round: key.round, escrows: key.awaited_escrows(), deadline_daa: since + KEY_RELEASE_WINDOW_DAA })
+    }
+
+    /// The round a pending keyless request draws next, while it awaits no release and may draw.
+    pub fn next_key_round(&self, request_hash: &[u8; 32]) -> Option<u8> {
+        let key = self.pending.get(request_hash)?.key.as_ref()?;
+        (key.awaited.is_none() && key.round < SERVICE_DRAW_ROUNDS).then_some(key.round + 1)
+    }
+
+    /// Key commitment of a pending keyless request.
+    pub fn key_commitment(&self, request_hash: &[u8; 32]) -> Option<KeyCommitmentBytes> {
+        Some(self.pending.get(request_hash)?.key.as_ref()?.commitment)
+    }
+
+    /// Round and carrying block of the last key release accepted for a pending request.
+    pub fn key_release_block(&self, request_hash: &[u8; 32]) -> Option<(u8, Hash)> {
+        let key = self.pending.get(request_hash)?.key.as_ref()?;
+        let round = if key.awaited.is_some() { key.round - 1 } else { key.round };
+        key.block.map(|block| (round, block))
+    }
+
     /// Whether `request_hash` is pending under the service draw rule.
     pub fn request_is_drawn(&self, request_hash: &[u8; 32]) -> bool {
         self.pending.get(request_hash).is_some_and(|r| r.service_draw.is_some())
@@ -3239,7 +3409,11 @@ impl ServiceLedger {
         state.round = round;
         state.drawn.extend(drawn.iter().copied());
         state.drawn.sort_unstable();
-        Some(pool.into_iter().filter(|(id, _, _)| drawn.binary_search(id).is_ok()).map(|(id, escrow, _)| (id, escrow)).collect())
+        pool.retain(|(id, _, _)| drawn.binary_search(id).is_ok());
+        if self.pending.get(rh)?.key.is_some() {
+            return Some(key_holders(pool));
+        }
+        Some(pool.into_iter().map(|(id, escrow, _)| (id, escrow)).collect())
     }
 
     /// Identities whose open audits and unanswered requests leave no room inside
@@ -3284,6 +3458,11 @@ impl ServiceLedger {
         for audit in self.pending.values().filter_map(|r| r.audit.as_ref()) {
             for id in audit.cohort.iter().filter(|id| !audit.responded.contains(id)) {
                 *owed.entry(*id).or_default() += 1;
+            }
+        }
+        for (_, miners) in self.pending.values().filter_map(|r| r.key.as_ref()?.awaited.as_ref()) {
+            for keys in miners.chunk_by(|a, b| a.0 == b.0) {
+                *owed.entry(keys[0].0).or_default() += 1;
             }
         }
         owed.into_iter().filter(|(_, n)| *n >= SERVICE_DRAW_BUSY_REQUESTS).map(|(id, _)| id).collect()
@@ -3487,6 +3666,11 @@ const SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS: u8 = 19;
 /// Sections of version 19 (possibly empty) followed by the KRX rates (`[n: u8] n × [hour: u64]
 /// [rate: u64]`, oldest first).
 const SNAPSHOT_ENCODING_VERSION_KRX_RATES: u8 = 20;
+/// Sections of version 20 (`0xff` in place of the count without rates) followed by the pending
+/// keyless requests (`[n: u32] n × [request_hash: 32] [commitment: 66] [round: u8] [released: u8]
+/// [block: 32 when released] [awaited: u8] when awaited ([since: u64] [k: u32] k × [identity: 32]
+/// [escrow key: 32])`, pending order), not empty.
+const SNAPSHOT_ENCODING_VERSION_KEYS: u8 = 21;
 /// Children an attention phase may commit.
 const MAX_ATTN_CHILDREN: u64 = 1 << 16;
 
@@ -3583,7 +3767,10 @@ impl ServiceLedgerSnapshot {
             self.pending.iter().filter_map(|(rh, r)| r.service_draw.as_ref().map(|d| (rh, d))).collect();
         let split: Vec<(&[u8; 32], &PromptParts)> = self.pending.iter().filter_map(|(rh, r)| r.parts.as_ref().map(|p| (rh, p))).collect();
         let sized: Vec<(&[u8; 32], u32)> = self.pending.iter().filter(|(_, r)| r.prompt_tokens > 0).map(|(rh, r)| (rh, r.prompt_tokens)).collect();
-        let version = if self.krx_rates.is_some() {
+        let keyed: Vec<(&[u8; 32], &RequestKey)> = self.pending.iter().filter_map(|(rh, r)| r.key.as_ref().map(|k| (rh, k))).collect();
+        let version = if !keyed.is_empty() {
+            SNAPSHOT_ENCODING_VERSION_KEYS
+        } else if self.krx_rates.is_some() {
             SNAPSHOT_ENCODING_VERSION_KRX_RATES
         } else if !split.is_empty() || !sized.is_empty() {
             SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
@@ -3917,6 +4104,29 @@ impl ServiceLedgerSnapshot {
                 out.extend_from_slice(&hour.to_le_bytes());
                 out.extend_from_slice(&rate.to_le_bytes());
             }
+        } else if version >= SNAPSHOT_ENCODING_VERSION_KEYS {
+            out.push(0xff);
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_KEYS {
+            out.extend_from_slice(&(keyed.len() as u32).to_le_bytes());
+            for (rh, key) in keyed {
+                out.extend_from_slice(rh);
+                out.extend_from_slice(&key.commitment);
+                out.push(key.round);
+                out.push(key.block.is_some() as u8);
+                if let Some(block) = &key.block {
+                    out.extend_from_slice(&block.as_bytes());
+                }
+                out.push(key.awaited.is_some() as u8);
+                if let Some((since, miners)) = &key.awaited {
+                    out.extend_from_slice(&since.to_le_bytes());
+                    out.extend_from_slice(&(miners.len() as u32).to_le_bytes());
+                    for (id, escrow) in miners {
+                        out.extend_from_slice(&id.as_bytes());
+                        out.extend_from_slice(&escrow.as_bytes());
+                    }
+                }
+            }
         }
         out
     }
@@ -3946,6 +4156,7 @@ impl ServiceLedgerSnapshot {
                 | SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW
                 | SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
                 | SNAPSHOT_ENCODING_VERSION_KRX_RATES
+                | SNAPSHOT_ENCODING_VERSION_KEYS
         ) {
             return Err("unsupported snapshot encoding".into());
         }
@@ -4011,6 +4222,7 @@ impl ServiceLedgerSnapshot {
                 draw: None,
                 service_draw: None,
                 parts: None,
+                key: None,
                 prompt_tokens: 0,
             };
             if snap.pending.insert(rh, req).is_some() {
@@ -4447,11 +4659,48 @@ impl ServiceLedgerSnapshot {
         }
         if version >= SNAPSHOT_ENCODING_VERSION_KRX_RATES {
             let n = r.u8()? as usize;
-            let mut hours = Vec::with_capacity(n);
-            for _ in 0..n {
-                hours.push((r.u64()?, r.u64()?));
+            if version < SNAPSHOT_ENCODING_VERSION_KEYS || n != 0xff {
+                let mut hours = Vec::with_capacity(n);
+                for _ in 0..n {
+                    hours.push((r.u64()?, r.u64()?));
+                }
+                snap.krx_rates = Some(crate::krx_rate::KrxRates::from_hours(hours).ok_or("malformed KRX rate section")?);
             }
-            snap.krx_rates = Some(crate::krx_rate::KrxRates::from_hours(hours).ok_or("malformed KRX rate section")?);
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_KEYS {
+            let n = r.u32()?;
+            if n == 0 {
+                return Err("empty request key section".into());
+            }
+            for _ in 0..n {
+                let rh = r.key()?;
+                let commitment: KeyCommitmentBytes = r.take(66)?.try_into().unwrap();
+                let round = r.u8()?;
+                let flag = |r: &mut Reader| match r.u8()? {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ => Err(String::from("malformed request key section")),
+                };
+                let block = if flag(&mut r)? { Some(r.hash()?) } else { None };
+                let awaited = if flag(&mut r)? {
+                    let since = r.u64()?;
+                    let k = r.u32()? as usize;
+                    if k == 0 || k > KEY_RELEASE_MAX_ESCROWS {
+                        return Err("malformed request key section".into());
+                    }
+                    let miners = (0..k).map(|_| Ok((r.hash()?, r.hash()?))).collect::<Result<Vec<_>, String>>()?;
+                    Some((since, miners))
+                } else {
+                    None
+                };
+                let ok = round <= SERVICE_DRAW_ROUNDS
+                    && (round > 0 || (block.is_none() && awaited.is_none()))
+                    && awaited.as_ref().is_none_or(|(_, miners)| miners.is_sorted_by(|a, b| a < b));
+                match snap.pending.get_mut(&rh) {
+                    Some(p) if ok && p.key.is_none() => p.key = Some(RequestKey { commitment, round, awaited, block }),
+                    _ => return Err("malformed request key section".into()),
+                }
+            }
         }
         if r.pos != bytes.len() {
             return Err("trailing bytes".into());
@@ -6325,6 +6574,9 @@ mod tests {
                     split_prompts: &[],
                     prompt_parts: &[],
                     prompt_tokens: &[],
+                    key_requests: &[],
+                    key_releases: &[],
+                    key_release_valid: &|_, _| false,
                     untraced_silence: false,
                     own_shape: self.own_shape,
                     one_miss: false,
@@ -6968,6 +7220,9 @@ mod tests {
                     split_prompts: &[],
                     prompt_parts: &[],
                     prompt_tokens: &[],
+                    key_requests: &[],
+                    key_releases: &[],
+                    key_release_valid: &|_, _| false,
                     untraced_silence: false,
                     own_shape: false,
                     one_miss: false,
@@ -7890,6 +8145,11 @@ mod tests {
             prompt_parts: Vec<PromptPartEvent>,
             /// Tokens the requests announce.
             prompt_tokens: Vec<([u8; 32], u32)>,
+            /// Commitments of the keyless requests; a release is valid when its block starts with
+            /// the same byte.
+            key_requests: Vec<([u8; 32], KeyCommitmentBytes)>,
+            /// Releases accepted by the next folds.
+            key_releases: Vec<KeyReleaseEvent>,
             /// Tier of the requests.
             tier: u8,
         }
@@ -7920,6 +8180,8 @@ mod tests {
                     split_prompts: Vec::new(),
                     prompt_parts: Vec::new(),
                     prompt_tokens: Vec::new(),
+                    key_requests: Vec::new(),
+                    key_releases: Vec::new(),
                     tier: 0,
                 }
             }
@@ -7987,6 +8249,9 @@ mod tests {
                     split_prompts: &self.split_prompts,
                     prompt_parts: &self.prompt_parts,
                     prompt_tokens: &self.prompt_tokens,
+                    key_requests: &self.key_requests,
+                    key_releases: &self.key_releases,
+                    key_release_valid: &|commitment, i| commitment[0] == self.key_releases[i].block.as_bytes()[0],
                     untraced_silence: self.untraced_silence,
                     own_shape: self.own_shape,
                     one_miss: self.one_miss,
@@ -8656,6 +8921,139 @@ mod tests {
                 assert_eq!(net.ledger.pending, other.ledger.pending);
             }
             assert_eq!(net.ledger.pending_len(), 0);
+        }
+
+        fn keyless_net(n: u8) -> Net {
+            let mut net = draw_net(n);
+            net.key_requests = vec![(RH, [7; 66])];
+            net
+        }
+
+        fn release(net: &Net, valid: bool) -> KeyReleaseEvent {
+            let key = net.ledger.awaited_key(&RH).unwrap();
+            KeyReleaseEvent { request_hash: RH, round: key.round, escrows: key.escrows, block: Hash::from_bytes([if valid { 7 } else { 8 }; 32]) }
+        }
+
+        #[test]
+        fn a_keyless_request_is_armed_by_the_release_of_its_key() {
+            for n in [2u8, 10] {
+                let mut net = keyless_net(n);
+                net.fold(100, chain(1), &[(RH, 256)], &[]);
+                assert_eq!(net.ledger.awaited_key(&RH), None, "drawn by a later block");
+                (101..=111).for_each(|daa| { net.fold(daa, chain(2), &[], &[]); });
+                let key = net.ledger.awaited_key(&RH).unwrap();
+                assert_eq!((key.round, key.escrows.len()), (1, (n as usize).min(SERVICE_DRAW_MINERS)));
+                assert!(cohort(&net, &RH).is_empty());
+                assert_eq!(net.ledger.key_release_block(&RH), None);
+
+                // Neither an invalid release, nor one of another round or set, arms it.
+                let good = release(&net, true);
+                let mut refused = vec![release(&net, false), KeyReleaseEvent { round: 2, ..good.clone() }];
+                refused.push(KeyReleaseEvent { escrows: good.escrows[1..].to_vec(), ..good.clone() });
+                refused.push(KeyReleaseEvent { escrows: (1..=n + 1).map(id).collect(), ..good.clone() });
+                net.key_releases = refused;
+                net.fold(200, chain(3), &[], &[]);
+                assert_eq!(net.ledger.awaited_key(&RH), Some(key.clone()));
+
+                net.key_releases = vec![release(&net, false), good.clone(), good.clone()];
+                net.fold(300, chain(4), &[], &[]);
+                assert_eq!(cohort(&net, &RH), key.escrows);
+                assert!(net.window_end(&RH) > 300, "the window starts at the release");
+                assert_eq!(net.ledger.awaited_key(&RH), None);
+                assert_eq!(net.ledger.key_release_block(&RH), Some((1, good.block)));
+                assert_eq!(net.ledger.key_release_awaited(&RH, 1, &good.escrows), Some(false));
+            }
+        }
+
+        #[test]
+        fn nobody_is_struck_when_the_key_is_never_released() {
+            let mut net = keyless_net(10);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            let mut struck = 0;
+            for daa in 101..=100 + SERVICE_DRAW_DELAY_DAA + KEY_RELEASE_WINDOW_DAA + 5 {
+                struck += net.fold(daa, chain(2), &[], &[]).misses.len();
+            }
+            assert_eq!((struck, net.ledger.pending_len()), (0, 0));
+        }
+
+        #[test]
+        fn a_silent_round_awaits_the_key_for_other_miners() {
+            let mut net = keyless_net(10);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            let (mut daa, mut seen) = (101, std::collections::BTreeSet::new());
+            for round in 1..=SERVICE_DRAW_ROUNDS {
+                while net.ledger.awaited_key(&RH).is_none() {
+                    net.fold(daa, chain(round), &[], &[]);
+                    daa += 1;
+                }
+                let good = release(&net, true);
+                assert_eq!(good.round, round);
+                assert!(good.escrows.iter().all(|e| seen.insert(*e)), "never drawn twice");
+                net.key_releases = vec![good.clone()];
+                net.fold(daa, chain(round), &[], &[]);
+                net.key_releases.clear();
+                assert_eq!(cohort(&net, &RH), good.escrows);
+                daa = net.window_end(&RH) + 1;
+                assert_eq!(Net::struck(&net.fold(daa, chain(round), &[], &[])), good.escrows);
+                daa += 1;
+            }
+            assert_eq!(net.ledger.pending_len(), 0);
+        }
+
+        #[test]
+        fn a_keyless_control_request_awaits_its_key_for_the_whole_cohort() {
+            let mut net = keyless_net(10);
+            net.control = vec![RH];
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            assert_eq!(net.ledger.awaited_key(&RH).unwrap().escrows, (1..=10).map(id).collect::<Vec<_>>());
+            net.key_releases = vec![release(&net, true)];
+            net.fold(102, chain(2), &[], &[]);
+            assert_eq!(cohort(&net, &RH).len(), 10);
+        }
+
+        #[test]
+        fn a_keyless_request_resumes_from_a_snapshot_at_every_step() {
+            let reserve = Some(crate::coinbase::TierReserve { reserve: 1, ask_average: 1 });
+            let (mut net, mut other) = (keyless_net(20), keyless_net(20));
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            let mut daa = 100;
+            let (mut awaited, mut armed) = (0, 0);
+            for step in 0..60u8 {
+                let rates = (step % 2 == 0).then(crate::krx_rate::KrxRates::default);
+                let snap = ServiceLedgerSnapshot { tier_reserve: reserve, krx_rates: rates, ..net.ledger.snapshot() };
+                let bytes = snap.to_bytes();
+                let parsed = ServiceLedgerSnapshot::from_bytes(&bytes).unwrap();
+                assert_eq!(parsed, snap);
+                if net.ledger.pending_len() > 0 {
+                    assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_KEYS);
+                    (1..60).for_each(|cut| assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - cut]).is_err()));
+                }
+                other.ledger.restore_snapshot(&parsed);
+                let releases = net.ledger.awaited_key(&RH).map(|_| release(&net, true));
+                awaited += releases.is_some() as u32;
+                net.key_releases = releases.into_iter().collect();
+                other.key_releases = net.key_releases.clone();
+                daa = net.ledger.pending.get(&RH).and_then(|r| r.audit.as_ref()).map_or(daa + 4, |a| { armed += 1; a.window_end_daa + 1 });
+                let (a, b) = (net.fold(daa, chain(step), &[], &[]), other.fold(daa, chain(step), &[], &[]));
+                assert_eq!(Net::struck(&a), Net::struck(&b));
+                assert_eq!(net.ledger.pending, other.ledger.pending);
+            }
+            assert_eq!((net.ledger.pending_len(), awaited, armed), (0, 3, 3));
+        }
+
+        #[test]
+        fn a_release_never_goes_past_its_escrow_keys() {
+            let key = |i: u16, k: u16| Hash::from_u64_word(((i as u64) << 32) | k as u64 + 1);
+            let pool = |ids: u16, keys: u16| -> Vec<(Hash, Hash, u64)> {
+                (0..ids).flat_map(|i| (0..keys).map(move |k| (key(i, 9_999), key(i, k), k as u64))).collect()
+            };
+            assert_eq!(key_holders(pool(3, 5)).len(), 15);
+            let kept = key_holders(pool(3, 200));
+            assert_eq!(kept.len(), 126);
+            assert!((0..3).all(|i| kept.contains(&(key(i, 9_999), key(i, 199))) && !kept.contains(&(key(i, 9_999), key(i, 0)))));
+            assert_eq!(key_holders(pool(200, 2)).len(), KEY_RELEASE_MAX_ESCROWS);
+            assert!(key_holders(Vec::new()).is_empty());
         }
 
         #[test]

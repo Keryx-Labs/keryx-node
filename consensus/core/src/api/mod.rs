@@ -9,7 +9,7 @@ use crate::{
     block::{Block, BlockTemplate, TemplateBuildMode, TemplateTransactionSelector, VirtualStateApproxId},
     blockstatus::BlockStatus,
     coinbase::MinerData,
-    collateral::{ServiceProvidersSnapshot, ServiceStrikesSnapshot},
+    collateral::{AwaitedKey, KeyReleaseUse, ServiceProvidersSnapshot, ServiceStrikesSnapshot},
     daa_score_timestamp::DaaScoreTimestamp,
     errors::{
         block::{BlockProcessResult, RuleError},
@@ -269,10 +269,29 @@ pub trait ConsensusApi: Send + Sync {
         false
     }
 
+    /// What the key release `payload` of a request part transaction is worth; `None` when it is
+    /// not one the ledger may take.
+    fn key_release_use(&self, payload: &[u8]) -> Option<KeyReleaseUse> {
+        let _ = payload;
+        None
+    }
+
+    /// The key release the request `request_hash` awaits, if any.
+    fn get_awaited_key(&self, request_hash: &[u8; 32]) -> Option<AwaitedKey> {
+        let _ = request_hash;
+        None
+    }
+
     /// Whether the ledger still misses the part `index` of `request_hash`, committed to as
     /// `part_hash`; `None` when it does not hold the request.
     fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
         let _ = (request_hash, index, part_hash);
+        None
+    }
+
+    /// The key of a pending keyless request, as far as it was released.
+    fn request_key(&self, request_hash: &[u8; 32]) -> Option<crate::collateral::RequestKeyInfo> {
+        let _ = request_hash;
         None
     }
 

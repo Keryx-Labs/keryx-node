@@ -233,6 +233,11 @@ impl ConsensusSessionOwned {
         self.consensus.awaited_requests(escrow_pubkey, request_hashes)
     }
 
+    /// The key of a pending keyless request, as far as it was released.
+    pub async fn async_get_request_key(&self, request_hash: [u8; 32]) -> Option<keryx_consensus_core::collateral::RequestKeyInfo> {
+        self.clone().spawn_blocking(move |c| c.request_key(&request_hash)).await
+    }
+
     /// The sealed prompt of a pending request sent in parts.
     pub async fn async_get_request_prompt(&self, request_hash: [u8; 32]) -> Option<keryx_consensus_core::collateral::RequestPrompt> {
         self.clone().spawn_blocking(move |c| c.request_prompt(&request_hash)).await

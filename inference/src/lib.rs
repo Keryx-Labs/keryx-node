@@ -10,11 +10,12 @@ pub mod ai_payload;
 pub mod fraud_proof;
 pub mod model;
 pub mod model_fixed;
+pub mod key_release;
 pub mod private;
 pub mod task;
 
 pub use ai_payload::{
-    AiRequestPart, AiRequestPayload, AiResponder, AiResponsePayload, AiChallengePayload, TraceCommitment,
+    AiKeyRelease, AiRequestPart, AiRequestPayload, KEY_RELEASE_PART_INDEX, AiResponder, AiResponsePayload, AiChallengePayload, TraceCommitment,
     AI_REQUEST_HEADER_LEN, MIN_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN, MAX_AI_REQUEST_PAYLOAD_LEN_H19,
     MIN_AI_REQUEST_PRIORITY_FEE, INFERENCE_REWARD_TOKEN_STEP,
     AI_RESPONSE_PAYLOAD_LEN, AI_RESPONSE_PAYLOAD_V2_LEN,
@@ -27,8 +28,8 @@ pub use ai_payload::{
 };
 pub use fraud_proof::{verify_fraud_proof, compute_ai_commitment, FraudProofResult, FRAUD_PROOF_LEN};
 pub use private::{
-    escrow_pubkey_of, max_private_prompt_len, max_private_prompt_len_h19, open_request, open_request_parts, open_response, part_hash, seal_request, seal_request_h19, seal_request_in_parts, seal_request_v1, seal_request_v1_with_rng, seal_request_with_rng, seal_response,
-    seal_response_with_rng, OpenedRequest, PrivateError, PrivateRecipient, PrivateRequestEnvelope, PrivateRequestSecret, ResponseKey,
+    escrow_pubkey_of, max_private_prompt_len, max_private_prompt_len_h19, open_request, open_request_parts, open_response, part_hash, seal_request, seal_request_h19, seal_request_keyless, open_request_keyless, seal_request_in_parts, seal_request_v1, seal_request_v1_with_rng, seal_request_with_rng, seal_response,
+    seal_response_with_rng, OpenedRequest, KeylessHeader, PrivateError, PrivateRecipient, PrivateRequestEnvelope, PrivateRequestSecret, ResponseKey,
     PrivateResponseEnvelope, SplitPrompt, MAX_PRIVATE_RECIPIENTS, PRIVATE_MAGIC, PRIVATE_VERSION, PRIVATE_VERSION_SIZED, PRIVATE_VERSION_SPLIT,
 };
 

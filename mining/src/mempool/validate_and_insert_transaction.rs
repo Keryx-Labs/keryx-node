@@ -17,7 +17,8 @@ use keryx_consensus_core::{
     tx::{MutableTransaction, Transaction, TransactionId, TransactionOutpoint, UtxoEntry},
 };
 use keryx_core::{debug, info};
-use keryx_inference::{AiChallengePayload, AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, part_hash};
+use keryx_consensus_core::collateral::KeyReleaseUse;
+use keryx_inference::{AiChallengePayload, AiKeyRelease, AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, part_hash};
 use keryx_verifiable_inference::opening::{SignedPayload, attn_path, seed_block};
 use rand::{Rng, seq::SliceRandom};
 use std::sync::Arc;
@@ -370,11 +371,23 @@ impl Mempool {
     }
 
     fn request_part_wanted(&self, consensus: &dyn ConsensusApi, tx: &Transaction) -> bool {
+        if AiKeyRelease::is_release(&tx.payload) {
+            return consensus.key_release_use(&tx.payload).is_some() && !self.holds_other_release(tx);
+        }
         let Some(part) = AiRequestPart::deserialize(&tx.payload) else { return false };
         let hash = part_hash(&part.data);
         consensus.prompt_part_awaited(&part.request_txid, part.index, &hash).unwrap_or_else(|| {
             self.ai_split_requests.get(&part.request_txid).is_some_and(|(parts, _)| parts.get(part.index as usize) == Some(&hash))
         })
+    }
+
+    /// Whether another release of the same request and round is in the mempool.
+    fn holds_other_release(&self, tx: &Transaction) -> bool {
+        self.ai_request_parts
+            .iter()
+            .filter(|id| **id != tx.id())
+            .filter_map(|id| self.transaction_pool.get(id))
+            .any(|other| other.mtx.tx.payload.get(..33) == tx.payload.get(..33))
     }
 
     /// Request parts in the mempool that are of no use anymore.
@@ -487,6 +500,9 @@ impl Mempool {
             return self.opening_awaited(consensus, tx);
         }
         if tx.is_ai_request_part() {
+            if AiKeyRelease::is_release(&tx.payload) {
+                return consensus.key_release_use(&tx.payload) == Some(KeyReleaseUse::Awaited);
+            }
             return AiRequestPart::deserialize(&tx.payload)
                 .is_some_and(|p| consensus.prompt_part_awaited(&p.request_txid, p.index, &part_hash(&p.data)) == Some(true));
         }

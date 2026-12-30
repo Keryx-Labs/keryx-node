@@ -255,6 +255,14 @@ impl Rpc {
                 let result = rpc.get_request_prompt_call(None, GetRequestPromptRequest { request_hash }).await?;
                 self.println(&ctx, result);
             }
+            RpcApiOps::GetRequestKey => {
+                if argv.is_empty() {
+                    return Err(Error::custom("Missing request transaction id argument"));
+                }
+                let request_hash = RpcHash::from_hex(argv.remove(0).as_str())?;
+                let result = rpc.get_request_key_call(None, GetRequestKeyRequest { request_hash }).await?;
+                self.println(&ctx, result);
+            }
             RpcApiOps::GetTierReserve => {
                 let result = rpc.get_tier_reserve_call(None, GetTierReserveRequest::default()).await?;
                 self.println(&ctx, result);

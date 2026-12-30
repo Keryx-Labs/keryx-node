@@ -555,6 +555,14 @@ async fn sanity_test() {
                 })
             }
 
+            KaspadPayloadOps::GetRequestKey => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    let response = rpc_client.get_request_key_call(None, GetRequestKeyRequest::default()).await.unwrap();
+                    assert!(!response.pending && response.awaited_escrows.is_empty() && response.release.is_empty());
+                })
+            }
+
             KaspadPayloadOps::GetRequestPrompt => {
                 let rpc_client = client.clone();
                 tst!(op, {

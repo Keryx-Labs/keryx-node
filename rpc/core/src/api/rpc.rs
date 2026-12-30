@@ -516,6 +516,16 @@ pub trait RpcApi: Sync + Send + AnySync {
         request: GetKrxRateRequest,
     ) -> RpcResult<GetKrxRateResponse>;
 
+    /// The key of the pending request `request_hash`, when it is sealed without recipients.
+    async fn get_request_key(&self, request_hash: RpcHash) -> RpcResult<GetRequestKeyResponse> {
+        self.get_request_key_call(None, GetRequestKeyRequest { request_hash }).await
+    }
+    async fn get_request_key_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetRequestKeyRequest,
+    ) -> RpcResult<GetRequestKeyResponse>;
+
     /// The sealed prompt of the pending request `request_hash`, when it is sent in parts.
     async fn get_request_prompt(&self, request_hash: RpcHash) -> RpcResult<GetRequestPromptResponse> {
         self.get_request_prompt_call(None, GetRequestPromptRequest { request_hash }).await

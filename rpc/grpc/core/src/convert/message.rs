@@ -526,6 +526,21 @@ from!(item: RpcResult<&keryx_rpc_core::GetKrxRateResponse>, protowire::GetKrxRat
     }
 });
 
+from!(item: &keryx_rpc_core::GetRequestKeyRequest, protowire::GetRequestKeyRequestMessage, {
+    Self { request_hash: item.request_hash.to_string() }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetRequestKeyResponse>, protowire::GetRequestKeyResponseMessage, {
+    Self {
+        pending: item.pending,
+        awaited_round: item.awaited_round,
+        awaited_escrows: item.awaited_escrows.iter().map(|e| e.to_string()).collect(),
+        deadline_daa: item.deadline_daa,
+        released_round: item.released_round,
+        release: item.release.clone(),
+        error: None,
+    }
+});
+
 from!(item: &keryx_rpc_core::GetRequestPromptRequest, protowire::GetRequestPromptRequestMessage, {
     Self { request_hash: item.request_hash.to_string() }
 });
@@ -1232,6 +1247,20 @@ try_from!(item: &protowire::GetKrxRateResponseMessage, RpcResult<keryx_rpc_core:
         active: item.active,
         rate: item.rate,
         accepted_rate: item.accepted_rate,
+    }
+});
+
+try_from!(item: &protowire::GetRequestKeyRequestMessage, keryx_rpc_core::GetRequestKeyRequest, {
+    Self { request_hash: RpcHash::from_str(&item.request_hash)? }
+});
+try_from!(item: &protowire::GetRequestKeyResponseMessage, RpcResult<keryx_rpc_core::GetRequestKeyResponse>, {
+    Self {
+        pending: item.pending,
+        awaited_round: item.awaited_round,
+        awaited_escrows: item.awaited_escrows.iter().map(|e| RpcHash::from_str(e)).collect::<Result<Vec<_>, _>>()?,
+        deadline_daa: item.deadline_daa,
+        released_round: item.released_round,
+        release: item.release.clone(),
     }
 });
 
