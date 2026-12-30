@@ -942,8 +942,9 @@ impl VirtualStateProcessor {
             let attn_at = |at: u64| self.attention_activation.is_active(at);
             let tier = |t: u8, at: u64| {
                 if h14 {
-                    trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at), Lineup::at(self.h18_activation, self.h19_activation, at))
-                        .map(|rules| rules.with_h19(self.h19_activation.is_active(at)))
+                    let lineup = Lineup::at(self.h18_activation, self.h19_activation, at);
+                    trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at), lineup)
+                        .map(|rules| rules.with_h19(self.h19_activation.is_active(at)).with_ignition(t, lineup, self.ignition_activation.is_active(at)))
                 } else {
                     None
                 }

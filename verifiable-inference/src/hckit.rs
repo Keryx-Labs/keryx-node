@@ -96,6 +96,10 @@ pub struct Faults {
     pub post_as_pre: bool,
     /// Under single-pass mixes, each half reads the `pre` of its own mix.
     pub own_pre: bool,
+    /// The FFN output is left out of the residual combination.
+    pub dropped_ffn: bool,
+    /// Factor on the residual after the first attention half; 0 = none.
+    pub inflated: f32,
 }
 
 impl Default for HcTier {
@@ -111,6 +115,11 @@ impl HcTier {
 
     /// A tier of single-pass mixes when `lag`.
     pub fn with_lag(lag: bool) -> Self {
+        Self::with_embd_scale(lag, 0.02)
+    }
+
+    /// A tier whose embedding rows are quantized at `embd_scale`.
+    pub fn with_embd_scale(lag: bool, embd_scale: f32) -> Self {
         let mut weights: Vec<u8> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
         let push = |weights: &mut Vec<u8>, bytes: Vec<u8>| {
@@ -158,7 +167,7 @@ impl HcTier {
                 entries.push(base(format!("blk.{l}.{name}.weight"), manifest::ROLE_PRODUCT, quant::Q8_0, k, m, off, n, k / 32 * 34, chain));
             }
         }
-        let (off, n) = push(&mut weights, q8_0_rows(3, VOCAB, D, 0.02));
+        let (off, n) = push(&mut weights, q8_0_rows(3, VOCAB, D, embd_scale));
         entries.push(base("token_embd.weight".into(), manifest::ROLE_EMBD, quant::Q8_0, D, VOCAB, off, n, D / 32 * 34, Chain::None));
         for l in 0..N_LAYERS {
             for (i, (name, k)) in [("attn_norm", D), ("ffn_norm", D), ("hc_attn_base", N_MIX), ("hc_ffn_base", N_MIX)].iter().enumerate() {
@@ -220,7 +229,7 @@ impl HcTier {
     }
 
     pub fn chain_ctx(&self) -> ChainCtx {
-        ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ChainCtx { resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: N_LAYERS as u32,
             layer_base: LAYERS as u32,
             embd_entry: EMBD as u32,
@@ -288,15 +297,19 @@ impl HcTier {
                     let x: Vec<f32> = (0..D).map(|j| (0..N_HC).map(|s| w_in[s] * r[s * D + j] as f64).sum::<f64>() as f32).collect();
                     let x_q = q8_1_row(&chain::rms_norm(&x, &self.f32_tensor(nrm), EPS));
                     let o = self.matvec(rank(l, x_p), &x_q);
-                    let next: Vec<f32> = (0..N_HC)
+                    let o_in = if faults.dropped_ffn && half == Resid::Out { vec![0f32; D] } else { o.clone() };
+                    let mut next: Vec<f32> = (0..N_HC)
                         .flat_map(|dst| {
-                            let (m, r, o) = (&m, &r, &o);
+                            let (m, r, o) = (&m, &r, &o_in);
                             (0..D).map(move |j| {
                                 let c = |src: usize| if faults.transposed_comb { m.comb[src + N_HC * dst] } else { m.comb[dst + N_HC * src] };
                                 (m.post[dst] * o[j] as f64 + (0..N_HC).map(|src| c(src) * r[src * D + j] as f64).sum::<f64>()) as f32
                             })
                         })
                         .collect();
+                    if faults.inflated != 0.0 && l == 0 && half == Resid::Attn {
+                        next.iter_mut().for_each(|v| *v *= faults.inflated);
+                    }
                     leaves[2 * rank(l, fn_p)] = in_layout(&x_hc, layout);
                     leaves[2 * rank(l, fn_p) + 1] = bytes(&mixes);
                     leaves[2 * rank(l, x_p)] = in_layout(&x_q, layout);
@@ -548,6 +561,57 @@ mod tests {
         }
         assert!(kinds.iter().all(|&n| n > 0), "{kinds:?}");
         assert!(sites.iter().any(|s| s.2) && sites.iter().any(|s| !s.2) && sites.iter().any(|s| s.3 % 2 == 1), "{sites:?}");
+    }
+
+    /// Openings of `trace` that pass and that are refused over every seed, at the bound `max`.
+    fn verdicts(tier: &HcTier, trace: &HcTrace, max: f64) -> (usize, usize) {
+        let (tc, cc, rc) = (tier.tier(), ChainCtx { resid_rms_max: max, ..tier.chain_ctx() }, response(trace));
+        let (mut passed, mut refused) = (0, 0);
+        let mut count = |ok: Result<(), Fail>| match ok {
+            Ok(()) => passed += 1,
+            Err(Fail::Mismatch) => refused += 1,
+            Err(e) => panic!("{e:?}"),
+        };
+        for seed in seeds() {
+            for i in 0..draw::POINTS {
+                let (p, tok, link) = tier.open_point(trace, &seed, i);
+                count(verify_chain_point(&tc, &cc, &rc, &seed, i, &p, tok, &link, None).map(|_| ()));
+            }
+            count(verify_resid_point(&tc, &cc, &rc, &seed, &tier.open_resid(trace, &seed)));
+        }
+        (passed, refused)
+    }
+
+    #[test]
+    fn a_large_residual_passes_only_under_the_bound_of_its_tier() {
+        for lag in [false, true] {
+            let tier = HcTier::with_embd_scale(lag, 100.0);
+            let trace = tier.trace(&tokens(), 12, Faults::default());
+            let (np, nl) = (N_PRODUCTS as u64, N_LAYERS as u64);
+            let last = &trace.positions[0].leaves[chain::resid_leaf(np, nl - 1, Resid::Out) as usize];
+            let v: Vec<f32> = last.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            let rms = chain::rms(&v);
+            assert!((2.0 * chain::RESID_RMS_MAX..32_768.0).contains(&rms), "{rms}");
+            assert!(verdicts(&tier, &trace, chain::RESID_RMS_MAX).1 > 0);
+            assert_eq!(verdicts(&tier, &trace, 32_768.0).1, 0);
+        }
+    }
+
+    #[test]
+    fn a_forged_residual_is_refused_whatever_the_bound() {
+        for (embd_scale, faults) in [
+            (0.02, Faults { inflated: 1_000.0, ..Default::default() }),
+            (0.02, Faults { inflated: 1.001, ..Default::default() }),
+            (0.02, Faults { dropped_ffn: true, ..Default::default() }),
+            (100.0, Faults { inflated: 1.001, ..Default::default() }),
+            (100.0, Faults { dropped_ffn: true, ..Default::default() }),
+        ] {
+            let tier = HcTier::with_embd_scale(false, embd_scale);
+            let trace = tier.trace(&tokens(), 12, faults);
+            let (passed, refused) = verdicts(&tier, &trace, 32_768.0);
+            eprintln!("embedding {embd_scale}, inflated {}, dropped {}: {passed} passed, {refused} refused", faults.inflated, faults.dropped_ffn);
+            assert!(refused > 0);
+        }
     }
 
     #[test]
@@ -835,7 +899,7 @@ mod moe_tests {
             n_entries: entries.len() as u64,
             n_products: np,
         };
-        let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 9, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: U as u32, n_attn: 0, n_recur: 0, seq_heads: 0 };
+        let ctx = ChainCtx { resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 9, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: U as u32, n_attn: 0, n_recur: 0, seq_heads: 0 };
 
         // FFN half of the layer: streams after attention, their mix, then the routed FFN.
         let r: Vec<f32> = vecf(3, N_HC * D, 2.0);

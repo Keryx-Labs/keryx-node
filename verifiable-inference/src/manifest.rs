@@ -1752,7 +1752,7 @@ mod tests {
             e
         };
         let ctx = crate::chain::ChainCtx {
-            output_role_feed: false, recur_out_f16: true, n_sel: n_attn + n_ple, n_comp: 0, n_engram: n_ple, n_moe_out: 0, n_layers: layers.len() as u32, layer_base,
+            resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: true, n_sel: n_attn + n_ple, n_comp: 0, n_engram: n_ple, n_moe_out: 0, n_layers: layers.len() as u32, layer_base,
             embd_entry: np, eps: 1e-6, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn, n_recur: layers.len() as u32 - n_attn,
             seq_heads: layers.iter().filter_map(|l| l.recur).map(|r| r.n_v_heads).max().unwrap(),
         };
