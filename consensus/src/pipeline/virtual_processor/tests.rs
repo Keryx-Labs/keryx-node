@@ -2227,6 +2227,25 @@ async fn reward_mint_window_is_the_same_off_the_committed_chain() {
     assert_eq!(vp.service_reward_mints_for(on_chain), off_chain);
 }
 
+#[tokio::test]
+async fn inference_rewards_are_read_by_request() {
+    use crate::model::stores::service_reward::RewardKey;
+    use keryx_consensus_core::{api::ConsensusApi, collateral::RewardEntry, tx::ScriptPublicKey};
+
+    let config = ConfigBuilder::new(MAINNET_PARAMS).skip_proof_of_work().build();
+    let ctx = TestContext::new(TestConsensus::new(&config));
+    let entry = |winner: u8, spk| RewardEntry { winner: Hash::from_bytes([winner; 32]), amount: 1_000_000, daa: 42, spk };
+    let paid = entry(1, Some(ScriptPublicKey::from_vec(0, vec![0x20; 34])));
+    let burned = entry(2, None);
+    let store = ctx.consensus.virtual_processor().service_reward_store.clone();
+    store.set(RewardKey([8; 32]), paid.clone()).unwrap();
+    store.set(RewardKey([9; 32]), burned.clone()).unwrap();
+
+    let rewards = ctx.consensus.inference_rewards(&[[9; 32], [7; 32], [8; 32]]);
+    assert_eq!(rewards, vec![([9; 32], burned), ([8; 32], paid)]);
+    assert!(ctx.consensus.inference_rewards(&[]).is_empty());
+}
+
 /// Inside the post-import catch-up window the node trusts the coinbase: a window floor below
 /// retention clamps at the pruning point instead of panicking (the debug dump path), while the
 /// template path anchors its window at the node's own pruning point, which the selected-chain

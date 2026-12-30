@@ -496,6 +496,16 @@ pub trait RpcApi: Sync + Send + AnySync {
         request: GetAwaitedOpeningsRequest,
     ) -> RpcResult<GetAwaitedOpeningsResponse>;
 
+    /// The finalized reward wins among `request_hashes`: winner identity, amount and DAA score.
+    async fn get_inference_rewards(&self, request_hashes: Vec<RpcHash>) -> RpcResult<GetInferenceRewardsResponse> {
+        self.get_inference_rewards_call(None, GetInferenceRewardsRequest { request_hashes }).await
+    }
+    async fn get_inference_rewards_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetInferenceRewardsRequest,
+    ) -> RpcResult<GetInferenceRewardsResponse>;
+
     /// The tier reserve after chain block `block_hash` (the sink when `None`).
     async fn get_tier_reserve(&self, block_hash: Option<RpcHash>) -> RpcResult<GetTierReserveResponse> {
         self.get_tier_reserve_call(None, GetTierReserveRequest { block_hash }).await

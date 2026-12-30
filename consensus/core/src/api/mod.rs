@@ -343,6 +343,12 @@ pub trait ConsensusApi: Send + Sync {
         Err(crate::errors::consensus::ConsensusError::General("the KRX rate is not available"))
     }
 
+    /// The finalized reward wins of `request_hashes`; a request without one is absent.
+    fn inference_rewards(&self, request_hashes: &[[u8; 32]]) -> Vec<([u8; 32], crate::collateral::RewardEntry)> {
+        let _ = request_hashes;
+        Vec::new()
+    }
+
     /// The tier reserve state after chain block `hash` (the sink when `None`): the block, its DAA
     /// score and its reserve, `None` before the reserve rule.
     fn tier_reserve(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<crate::coinbase::TierReserve>)> {

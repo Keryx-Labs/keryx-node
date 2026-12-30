@@ -72,6 +72,7 @@ impl Factory {
                 GetKrxRate,
                 GetRequestPrompt,
                 GetRequestKey,
+                GetInferenceRewards,
                 GetBalanceByAddress,
                 GetBalancesByAddresses,
                 GetSinkBlueScore,

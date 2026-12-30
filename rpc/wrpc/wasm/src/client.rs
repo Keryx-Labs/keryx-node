@@ -953,6 +953,9 @@ build_wrpc_wasm_bindgen_interface!(
         GetRequestPrompt,
         /// Retrieves the key of a pending request sealed without recipients.
         GetRequestKey,
+        /// Retrieves the finalized reward wins of a set of requests: winner
+        /// identity, amount and DAA score.
+        GetInferenceRewards,
         /// Retrieves information about the peers connected to the Kaspa node.
         /// Returned information: Peer ID, IP address and port, connection
         /// status, protocol version.

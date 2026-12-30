@@ -636,6 +636,7 @@ impl RpcApi for KaspaRpcClient {
             GetKrxRate,
             GetRequestPrompt,
             GetRequestKey,
+            GetInferenceRewards,
             GetBlock,
             GetBlockCount,
             GetBlockDagInfo,

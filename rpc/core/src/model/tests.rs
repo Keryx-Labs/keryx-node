@@ -1255,6 +1255,31 @@ mod mockery {
 
     test!(GetAwaitedOpeningsResponse);
 
+    impl Mock for GetInferenceRewardsRequest {
+        fn mock() -> Self {
+            GetInferenceRewardsRequest { request_hashes: vec![mock(), mock()] }
+        }
+    }
+
+    test!(GetInferenceRewardsRequest);
+
+    impl Mock for GetInferenceRewardsResponse {
+        fn mock() -> Self {
+            GetInferenceRewardsResponse {
+                virtual_daa_score: mock(),
+                rewards: vec![RpcInferenceReward {
+                    request_hash: mock(),
+                    winner: mock(),
+                    amount: mock(),
+                    won_daa: mock(),
+                    burned: true,
+                }],
+            }
+        }
+    }
+
+    test!(GetInferenceRewardsResponse);
+
     impl Mock for GetTierReserveRequest {
         fn mock() -> Self {
             GetTierReserveRequest { block_hash: Some(mock()) }

@@ -263,6 +263,15 @@ impl Rpc {
                 let result = rpc.get_request_key_call(None, GetRequestKeyRequest { request_hash }).await?;
                 self.println(&ctx, result);
             }
+            RpcApiOps::GetInferenceRewards => {
+                if argv.is_empty() {
+                    return Err(Error::custom("Missing request transaction id argument"));
+                }
+                let request_hashes =
+                    argv.drain(..).map(|h| RpcHash::from_hex(h.as_str())).collect::<std::result::Result<Vec<_>, _>>()?;
+                let result = rpc.get_inference_rewards_call(None, GetInferenceRewardsRequest { request_hashes }).await?;
+                self.println(&ctx, result);
+            }
             RpcApiOps::GetTierReserve => {
                 let result = rpc.get_tier_reserve_call(None, GetTierReserveRequest::default()).await?;
                 self.println(&ctx, result);

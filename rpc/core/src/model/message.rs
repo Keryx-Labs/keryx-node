@@ -2196,6 +2196,69 @@ impl Deserializer for GetAwaitedOpeningsResponse {
     }
 }
 
+/// The finalized reward win of a request.
+#[derive(Clone, Debug, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcInferenceReward {
+    pub request_hash: RpcHash,
+    /// Identity of the winner.
+    pub winner: RpcHash,
+    /// In sompi.
+    pub amount: u64,
+    /// DAA score of the win; the coinbase pays it once finality-deep.
+    pub won_daa: u64,
+    /// Whether the reward stays burned, the winner having no known payout script.
+    pub burned: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetInferenceRewardsRequest {
+    pub request_hashes: Vec<RpcHash>,
+}
+
+impl Serializer for GetInferenceRewardsRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(Vec<RpcHash>, &self.request_hashes, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetInferenceRewardsRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let request_hashes = load!(Vec<RpcHash>, reader)?;
+        Ok(Self { request_hashes })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetInferenceRewardsResponse {
+    pub virtual_daa_score: u64,
+    /// The queried requests with a finalized win.
+    pub rewards: Vec<RpcInferenceReward>,
+}
+
+impl Serializer for GetInferenceRewardsResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(u64, &self.virtual_daa_score, writer)?;
+        store!(Vec<RpcInferenceReward>, &self.rewards, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetInferenceRewardsResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let virtual_daa_score = load!(u64, reader)?;
+        let rewards = load!(Vec<RpcInferenceReward>, reader)?;
+        Ok(Self { virtual_daa_score, rewards })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetTierReserveRequest {

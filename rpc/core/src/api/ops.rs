@@ -162,6 +162,8 @@ pub enum RpcApiOps {
     GetKrxRate = 162,
     /// Key of a pending request sealed without recipients
     GetRequestKey = 163,
+    /// Finalized reward wins of a set of requests
+    GetInferenceRewards = 164,
 }
 
 impl RpcApiOps {

@@ -1190,6 +1190,37 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         Ok(GetAwaitedOpeningsResponse { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked, undrawn_requests })
     }
 
+    async fn get_inference_rewards_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetInferenceRewardsRequest,
+    ) -> RpcResult<GetInferenceRewardsResponse> {
+        const MAX_REQUESTS: usize = 1_024;
+        if request.request_hashes.len() > MAX_REQUESTS {
+            return Err(RpcError::General(format!("at most {MAX_REQUESTS} request hashes per call")));
+        }
+        let lookups = AWAITED_LOOKUPS_PER_CALL + request.request_hashes.len() as u32;
+        if !self.awaited_lookups.try_take(connection.and_then(|c| c.peer_ip()), lookups) {
+            return Err(RpcError::General("too many lookups from this address, retry later".to_string()));
+        }
+        let hashes = request.request_hashes.iter().map(|h| h.as_bytes()).collect();
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let virtual_daa_score = session.get_virtual_daa_score();
+        let rewards = session
+            .async_get_inference_rewards(hashes)
+            .await
+            .into_iter()
+            .map(|(request_hash, reward)| RpcInferenceReward {
+                request_hash: RpcHash::from_bytes(request_hash),
+                winner: reward.winner,
+                amount: reward.amount,
+                won_daa: reward.daa,
+                burned: reward.spk.is_none(),
+            })
+            .collect();
+        Ok(GetInferenceRewardsResponse { virtual_daa_score, rewards })
+    }
+
     async fn get_tier_reserve_call(
         &self,
         _connection: Option<&DynRpcConnection>,

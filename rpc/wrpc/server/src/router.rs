@@ -50,6 +50,7 @@ impl Router {
                 GetKrxRate,
                 GetRequestPrompt,
                 GetRequestKey,
+                GetInferenceRewards,
                 GetBlock,
                 GetBlockCount,
                 GetBlockDagInfo,

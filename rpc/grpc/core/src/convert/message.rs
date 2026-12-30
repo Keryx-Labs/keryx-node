@@ -499,6 +499,27 @@ from!(item: RpcResult<&keryx_rpc_core::GetAwaitedOpeningsResponse>, protowire::G
     }
 });
 
+from!(item: &keryx_rpc_core::GetInferenceRewardsRequest, protowire::GetInferenceRewardsRequestMessage, {
+    Self { request_hashes: item.request_hashes.iter().map(|h| h.to_string()).collect() }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetInferenceRewardsResponse>, protowire::GetInferenceRewardsResponseMessage, {
+    Self {
+        virtual_daa_score: item.virtual_daa_score,
+        rewards: item
+            .rewards
+            .iter()
+            .map(|r| protowire::InferenceRewardMessage {
+                request_hash: r.request_hash.to_string(),
+                winner: r.winner.to_string(),
+                amount: r.amount,
+                won_daa: r.won_daa,
+                burned: r.burned,
+            })
+            .collect(),
+        error: None,
+    }
+});
+
 from!(item: &keryx_rpc_core::GetTierReserveRequest, protowire::GetTierReserveRequestMessage, {
     Self { block_hash: item.block_hash.map(|h| h.to_string()).unwrap_or_default() }
 });
@@ -1222,6 +1243,28 @@ try_from!(item: &protowire::GetAwaitedOpeningsResponseMessage, RpcResult<keryx_r
         closed_requests: item.closed_requests.iter().map(|h| RpcHash::from_str(h)).collect::<Result<Vec<_>, _>>()?,
         requests_checked: item.requests_checked,
         undrawn_requests: item.undrawn_requests.iter().map(|h| RpcHash::from_str(h)).collect::<Result<Vec<_>, _>>()?,
+    }
+});
+
+try_from!(item: &protowire::GetInferenceRewardsRequestMessage, keryx_rpc_core::GetInferenceRewardsRequest, {
+    Self { request_hashes: item.request_hashes.iter().map(|h| RpcHash::from_str(h)).collect::<Result<Vec<_>, _>>()? }
+});
+try_from!(item: &protowire::GetInferenceRewardsResponseMessage, RpcResult<keryx_rpc_core::GetInferenceRewardsResponse>, {
+    Self {
+        virtual_daa_score: item.virtual_daa_score,
+        rewards: item
+            .rewards
+            .iter()
+            .map(|r| {
+                Ok(keryx_rpc_core::RpcInferenceReward {
+                    request_hash: RpcHash::from_str(&r.request_hash)?,
+                    winner: RpcHash::from_str(&r.winner)?,
+                    amount: r.amount,
+                    won_daa: r.won_daa,
+                    burned: r.burned,
+                })
+            })
+            .collect::<RpcResult<Vec<_>>>()?,
     }
 });
 

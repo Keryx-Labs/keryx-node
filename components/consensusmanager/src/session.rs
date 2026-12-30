@@ -247,6 +247,14 @@ impl ConsensusSessionOwned {
         self.consensus.krx_rate(hash)
     }
 
+    /// The finalized reward wins of the given requests.
+    pub async fn async_get_inference_rewards(
+        &self,
+        request_hashes: Vec<[u8; 32]>,
+    ) -> Vec<([u8; 32], keryx_consensus_core::collateral::RewardEntry)> {
+        self.clone().spawn_blocking(move |c| c.inference_rewards(&request_hashes)).await
+    }
+
     pub fn get_tier_reserve(
         &self,
         hash: Option<Hash>,

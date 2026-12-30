@@ -880,6 +880,12 @@ impl ConsensusApi for Consensus {
         Ok((hash, daa, rates.map(|r| (r.reference(daa, KRX_RATE_INITIAL), r.accepted(daa, KRX_RATE_INITIAL)))))
     }
 
+    fn inference_rewards(&self, request_hashes: &[[u8; 32]]) -> Vec<([u8; 32], keryx_consensus_core::collateral::RewardEntry)> {
+        use crate::model::stores::service_reward::RewardKey;
+        let store = &self.storage.service_reward_store;
+        request_hashes.iter().filter_map(|h| Some((*h, store.get(RewardKey(*h)).optional().unwrap()?))).collect()
+    }
+
     fn tier_reserve(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::coinbase::TierReserve>)> {
         use crate::model::stores::tier_reserve::TierReserveStoreReader;
         let hash = hash.unwrap_or_else(|| self.get_sink());

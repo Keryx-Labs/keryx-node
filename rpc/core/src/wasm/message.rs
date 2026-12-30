@@ -412,6 +412,50 @@ try_from! ( args: GetRequestPromptResponse, IGetRequestPromptResponse, {
 });
 
 declare! {
+    IGetInferenceRewardsRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetInferenceRewardsRequest {
+        requestHashes: HexString[];
+    }
+    "#,
+}
+
+try_from! ( args: IGetInferenceRewardsRequest, GetInferenceRewardsRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetInferenceRewardsResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IInferenceReward {
+        requestHash: HexString;
+        winner: HexString;
+        amount: bigint;
+        wonDaa: bigint;
+        burned: boolean;
+    }
+
+    /**
+     * @category Node RPC
+     */
+    export interface IGetInferenceRewardsResponse {
+        virtualDaaScore: bigint;
+        rewards: IInferenceReward[];
+    }
+    "#,
+}
+
+try_from! ( args: GetInferenceRewardsResponse, IGetInferenceRewardsResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+declare! {
     IGetTierReserveRequest,
     r#"
     /**

@@ -402,6 +402,14 @@ impl RpcApi for RpcCoreMock {
         Err(RpcError::NotImplemented)
     }
 
+    async fn get_inference_rewards_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetInferenceRewardsRequest,
+    ) -> RpcResult<GetInferenceRewardsResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
     async fn get_tier_reserve_call(
         &self,
         _connection: Option<&DynRpcConnection>,

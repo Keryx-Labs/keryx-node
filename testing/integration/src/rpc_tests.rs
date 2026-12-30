@@ -572,6 +572,17 @@ async fn sanity_test() {
                 })
             }
 
+            KaspadPayloadOps::GetInferenceRewards => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    let request = GetInferenceRewardsRequest { request_hashes: vec![RpcHash::from_bytes([7; 32])] };
+                    let response = rpc_client.get_inference_rewards_call(None, request).await.unwrap();
+                    assert!(response.rewards.is_empty());
+                    let request = GetInferenceRewardsRequest { request_hashes: vec![RpcHash::from_bytes([7; 32]); 1_025] };
+                    assert!(rpc_client.get_inference_rewards_call(None, request).await.is_err());
+                })
+            }
+
             KaspadPayloadOps::GetTierReserve => {
                 let rpc_client = client.clone();
                 tst!(op, {

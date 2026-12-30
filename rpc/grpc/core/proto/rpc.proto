@@ -1253,6 +1253,27 @@ message GetAwaitedOpeningsResponseMessage {
   RPCError error = 1000;
 }
 
+message InferenceRewardMessage {
+  string requestHash = 1;
+  string winner = 2;
+  uint64 amount = 3;
+  uint64 wonDaa = 4;
+  // no known payout script: the reward stays burned
+  bool burned = 5;
+}
+
+message GetInferenceRewardsRequestMessage {
+  repeated string requestHashes = 1;
+}
+
+message GetInferenceRewardsResponseMessage {
+  uint64 virtualDaaScore = 1;
+  // only the requests with a finalized win
+  repeated InferenceRewardMessage rewards = 2;
+
+  RPCError error = 1000;
+}
+
 message GetTierReserveRequestMessage {
   // empty = the sink
   string blockHash = 1;

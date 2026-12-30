@@ -37,6 +37,10 @@ impl DbServiceRewardStore {
         self.access.write(DirectDbWriter::new(&self.db), key, entry)
     }
 
+    pub fn get(&self, key: RewardKey) -> Result<RewardEntry, StoreError> {
+        self.access.read(key)
+    }
+
     /// All reward rows, for the boot load.
     pub fn iterator(&self) -> impl Iterator<Item = super::StoreRow<RewardEntry>> + '_ {
         self.access.iterator()

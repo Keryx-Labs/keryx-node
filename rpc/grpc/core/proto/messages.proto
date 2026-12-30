@@ -78,6 +78,7 @@ message KaspadRequest {
     GetRequestPromptRequestMessage getRequestPromptRequest = 1134;
     GetKrxRateRequestMessage getKrxRateRequest = 1136;
     GetRequestKeyRequestMessage getRequestKeyRequest = 1138;
+    GetInferenceRewardsRequestMessage getInferenceRewardsRequest = 1140;
   }
 }
 
@@ -156,6 +157,7 @@ message KaspadResponse {
     GetRequestPromptResponseMessage getRequestPromptResponse = 1135;
     GetKrxRateResponseMessage getKrxRateResponse = 1137;
     GetRequestKeyResponseMessage getRequestKeyResponse = 1139;
+    GetInferenceRewardsResponseMessage getInferenceRewardsResponse = 1141;
   }
 }
 
