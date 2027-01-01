@@ -131,6 +131,11 @@ pub fn set_published_models(models: Option<&'static crate::model_schedule::Model
     PUBLISHED_MODELS.set(models);
 }
 
+/// Models published on the active chain.
+pub fn published_models() -> Option<&'static crate::model_schedule::ModelSchedule> {
+    PUBLISHED_MODELS.get()
+}
+
 /// Tier lineup of a block at `daa_score`.
 pub fn lineup_at(daa_score: u64) -> crate::config::params::Lineup {
     use crate::config::params::Lineup;

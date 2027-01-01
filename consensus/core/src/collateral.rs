@@ -1590,6 +1590,29 @@ fn draw_awaits_audit(awaiting: &std::collections::BTreeSet<([u8; 32], Hash)>, rh
     draw.candidates.iter().any(|(id, _)| awaiting.contains(&(*rh, *id)))
 }
 
+/// The members of the cohort of `req` that answered past their own window.
+fn late_answers(req: &PendingRequest, audit: &Audit, lineup: Lineup, own_shape: bool) -> Vec<Hash> {
+    let Some(w) = &audit.v3 else { return Vec::new() };
+    let (p, g) = req.reference_shape(lineup);
+    let bound = req.prompt_bound(lineup);
+    let reference = service_window_daa_v3(req.tier, p, g, lineup);
+    w.answers
+        .iter()
+        .filter(|(id, at, shape)| {
+            let window = match shape.filter(|_| own_shape) {
+                Some((sp, sg)) => {
+                    let sp = if bound > 0 { sp.min(bound) } else { sp };
+                    reference.max(service_window_daa_v3(req.tier, sp, sg.min(req.max_tokens), lineup))
+                }
+                None => reference,
+            };
+            let allowed = w.arm_daa + window;
+            audit.cohort.binary_search(id).ok().and_then(|i| w.queue.get(i)).is_some_and(|(queued, capped)| !capped && *at > allowed + queued)
+        })
+        .map(|(id, _, _)| *id)
+        .collect()
+}
+
 /// A reward draw: opened by the first credited response, closed `W` DAA later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RewardDraw {
@@ -2280,11 +2303,15 @@ impl ServiceLedger {
             for rh in closing {
                 self.close_draw(&rh, &tr.chain_hash, warmup, &mut outcome);
             }
+            let held_lineup = self.lineup_at(daa);
             let held_horizon = if tr.sanction { SERVICE_LEDGER_HORIZON_DAA + AUDIT_SPAN_DAA } else { HELD_DRAW_HORIZON_DAA };
             let released: Vec<[u8; 32]> = self
                 .held_draws
                 .iter()
-                .filter(|(rh, h)| daa >= h.draw.open_daa + held_horizon || !draw_awaits_audit(&awaiting, rh, &h.draw))
+                .filter(|(rh, h)| {
+                    daa >= h.draw.open_daa + held_horizon
+                        || (!draw_awaits_audit(&awaiting, rh, &h.draw) && (daa >= h.draw.close_daa || !matches!(held_lineup, crate::config::params::Lineup::Published(_))))
+                })
                 .map(|(rh, _)| *rh)
                 .collect();
             for rh in released {
@@ -2306,7 +2333,18 @@ impl ServiceLedger {
             if daa > req.accepted_daa
                 && crate::config::params::lineup_tier_replaced(req.tier, self.lineup_at(req.accepted_daa), self.lineup_at(daa))
             {
-                self.pending.remove(&rh);
+                let dropped = self.pending.remove(&rh).unwrap();
+                // Its answers stay paid once a published model takes over.
+                if matches!(self.lineup_at(daa), crate::config::params::Lineup::Published(_))
+                    && let Some(mut draw) = dropped.draw.clone()
+                {
+                    if let Some(audit) = &dropped.audit {
+                        let lineup = lineup_from(self.lineup_gates, dropped.accepted_daa);
+                        let late = late_answers(&dropped, audit, lineup, traces.is_some_and(|tr| tr.own_shape));
+                        draw.candidates.retain(|(id, _)| !late.contains(id));
+                    }
+                    self.held_draws.insert(rh, HeldDraw { draw, reward: dropped.reward });
+                }
                 self.early_shapes.retain(|(h, _), _| *h != rh);
                 continue;
             }
@@ -2320,36 +2358,7 @@ impl ServiceLedger {
             match &req.audit {
                 Some(a) if daa > a.window_end_daa => {
                     let audit = a.clone();
-                    let late: Vec<Hash> = match &audit.v3 {
-                        Some(w) => {
-                            let lineup = lineup_from(self.lineup_gates, req.accepted_daa);
-                            let (p, g) = req.reference_shape(lineup);
-                            let bound = req.prompt_bound(lineup);
-                            let reference = service_window_daa_v3(req.tier, p, g, lineup);
-                            let own_shape = traces.is_some_and(|tr| tr.own_shape);
-                            w.answers
-                                .iter()
-                                .filter(|(id, at, shape)| {
-                                    let window = match shape.filter(|_| own_shape) {
-                                        Some((sp, sg)) => {
-                                            let sp = if bound > 0 { sp.min(bound) } else { sp };
-                                            reference.max(service_window_daa_v3(req.tier, sp, sg.min(req.max_tokens), lineup))
-                                        }
-                                        None => reference,
-                                    };
-                                    let allowed = w.arm_daa + window;
-                                    audit
-                                        .cohort
-                                        .binary_search(id)
-                                        .ok()
-                                        .and_then(|i| w.queue.get(i))
-                                        .is_some_and(|(queued, capped)| !capped && *at > allowed + queued)
-                                })
-                                .map(|(id, _, _)| *id)
-                                .collect()
-                        }
-                        None => Vec::new(),
-                    };
+                    let late = late_answers(req, &audit, lineup_from(self.lineup_gates, req.accepted_daa), traces.is_some_and(|tr| tr.own_shape));
                     let excused = traces.is_some_and(|tr| tr.context)
                         && !req.fit_proven
                         && req.may_exceed_context(lineup_from(self.lineup_gates, req.accepted_daa));
@@ -3480,11 +3489,6 @@ impl ServiceLedger {
         for audit in self.pending.values().filter_map(|r| r.audit.as_ref()) {
             for id in audit.cohort.iter().filter(|id| !audit.responded.contains(id)) {
                 *owed.entry(*id).or_default() += 1;
-            }
-        }
-        for (_, miners) in self.pending.values().filter_map(|r| r.key.as_ref()?.awaited.as_ref()) {
-            for keys in miners.chunk_by(|a, b| a.0 == b.0) {
-                *owed.entry(keys[0].0).or_default() += 1;
             }
         }
         owed.into_iter().filter(|(_, n)| *n >= SERVICE_DRAW_BUSY_REQUESTS).map(|(id, _)| id).collect()
@@ -9371,6 +9375,34 @@ mod tests {
                 answer_root: None,
             };
             net.ledger.trace_audits.insert([key; 32], audit);
+        }
+
+        #[test]
+        fn a_request_answered_before_its_model_changes_is_still_paid() {
+            use crate::model_schedule::{ModelSchedule, h19_model};
+            let params = crate::reward_grid::RewardGridParams { key: Default::default(), tier_notice: 0, holder_notice: 0, model_notice: 4, model_lock: 0 };
+            let mut model = h19_model(0).unwrap();
+            model.model_id = [0xa1; 32];
+            let schedule = ModelSchedule::record(None, 100, &params, &model);
+            let (a, b) = (id(1), id(2));
+            for answered in [false, true] {
+                let mut net = Net::new(true, true, vec![a, b]);
+                net.ledger.set_h19_activation(0);
+                net.ledger.set_models(schedule);
+                net.fold(100, chain(0), &[(RH, 256)], &[]);
+                net.fold(101, chain(0), &[], &[]);
+                let answers = [(RH, a, None), (RH, b, None)];
+                net.fold(102, chain(0), &[], if answered { &answers } else { &[] });
+                let close = net.ledger.pending.get(&RH).unwrap().draw.as_ref().map_or(200, |d| d.close_daa);
+                assert!(close > 104);
+                assert!(net.fold(104, chain(9), &[], &[]).rewards.is_empty());
+                assert!(!net.ledger.pending.contains_key(&RH));
+                assert_eq!(net.ledger.held_draws.len(), answered as usize);
+                assert!(net.fold(close - 1, chain(9), &[], &[]).rewards.is_empty());
+                let out = net.fold(close, chain(9), &[], &[]);
+                assert_eq!(out.rewards.iter().map(|r| r.amount).collect::<Vec<_>>(), if answered { vec![REWARD] } else { vec![] });
+                assert!(net.ledger.held_draws.is_empty());
+            }
         }
 
         #[test]

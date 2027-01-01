@@ -148,7 +148,7 @@ impl PublishedModel {
             n_engram,
             n_moe_out,
             recur_out_f16: flags & 2 != 0,
-            output_role_feed: true,
+            output_role_feed: true, slot_links: true,
             resid_rms_min,
             resid_rms_max,
         };
@@ -193,12 +193,19 @@ impl PublishedModel {
             && c.layer_base as u64 + c.n_layers as u64 <= self.n_entries
             && entry(c.embd_entry)
             && c.n_attn as u64 + c.n_recur as u64 <= c.n_layers as u64
-            && c.n_attn + c.n_recur > 0
+            && c.n_attn > 0
+            && (c.n_moe_out == 0 || c.n_moe_out == c.n_layers)
             && (1..=1_024).contains(&c.seq_heads)
-            && [c.n_used, c.n_sel, c.n_comp, c.n_engram, c.n_moe_out].iter().all(|v| *v <= 1_024)
+            && c.n_used <= 256
+            && [c.n_sel, c.n_comp, c.n_engram, c.n_moe_out].iter().all(|v| *v <= 1_024)
             && c.output_role_feed
+            && c.slot_links
             && [c.eps, c.embd_scale, c.resid_rms_min, c.resid_rms_max, p.eps, p.embd_scale].into_iter().all(positive)
+            && c.resid_rms_min >= crate::chain::RESID_CHUNK_RMS_MIN
             && c.resid_rms_min < c.resid_rms_max
+            && (p.embd_entry, p.eps) == (c.embd_entry, c.eps)
+            && (p.embd_scale == c.embd_scale || p.pre_norm != crate::manifest::NONE)
+            && (p.embd_scale == 1.0 || p.pre_norm == crate::manifest::NONE)
             && p.offset <= 1_024
             && entry(p.embd_entry)
             && optional(p.norm_entry)

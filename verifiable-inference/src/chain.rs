@@ -50,6 +50,8 @@ pub struct ChainCtx {
     pub recur_out_f16: bool,
     /// An output-role product may feed the split feed-forward of the trimmed last layer.
     pub output_role_feed: bool,
+    /// The input links of the hyper-connection products follow the drawn slot.
+    pub slot_links: bool,
     /// Lower RMS bound of a whole residual vector past the embedding.
     pub resid_rms_min: f64,
     /// Upper RMS bound of a residual vector, or of one chunk of it.
@@ -442,6 +444,9 @@ pub fn hc_mix(mixes: &[f32], scale: &[f32], base: &[f32], n: usize, iters: u32, 
     Some(HcMix { pre, post, comb: c })
 }
 
+/// Residual streams of a hyper-connection layer.
+pub(crate) const HC_STREAMS: std::ops::RangeInclusive<u64> = 2..=16;
+
 /// The hyper-connection links of `layer` and the mix weights of its half `kind`.
 fn hc_half(tier: &TierCtx, ctx: &ChainCtx, layer: u64, kind: Resid, le: &EntryOpening) -> Result<(manifest::HcLinks, u32, [u32; 3], u32, Option<u64>), Fail> {
     let e = open_entry(tier, le, ctx.layer_base as u64 + layer)?;
@@ -449,6 +454,9 @@ fn hc_half(tier: &TierCtx, ctx: &ChainCtx, layer: u64, kind: Resid, le: &EntryOp
         Chain::Layer(ll) if e.role == manifest::ROLE_LAYER && ll.layer as u64 == layer => (ll.hc.ok_or(Fail::Manifest)?, ll),
         _ => return Err(Fail::Manifest),
     };
+    if !HC_STREAMS.contains(&(hc.n_hc as u64)) {
+        return Err(Fail::Manifest);
+    }
     let src = attn_source(tier, ctx, &ll)?;
     Ok(match kind {
         Resid::Attn => (hc, hc.attn_fn, hc.attn_scale, hc.attn_base, src),
@@ -506,6 +514,18 @@ pub(crate) fn hc_streams(tier: &TierCtx, ctx: &ChainCtx, pos_root: &Hash, shape:
         }
         _ => Err(Fail::Shape),
     }
+}
+
+/// Input row of a product whose slots all read the same one.
+fn slot_input<'a>(ctx: &ChainCtx, x: &'a [u8], x_one: usize) -> Result<&'a [u8], Fail> {
+    if !ctx.slot_links || x.len() == x_one {
+        return Ok(x);
+    }
+    let row = x.get(..x_one).filter(|r| !r.is_empty()).ok_or(Fail::Shape)?;
+    if x.chunks(x_one).any(|r| r != row) {
+        return Err(Fail::Mismatch);
+    }
+    Ok(row)
 }
 
 /// Verify point `i` of a stage-2 opening and the link of its input.
@@ -581,6 +601,7 @@ pub fn verify_chain_point_half(
                 return Err(Fail::Mismatch);
             }
             let x_one = crate::verify::x_len(k, o.layout) as usize;
+            slot_input(ctx, &p.x, x_one)?;
             let xs = if p.x.len() == x_one { &p.x[..] } else { p.x.get(o.slot as usize * x_one..(o.slot as usize + 1) * x_one).ok_or(Fail::Shape)? };
             let (b0, n) = norm_fragment(link_block(seed, i, xs, o.layout, k).ok_or(Fail::Shape)?, k);
             let w = f32_weights(tier, norm, pl.norm, k, b0 * 32, (n * 32).min(k - b0 * 32))?;
@@ -764,7 +785,8 @@ pub fn verify_chain_point_half(
             let (hc, fn_rank, si, bi, attn_src) = hc_half(tier, ctx, layer, half, le)?;
             let leaf = if attn { attn_src } else { Some(resid_leaf(np, layer, Resid::Attn)) };
             let nh = hc.n_hc as u64;
-            let (b0, n) = norm_fragment(link_block(seed, i, &p.x, o.layout, k).ok_or(Fail::Shape)?, k);
+            let xs = slot_input(ctx, &p.x, crate::verify::x_len(k, o.layout) as usize)?;
+            let (b0, n) = norm_fragment(link_block(seed, i, xs, o.layout, k).ok_or(Fail::Shape)?, k);
             let len = (n * 32).min(k - b0 * 32);
             let x: Vec<f32> = match link {
                 LinkOpening::HcIn { .. } => {
@@ -802,15 +824,16 @@ pub fn verify_chain_point_half(
                 LinkOpening::HcPre { norm, .. } => f32_weights(tier, norm, pl.norm, k, b0 * 32, len)?,
                 _ => vec![1f32; len as usize],
             };
-            fragment_link(&p.x, o.layout, k as usize, &rms_scaled(&x, ctx.eps, 1.0), &w, b0, n)?;
+            fragment_link(xs, o.layout, k as usize, &rms_scaled(&x, ctx.eps, 1.0), &w, b0, n)?;
         }
         (
             manifest::LINK_HCG_ATTN_IN | manifest::LINK_HCG_FFN_IN | manifest::LINK_HCG_HEAD_IN | manifest::LINK_HCG_UP | manifest::LINK_HCG_ATTN_PRE
             | manifest::LINK_HCG_FFN_PRE | manifest::LINK_HCG_HEAD_PRE,
             _,
         ) => {
-            let block = link_block(seed, i, &p.x, o.layout, k).ok_or(Fail::Shape)?;
-            crate::hcg::verify_link(tier, ctx, &o.pos_root, &shape, tok, &pl, report.rank, (&p.x, o.layout, k, block), link)?;
+            let xs = slot_input(ctx, &p.x, crate::verify::x_len(k, o.layout) as usize)?;
+            let block = link_block(seed, i, xs, o.layout, k).ok_or(Fail::Shape)?;
+            crate::hcg::verify_link(tier, ctx, &o.pos_root, &shape, tok, &pl, report.rank, (xs, o.layout, k, block), link)?;
         }
         (manifest::LINK_MIX_ATTN | manifest::LINK_MIX_FFN | manifest::LINK_LOOP_CTRL | manifest::LINK_MIX_HEAD, LinkOpening::Mix { layer: le, states, query, norm, ctrl })
             if o.input.n_exp == 1 || pl.link == manifest::LINK_MIX_FFN =>
@@ -831,6 +854,7 @@ pub fn verify_chain_point_half(
                 _ => return Err(Fail::Manifest),
             };
             let x_one = crate::verify::x_len(k, o.layout) as usize;
+            slot_input(ctx, &p.x, x_one)?;
             // routed experts read one shared input row, or one row per slot
             let xs = if o.input.n_exp > 1 && p.x.len() != x_one {
                 p.x.get(o.slot as usize * x_one..(o.slot as usize + 1) * x_one).ok_or(Fail::Shape)?
@@ -1681,6 +1705,7 @@ pub(crate) fn hc_moe_out(
     if !b3_verify(pos_root, shape.n_leaves, 2 * moe.gate_exps as u64, blake3::hash(&m.x.bytes).as_bytes(), &m.x.leaf_path) {
         return Err(Fail::Trace);
     }
+    slot_input(ctx, &m.x.bytes, x_one)?;
     let blocks = q8::blocks(m.x.bytes.get(..x_one).ok_or(Fail::Shape)?, layout, dim as usize).ok_or(Fail::Shape)?;
     let row = draw::point(seed, RESID_POINT)[3] % n_exp;
     let (wr, in_round) = router_row(tier, &re, &m.router_row.1, row, dim)?;
@@ -1736,6 +1761,9 @@ pub(crate) fn hc_moe_out(
 /// Chunk of a hyper-connection residual drawn from `d2`: the stream, the chunk within the stream,
 /// and the chunks per stream, for streams of `dim` values.
 pub fn hc_resid_chunk(d2: u64, n_hc: u64, dim: u64) -> Option<(u64, u64, u64)> {
+    if !HC_STREAMS.contains(&n_hc) {
+        return None;
+    }
     let per = (4 * dim).checked_div(B3_CHUNK as u64).filter(|&p| p > 0 && (4 * dim).is_multiple_of(B3_CHUNK as u64))?;
     let c = d2 % (n_hc * per);
     Some((c / per, c % per, per))
@@ -2083,6 +2111,7 @@ mod tests {
             n_moe_out: 0,
             recur_out_f16: false,
             output_role_feed,
+            slot_links: true,
             resid_rms_min: RESID_RMS_MIN,
             resid_rms_max: RESID_RMS_MAX,
         };

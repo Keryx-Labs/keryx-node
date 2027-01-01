@@ -18,6 +18,7 @@ use keryx_consensus_core::collateral::{
     MAX_SERVICE_PROVIDERS_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA, SERVICE_ELIGIBILITY_WINDOW_DAA_V2,
     AwaitedKey, KeyCommitmentBytes, KeyReleaseEvent, KeyReleaseUse, PromptPartEvent, RequestKeyInfo, RequestPrompt, TraceInputs, TraceOpeningEvent, TraceResponseEvent, verify_opening_signature, strike_key,
 };
+use keryx_consensus_core::reward_grid::RewardGrids;
 use keryx_consensus_core::config::params::{H19_TIER_COUNT, Lineup, POM_TIERS_H6, POM_TIERS_H14, lineup_tier_replaced, service_tiers, trace_rules};
 use keryx_consensus_core::tx::{ScriptPublicKey, Transaction, TransactionOutpoint, TransactionOutput};
 use keryx_consensus_core::utxo::utxo_collection::UtxoCollection;
@@ -954,7 +955,7 @@ impl VirtualStateProcessor {
                 if h14 {
                     let lineup = self.lineup_at(at);
                     trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at), lineup)
-                        .map(|rules| rules.with_h19(self.h19_activation.is_active(at)).with_ignition(t, lineup, self.ignition_activation.is_active(at)))
+                        .map(|rules| rules.with_h19(self.h19_activation.is_active(at)).with_slot_links(self.trace_slot_activation.is_active(at)).with_ignition(t, lineup, self.ignition_activation.is_active(at)))
                 } else {
                     None
                 }
@@ -1936,10 +1937,14 @@ impl VirtualStateProcessor {
     /// finality]` — in `(daa, request hash)` order. Wins with no payout script stay burned.
     /// `parent(sp)` is `sp`'s own selected parent: the committed selected chain is not consulted,
     /// so the expectation is the same on every chain candidate and from every node's point of view.
-    pub(super) fn service_reward_mints_for(&self, sp: Hash) -> Vec<(ScriptPublicKey, u64)> {
+    /// From Ignition (`grids` before the block), the wins over the limit of a block go to the next
+    /// ones: returns the mints and the last win settled.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn service_reward_mints_for(&self, sp: Hash, grids: Option<&RewardGrids>) -> (Vec<(ScriptPublicKey, u64)>, Option<(u64, [u8; 32])>) {
+        let minted = grids.and_then(|g| g.minted);
         let sp_daa = self.headers_store.get_daa_score(sp).unwrap();
         if !self.reward_routing_activation.is_active(sp_daa) {
-            return Vec::new();
+            return (Vec::new(), minted);
         }
         let parent_daa = self
             .ghostdag_store
@@ -1950,18 +1955,29 @@ impl VirtualStateProcessor {
             .unwrap_or(0);
         let lo = parent_daa.saturating_sub(self.finality_depth);
         let hi = sp_daa.saturating_sub(self.finality_depth);
-        if hi <= lo {
-            return Vec::new();
+        // Everything up to `lo` is settled before the first mint under Ignition.
+        let after = minted.unwrap_or((lo, [0xff; 32]));
+        if hi <= lo && minted.is_none() {
+            return (Vec::new(), None);
         }
         let recent = self.service_reward_recent.read();
-        let mut wins: Vec<([u8; 32], u64, ScriptPublicKey)> = Vec::new();
-        for (_, entries) in recent.range((std::ops::Bound::Excluded(lo), std::ops::Bound::Included(hi))) {
-            let mut at_daa: Vec<_> = entries.iter().filter_map(|(rh, amount, spk)| spk.clone().map(|s| (*rh, *amount, s))).collect();
-            at_daa.sort_unstable_by_key(|(rh, _, _)| *rh);
+        let mut wins: Vec<((u64, [u8; 32]), u64, ScriptPublicKey)> = Vec::new();
+        for (&daa, entries) in recent.range(after.0.min(hi)..=hi) {
+            let mut at_daa: Vec<_> = entries
+                .iter()
+                .filter(|(rh, _, _)| (daa, *rh) > after)
+                .filter_map(|(rh, amount, spk)| spk.clone().map(|s| ((daa, *rh), *amount, s)))
+                .collect();
+            at_daa.sort_unstable_by_key(|(key, _, _)| *key);
             wins.extend(at_daa);
+            if wins.len() > keryx_consensus_core::collateral::MAX_REWARD_MINTS_PER_BLOCK {
+                break;
+            }
         }
+        let over = wins.len() > keryx_consensus_core::collateral::MAX_REWARD_MINTS_PER_BLOCK;
         wins.truncate(keryx_consensus_core::collateral::MAX_REWARD_MINTS_PER_BLOCK);
-        wins.into_iter().map(|(_, amount, spk)| (spk, amount)).collect()
+        let last = if over { wins.last().unwrap().0 } else { after.max((hi, [0xff; 32])) };
+        (wins.into_iter().map(|(_, amount, spk)| (spk, amount)).collect(), grids.map(|_| last))
     }
 
     /// Whether the ledger has folded the committed selected-chain tip (always true before it folds);

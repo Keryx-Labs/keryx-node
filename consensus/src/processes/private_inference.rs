@@ -3,7 +3,7 @@
 
 use keryx_consensus_core::{
     collateral::{SERVICE_DRAW_ROUNDS, SERVICE_LEDGER_HORIZON_DAA, private_cohort_seed},
-    config::params::{ForkActivation, Lineup, max_split_prompt_len_h19},
+    config::params::{ForkActivation, Lineup, MAX_SPLIT_PROMPT_LEN_IGNITION, max_split_prompt_len_h19},
     tx::Transaction,
 };
 use keryx_inference::{
@@ -60,7 +60,7 @@ impl std::fmt::Display for PrivateEraViolation {
 /// inline body. From the gate on: every AiRequest prompt is a well-formed envelope. From the gate
 /// plus the ledger horizon on: every AiResponse carries an inline body. An AiRequest grows past the
 /// H14 maximum, or sends its prompt in parts, from H19 only.
-pub fn check_private_inference_era_in(tx: &Transaction, daa_score: u64, activation: ForkActivation, h19_activation: ForkActivation, key_release_activation: ForkActivation, lineup: Lineup) -> Result<(), PrivateEraViolation> {
+pub fn check_private_inference_era_in(tx: &Transaction, daa_score: u64, activation: ForkActivation, h19_activation: ForkActivation, key_release_activation: ForkActivation, ignition_activation: ForkActivation) -> Result<(), PrivateEraViolation> {
     if tx.is_krx_rate() && !h19_activation.is_active(daa_score) {
         return Err(PrivateEraViolation::RateBeforeH19);
     }
@@ -109,7 +109,11 @@ pub fn check_private_inference_era_in(tx: &Transaction, daa_score: u64, activati
             }
         }
         if envelope.split.is_some() {
-            let max = max_split_prompt_len_h19(&req.model_id, if lineup.from_h19() { lineup } else { Lineup::H19 }).unwrap_or(0);
+            let max = if ignition_activation.is_active(daa_score) {
+                MAX_SPLIT_PROMPT_LEN_IGNITION
+            } else {
+                max_split_prompt_len_h19(&req.model_id, Lineup::H19).unwrap_or(0)
+            };
             if envelope.sealed_len() > max {
                 return Err(PrivateEraViolation::RequestNotPrivate(format!("sealed prompt of {} bytes exceeds {max}", envelope.sealed_len())));
             }
@@ -132,7 +136,7 @@ pub fn check_private_inference_era_in(tx: &Transaction, daa_score: u64, activati
 
 #[cfg(test)]
 fn check_private_inference_era(tx: &Transaction, daa_score: u64, activation: ForkActivation, h19_activation: ForkActivation, key_release_activation: ForkActivation) -> Result<(), PrivateEraViolation> {
-    check_private_inference_era_in(tx, daa_score, activation, h19_activation, key_release_activation, Lineup::H19)
+    check_private_inference_era_in(tx, daa_score, activation, h19_activation, key_release_activation, ForkActivation::never())
 }
 
 #[cfg(test)]
@@ -270,6 +274,12 @@ mod tests {
         assert!(check(&fits, 2 * GATE).is_ok());
         for (refused, daa) in [(&fits, 2 * GATE - 1), (&request(KEV_4B_MODEL_ID, max + 1).0, 2 * GATE), (&request([5; 32], 10).0, 2 * GATE)] {
             assert!(matches!(check(refused, daa), Err(PrivateEraViolation::RequestNotPrivate(_))));
+        }
+
+        let ignition = |tx: &Transaction| check_private_inference_era_in(tx, 2 * GATE, gate, h19, NEVER, ForkActivation::new(2 * GATE));
+        for model in [KEV_4B_MODEL_ID, [5; 32]] {
+            assert!(ignition(&request(model, max).0).is_ok());
+            assert!(ignition(&request(model, max + 1).0).is_err());
         }
 
         let sized = keryx_inference::seal_request_h19([5; 32], 0, 1, 1, b"p", 1, &[key]).unwrap().0.serialize();

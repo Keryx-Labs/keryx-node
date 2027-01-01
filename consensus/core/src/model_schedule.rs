@@ -15,6 +15,8 @@ use std::{
 
 /// Models a schedule holds at most.
 pub const MODEL_SCHEDULE_MAX: usize = 256;
+/// DAA a full schedule keeps a model for after its replacement: 30 days.
+pub const MODEL_HISTORY_DAA: u64 = 30 * 864_000;
 const H19_NAMES: [&str; H19_TIER_COUNT] =
     ["Kev-4B", "GLiDE-9B", "Gemma-4-26B", "Cerno-27B", "Inkling-2-Mini", "Qwen4-35B-A3B", "Ling-3.2-Air", "GLM-5.3-Flash", "DeepSeek-V4.1"];
 const H19_MIN_VRAM_MB: [u32; H19_TIER_COUNT] = [8_000, 12_000, 16_000, 24_000, 32_000, 42_000, 76_000, 93_000, 135_000];
@@ -24,7 +26,7 @@ const _: () = assert!(keryx_verifiable_inference::published::MODEL_TIERS == H19_
 /// The H19 model of `tier`, as a publication would carry it.
 pub fn h19_model(tier: u8) -> Option<PublishedModel> {
     let anchor = POM_TIERS_H19.get(tier as usize)?;
-    let rules = trace_rules(tier, true, true, true, true, Lineup::H19)?.with_h19(true).with_ignition(tier, Lineup::H19, true);
+    let rules = trace_rules(tier, true, true, true, true, Lineup::H19)?.with_h19(true).with_slot_links(true).with_ignition(tier, Lineup::H19, true);
     Some(PublishedModel {
         tier,
         model_id: anchor.model_id,
@@ -148,14 +150,26 @@ impl ModelSchedule {
     pub fn record(current: Option<&'static Self>, daa_score: u64, params: &RewardGridParams, model: &PublishedModel) -> Option<&'static Self> {
         let payload = model.encode()?;
         let from = daa_score.checked_add(params.model_notice.max(params.model_lock + 1))?;
-        let mut bytes = Vec::new();
-        for (f, m) in current.map_or(&[][..], |s| &s.entries) {
-            if m.tier != model.tier || *f <= daa_score.saturating_add(params.model_lock) {
-                write_entry(&mut bytes, *f, &m.encode()?);
+        let kept: Vec<(u64, u8, Vec<u8>)> = current
+            .map_or(&[][..], |s| &s.entries)
+            .iter()
+            .filter(|(f, m)| m.tier != model.tier || *f <= daa_score.saturating_add(params.model_lock))
+            .map(|(f, m)| Some((*f, m.tier, m.encode()?)))
+            .collect::<Option<_>>()?;
+        let without = |dropped: Option<usize>| {
+            let mut bytes = Vec::new();
+            for (_, (f, _, m)) in kept.iter().enumerate().filter(|(i, _)| Some(*i) != dropped) {
+                write_entry(&mut bytes, *f, m);
             }
+            write_entry(&mut bytes, from, &payload);
+            Self::intern(&bytes)
+        };
+        if kept.len() < MODEL_SCHEDULE_MAX {
+            return without(None);
         }
-        write_entry(&mut bytes, from, &payload);
-        Self::intern(&bytes)
+        // A full schedule drops its oldest model replaced for long enough.
+        let replaced = |i: usize| kept[i + 1..].iter().any(|(f, tier, _)| *tier == kept[i].1 && f.saturating_add(MODEL_HISTORY_DAA) <= daa_score);
+        (0..kept.len()).filter(|i| replaced(*i)).find_map(|i| without(Some(i)))
     }
 
     pub fn hash(&self) -> Hash {
@@ -170,6 +184,11 @@ impl ModelSchedule {
         &self.entries
     }
 
+    /// Lineup after each change, oldest first.
+    pub fn lineups(&self) -> &[&'static PublishedLineup] {
+        &self.lineups
+    }
+
     /// Lineup in force at `daa_score`; `None` while it is the H19 one.
     pub fn at(&self, daa_score: u64) -> Option<Lineup> {
         let n = self.entries.partition_point(|(from, _)| *from <= daa_score);
@@ -178,10 +197,11 @@ impl ModelSchedule {
 
     /// DAA score from which `tier` serves the model it has at `daa_score`; `None` = since H19.
     pub fn served_from(&self, tier: u8, daa_score: u64) -> Option<u64> {
-        let mut served = (POM_TIERS_H19.get(tier as usize)?.model_id, None);
+        let initial = POM_TIERS_H19.get(tier as usize)?;
+        let mut served = ((initial.model_id, initial.root), None);
         for (from, m) in self.entries.iter().filter(|(from, m)| m.tier == tier && *from <= daa_score) {
-            if m.model_id != served.0 {
-                served = (m.model_id, Some(*from));
+            if (m.model_id, m.root) != served.0 {
+                served = ((m.model_id, m.root), Some(*from));
             }
         }
         served.1
@@ -248,7 +268,7 @@ mod tests {
             let (old, new) = (Lineup::H19, s.at(110).unwrap());
             assert_ne!(old, new);
             let rules = |l| {
-                let r = trace_rules(tier, true, true, true, true, l).unwrap().with_h19(true).with_ignition(tier, l, true);
+                let r = trace_rules(tier, true, true, true, true, l).unwrap().with_h19(true).with_slot_links(true).with_ignition(tier, l, true);
                 format!("{r:?}")
             };
             assert_eq!(rules(old), rules(new), "tier {tier}");
@@ -335,6 +355,31 @@ mod tests {
         let mut dearer = model(2, 0xa1);
         dearer.price += 1;
         assert_eq!(record(Some(first), 300, &dearer).unwrap().served_from(2, 500), Some(100));
+    }
+
+    #[test]
+    fn another_file_under_the_same_id_replaces_the_model() {
+        let first = record(None, 0, &model(2, 0xa1)).unwrap();
+        let mut other = model(2, 0xa1);
+        other.root[0] ^= 1;
+        let s = record(Some(first), 300, &other).unwrap();
+        assert_eq!(s.served_from(2, 500), Some(400));
+        assert!(lineup_tier_replaced(2, s.at(399).unwrap(), s.at(400).unwrap()));
+        assert!(!lineup_tier_replaced(3, s.at(399).unwrap(), s.at(400).unwrap()));
+    }
+
+    #[test]
+    fn a_full_schedule_drops_its_oldest_replaced_model() {
+        let models: Vec<Vec<u8>> = (0..MODEL_SCHEDULE_MAX).map(|i| model(2, 1 + (i % 200) as u8).encode().unwrap()).collect();
+        let full = ModelSchedule::from_publications(models.iter().enumerate().map(|(i, m)| (1_000 * (i as u64 + 1), &m[..]))).unwrap();
+        assert!(record(Some(full), 1_000 * MODEL_SCHEDULE_MAX as u64, &model(3, 0xf1)).is_none());
+        let daa = MODEL_HISTORY_DAA + 2_000;
+        let next = record(Some(full), daa, &model(3, 0xf1)).unwrap();
+        assert_eq!((next.entries().len(), next.entries()[0].0), (MODEL_SCHEDULE_MAX, 2_000));
+        for at in [2_000, 50_000, daa + 99] {
+            assert_eq!(served(next, 2, at), served(full, 2, at));
+        }
+        assert_eq!(served(next, 3, daa + 100), [0xf1; 32]);
     }
 
     #[test]

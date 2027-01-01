@@ -1059,9 +1059,10 @@ impl Lineup {
     }
 }
 
-/// Whether `tier` serves another model under `to` than under `from`.
+/// Whether `tier` serves another model file under `to` than under `from`.
 pub fn lineup_tier_replaced(tier: u8, from: Lineup, to: Lineup) -> bool {
-    let model = |l: Lineup| l.tiers().get(tier as usize).map(|t| t.model_id);
+    let published = [from, to].iter().any(|l| matches!(l, Lineup::Published(_)));
+    let model = |l: Lineup| l.tiers().get(tier as usize).map(|t| (t.model_id, published.then_some(t.root)));
     model(from) != model(to)
 }
 
@@ -1292,7 +1293,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 347,
             n_products: 249,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 32,
             layer_base: 315,
             embd_entry: 249,
@@ -1338,7 +1339,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 563,
             n_products: 241,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 40,
             layer_base: 523,
             embd_entry: 361,
@@ -1384,7 +1385,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 571,
             n_products: 329,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 48,
             layer_base: 523,
             embd_entry: 329,
@@ -1430,7 +1431,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 691,
             n_products: 497,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 64,
             layer_base: 627,
             embd_entry: 497,
@@ -1476,7 +1477,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 530,
             n_products: 375,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 27,
             layer_base: 503,
             embd_entry: 395,
@@ -1721,7 +1722,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 348,
                 n_products: 249,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 32,
                 layer_base: 316,
                 embd_entry: 250,
@@ -1771,7 +1772,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 347,
                 n_products: 249,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 32,
                 layer_base: 315,
                 embd_entry: 249,
@@ -1826,7 +1827,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 598,
                 n_products: 266,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30,
                 n_layers: 30,
                 layer_base: 568,
                 embd_entry: 266,
@@ -1876,7 +1877,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 1120,
                 n_products: 737,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48,
                 n_layers: 48,
                 layer_base: 1072,
                 embd_entry: 737,
@@ -1926,7 +1927,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 690,
                 n_products: 496,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 64,
                 layer_base: 626,
                 embd_entry: 496,
@@ -1976,7 +1977,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 777,
                 n_products: 534,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 42,
                 layer_base: 735,
                 embd_entry: 569,
@@ -2027,7 +2028,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_products: 768,
             },
             ctx: keryx_verifiable_inference::chain::ChainCtx {
-                resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: true,
+                resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true,
                 n_layers: 45,
                 layer_base: 1079,
                 embd_entry: 802,
@@ -2083,7 +2084,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_products: 546,
             },
             ctx: keryx_verifiable_inference::chain::ChainCtx {
-                resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: true,
+                resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true,
                 n_layers: 40,
                 layer_base: 832,
                 embd_entry: 546,
@@ -2146,6 +2147,14 @@ impl TraceRules {
         self
     }
 
+    /// The rules with the links of the drawn slot, for a request accepted at/after `trace_slot_activation`.
+    pub fn with_slot_links(mut self, active: bool) -> Self {
+        if let Some(chain) = &mut self.chain {
+            chain.slot_links |= active;
+        }
+        self
+    }
+
     /// The rules of `tier` in `lineup` with their Ignition changes, for a request accepted
     /// at/after `ignition_activation`.
     pub fn with_ignition(mut self, tier: u8, lineup: Lineup, active: bool) -> Self {
@@ -2181,7 +2190,7 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                     n_products: 266,
                 },
                 ctx: keryx_verifiable_inference::chain::ChainCtx {
-                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false,
+                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false,
                     recur_out_f16: true,
                     n_sel: 0,
                     n_comp: 0,
@@ -2240,7 +2249,7 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                     n_products: 497,
                 },
                 ctx: keryx_verifiable_inference::chain::ChainCtx {
-                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false,
+                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false,
                     recur_out_f16: true,
                     n_sel: 0,
                     n_comp: 0,
@@ -2304,7 +2313,7 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                     n_products: 737,
                 },
                 ctx: keryx_verifiable_inference::chain::ChainCtx {
-                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false,
+                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false,
                     recur_out_f16: true,
                     n_sel: 0,
                     n_comp: 0,
@@ -2363,7 +2372,7 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                     n_products: 555,
                 },
                 ctx: keryx_verifiable_inference::chain::ChainCtx {
-                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false,
+                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false,
                     recur_out_f16: true,
                     n_sel: 0,
                     n_comp: 0,
@@ -2423,7 +2432,7 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                     n_products: 546,
                 },
                 ctx: keryx_verifiable_inference::chain::ChainCtx {
-                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, recur_out_f16: true,
+                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true,
                     n_layers: 40,
                     layer_base: 832,
                     embd_entry: 546,
@@ -2557,6 +2566,9 @@ const _: () = assert!(CONTEXT_FLOORS_H18.len() == POM_TIERS_H18.len());
 
 /// Context floor of each tier from `h19_activation`, in tokens.
 pub const CONTEXT_FLOORS_H19: &[u32] = &[65_536; H19_TIER_COUNT];
+
+/// Largest sealed prompt sent in parts from `ignition_activation`, whatever its model, in bytes.
+pub const MAX_SPLIT_PROMPT_LEN_IGNITION: usize = 2 * 65_536;
 
 const _: () = assert!(CONTEXT_FLOORS_H19.len() == H19_TIER_COUNT);
 
@@ -3593,6 +3605,9 @@ pub struct Params {
     /// `inference_price_ignition`, residual bounds per model.
     pub ignition_activation: ForkActivation,
 
+    /// Slot rule of the audited input links.
+    pub trace_slot_activation: ForkActivation,
+
     /// Requests are sealed without recipients, their key released to the drawn miners. Not before
     /// `h19_activation`.
     pub key_release_activation: ForkActivation,
@@ -3975,6 +3990,7 @@ impl Params {
             h18_activation: self.h18_activation,
             h19_activation: self.h19_activation,
             ignition_activation: self.ignition_activation,
+            trace_slot_activation: self.trace_slot_activation,
             key_release_activation: self.key_release_activation,
             service_control_key: overrides.service_control_key.unwrap_or(self.service_control_key),
             krx_rate_key: overrides.krx_rate_key.unwrap_or(self.krx_rate_key),
@@ -4225,6 +4241,7 @@ pub const MAINNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(H19_ACTIVATION_DAA),
     ignition_activation: ForkActivation::never(),
+    trace_slot_activation: ForkActivation::never(),
     key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
@@ -4395,6 +4412,7 @@ pub const TESTNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::new(TESTNET_H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(TESTNET_H19_ACTIVATION_DAA),
     ignition_activation: ForkActivation::never(),
+    trace_slot_activation: ForkActivation::never(),
     key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
@@ -4529,6 +4547,7 @@ pub const SIMNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
     ignition_activation: ForkActivation::never(),
+    trace_slot_activation: ForkActivation::never(),
     key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
@@ -4657,6 +4676,7 @@ pub const DEVNET_PARAMS: Params = Params {
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
     ignition_activation: ForkActivation::never(),
+    trace_slot_activation: ForkActivation::never(),
     key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),

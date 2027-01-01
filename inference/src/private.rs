@@ -490,7 +490,7 @@ impl PrivateRequestSecret {
         match self.schedule {
             KeySchedule::V1 => self.bytes,
             KeySchedule::V2 => hkdf(KDF_SALT_V2, &self.bytes, &[INFO_ROOT]),
-            KeySchedule::V3 => root_key_of(&self.key_point()),
+            KeySchedule::V3 => root_key_of(&self.key_point().serialize()),
         }
     }
 
@@ -1031,8 +1031,8 @@ fn ephemeral_secret_v2(seed: &[u8; 32]) -> SecretKey {
     seed_scalar(seed, INFO_EPHEMERAL)
 }
 
-fn root_key_of(key_point: &PublicKey) -> [u8; PRIVATE_ROOT_KEY_LEN] {
-    hkdf(KDF_SALT_V2, &key_point.serialize(), &[INFO_ROOT])
+fn root_key_of(key_point: &[u8; 33]) -> [u8; PRIVATE_ROOT_KEY_LEN] {
+    hkdf(KDF_SALT_V2, key_point, &[INFO_ROOT])
 }
 
 fn owner_context(header: &[u8; AI_REQUEST_HEADER_LEN], nonce: &[u8; PRIVATE_NONCE_LEN], response: &[u8; 33], outpoint: &[u8; 36]) -> Vec<u8> {

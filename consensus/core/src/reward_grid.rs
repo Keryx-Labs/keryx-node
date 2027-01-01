@@ -216,6 +216,8 @@ pub struct RewardGrids {
     holder: Track<HolderGrid>,
     /// Hash of the [`crate::model_schedule::ModelSchedule`]; zero = no published model.
     pub models: keryx_hashes::Hash,
+    /// Last inference reward minted: its DAA score and request hash.
+    pub minted: Option<(u64, [u8; 32])>,
 }
 
 impl keryx_utils::mem_size::MemSizeEstimator for RewardGrids {
@@ -259,16 +261,25 @@ impl RewardGrids {
         self.tiers.write(&mut out);
         self.holder.write(&mut out);
         out.extend_from_slice(&self.models.as_bytes());
+        let (daa, request) = self.minted.unwrap_or_default();
+        out.push(self.minted.is_some() as u8);
+        out.extend_from_slice(&daa.to_le_bytes());
+        out.extend_from_slice(&request);
         out
     }
 
     /// Parses [`Self::to_bytes`] output from the front of `bytes`, which moves past it.
     pub fn read(bytes: &mut &[u8]) -> Option<Self> {
-        Some(Self {
-            tiers: Track::read(bytes)?,
-            holder: Track::read(bytes)?,
-            models: keryx_hashes::Hash::from_bytes(bytes.split_off(..32)?.try_into().unwrap()),
-        })
+        let (tiers, holder) = (Track::read(bytes)?, Track::read(bytes)?);
+        let models = keryx_hashes::Hash::from_bytes(bytes.split_off(..32)?.try_into().unwrap());
+        let some = *bytes.split_off_first()?;
+        let minted = (u64::from_le_bytes(bytes.split_off(..8)?.try_into().unwrap()), bytes.split_off(..32)?.try_into().unwrap());
+        let minted = match some {
+            0 if minted == Default::default() => None,
+            1 => Some(minted),
+            _ => return None,
+        };
+        Some(Self { tiers, holder, models, minted })
     }
 }
 
@@ -278,6 +289,15 @@ mod tests {
     use crate::config::params::ratio_reward_bps_h19;
 
     const PARAMS: RewardGridParams = RewardGridParams { key: keryx_hashes::ZERO_HASH, tier_notice: 100, holder_notice: 1_000, model_notice: 0, model_lock: 0 };
+
+    #[test]
+    fn the_last_reward_minted_is_kept() {
+        let state = RewardGrids { minted: Some((7, [9; 32])), ..Default::default() };
+        let mut bytes = state.to_bytes();
+        assert_eq!(RewardGrids::read(&mut &bytes[..]), Some(state));
+        bytes[34] = 0;
+        assert_eq!(RewardGrids::read(&mut &bytes[..]), None, "one encoding per state");
+    }
 
     fn tiers(t5: u64) -> TierGrid {
         let mut grid = TIER_GRID_INITIAL;
@@ -371,7 +391,7 @@ mod tests {
     #[test]
     fn the_state_encodes_canonically() {
         let mut state = RewardGrids::default();
-        assert_eq!(state.to_bytes(), [0; 34]);
+        assert_eq!(state.to_bytes(), [0; 75]);
         state.models = keryx_hashes::Hash::from_bytes([7; 32]);
         let mut daa = 0;
         for step in 0..40u64 {

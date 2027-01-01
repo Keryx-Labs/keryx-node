@@ -202,14 +202,19 @@ impl KeyRelease {
         if expected == c { Ok(()) } else { Err(PrivateError::Authentication) }
     }
 
-    /// Reads the key with the escrow secret of one of its recipients.
-    pub fn open(&self, commitment: &KeyCommitment, escrow_secret: &[u8; 32]) -> Result<PublicKey, PrivateError> {
+    /// Reads the key with the escrow secret of one of its recipients, compressed; all zeros for the
+    /// identity, which a commitment may hold.
+    pub fn open(&self, commitment: &KeyCommitment, escrow_secret: &[u8; 32]) -> Result<[u8; 33], PrivateError> {
         let sk = SecretKey::from_slice(escrow_secret).map_err(|_| PrivateError::InvalidKey)?;
         let (xonly, parity) = sk.x_only_public_key(SECP256K1);
         let (_, point) =
             self.keys.iter().find(|(escrow, _)| *escrow == xonly.serialize()).ok_or(PrivateError::NotARecipient)?;
         let sk = if parity == Parity::Odd { sk.negate() } else { sk };
-        sub(point, &mul(&commitment.ephemeral, &sk)?)
+        let shared = mul(&commitment.ephemeral, &sk)?;
+        if *point == shared {
+            return Ok([0; 33]);
+        }
+        Ok(sub(point, &shared)?.serialize())
     }
 
     pub fn escrows(&self) -> impl Iterator<Item = &[u8; 32]> {
@@ -284,7 +289,7 @@ mod tests {
             release.verify(&commitment, &CONTEXT).unwrap();
             assert_eq!(KeyRelease::parse(&release.serialize()).unwrap(), release);
             for i in 1..=n {
-                assert_eq!(release.open(&commitment, &secret(i).secret_bytes()).unwrap(), key);
+                assert_eq!(release.open(&commitment, &secret(i).secret_bytes()).unwrap(), key.serialize());
             }
             assert_eq!(release.open(&commitment, &secret(199).secret_bytes()), Err(PrivateError::NotARecipient));
         }
@@ -342,7 +347,25 @@ mod tests {
             release.verify(&commitment, &CONTEXT).unwrap();
         }
         let release = KeyRelease::seal(&key, &e, &CONTEXT, &[base, escrow(1)]).unwrap();
-        assert_eq!(release.open(&commitment, &secret(1).secret_bytes()).unwrap(), key);
+        assert_eq!(release.open(&commitment, &secret(1).secret_bytes()).unwrap(), key.serialize());
+    }
+
+    #[test]
+    fn the_identity_key_is_read_too() {
+        let e = secret(201);
+        let commitment = KeyCommitment { ephemeral: e.public_key(SECP256K1), commitment: mul(base_point(), &e).unwrap() };
+        let mut keys: Vec<_> = (1..=3).map(|i| (escrow(i), mul(&lift(&escrow(i)).unwrap(), &e).unwrap())).collect();
+        keys.sort_unstable_by_key(|(escrow, _)| *escrow);
+        let (statement, base, _) = commitment.statement(&CONTEXT, &keys).unwrap();
+        let nonce = secret(203);
+        let points = [nonce.public_key(SECP256K1).serialize(), mul(&base, &nonce).unwrap().serialize()];
+        let c = scalar(DOMAIN_CHALLENGE, &[&statement, &points[0], &points[1]]).unwrap();
+        let release = KeyRelease { keys, proof: join_proof(&c, &respond(&nonce, &c, &e).unwrap()) };
+        release.verify(&commitment, &CONTEXT).unwrap();
+        let release = KeyRelease::parse(&release.serialize()).unwrap();
+        for i in 1..=3 {
+            assert_eq!(release.open(&commitment, &secret(i).secret_bytes()).unwrap(), [0; 33]);
+        }
     }
 
     #[test]

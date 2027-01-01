@@ -47,7 +47,7 @@ pub(crate) fn q8_0_cache(v: &[f64]) -> (Vec<f64>, Vec<f64>) {
 fn layer_norm(y: &[f32], w: &[f32], b: &[f32], eps: f64) -> Vec<f64> {
     let n = y.len() as f64;
     let mean = y.iter().map(|&x| x as f64).sum::<f64>() / n;
-    let var = y.iter().map(|&x| (x as f64 - mean).powi(2)).sum::<f64>() / n;
+    let var = y.iter().map(|&x| (x as f64 - mean) * (x as f64 - mean)).sum::<f64>() / n;
     let r = 1.0 / (var + eps).sqrt();
     y.iter().zip(w).zip(b).map(|((&x, &w), &b)| (x as f64 - mean) * r * w as f64 + b as f64).collect()
 }

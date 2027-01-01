@@ -215,6 +215,7 @@ pub struct VirtualStateProcessor {
 
     /// Ignition rules (see `params.ignition_activation`).
     pub(super) ignition_activation: ForkActivation,
+    pub(super) trace_slot_activation: ForkActivation,
     ignition_logger: ForkLogger,
     /// Key release rules (see `params.key_release_activation`).
     pub(super) key_release_activation: ForkActivation,
@@ -516,6 +517,7 @@ impl VirtualStateProcessor {
             h18_activation: params.h18_activation,
             h19_activation: params.h19_activation,
             ignition_activation: params.ignition_activation,
+            trace_slot_activation: params.trace_slot_activation,
             ignition_logger: ForkLogger::ignition("virtual state processing rules"),
             key_release_activation: params.key_release_activation,
             service_control_key: params.service_control_key,
@@ -2110,7 +2112,7 @@ impl VirtualStateProcessor {
             return Err(TxRuleError::AiRequestPayloadRule("reward grid before the Ignition activation".to_string()));
         }
         // Private inference: the block rule, evaluated at the virtual score.
-        check_private_inference_era_in(&mutable_tx.tx, virtual_daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation, self.lineup_at(virtual_daa_score)).map_err(|v| match v {
+        check_private_inference_era_in(&mutable_tx.tx, virtual_daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation, self.ignition_activation).map_err(|v| match v {
             PrivateEraViolation::RequestTooLongBeforeActivation(len) => {
                 TxRuleError::AiPayloadTooLong(len, keryx_inference::MAX_AI_REQUEST_PAYLOAD_LEN)
             }
@@ -2251,7 +2253,7 @@ impl VirtualStateProcessor {
             virtual_state.past_median_time,
         )?;
         // The block era rules move with the score, past the admission of the transaction.
-        check_private_inference_era_in(tx, virtual_state.daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation, self.lineup_at(virtual_state.daa_score))
+        check_private_inference_era_in(tx, virtual_state.daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation, self.ignition_activation)
             .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
         check_verifiable_inference_era(
             tx,
@@ -2263,6 +2265,20 @@ impl VirtualStateProcessor {
             self.h18_activation,
         )
         .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
+        if tx.is_reward_grid() && !self.ignition_activation.is_active(virtual_state.daa_score) {
+            return Err(TxRuleError::AiRequestPayloadRule("reward grid before the Ignition activation".to_string()));
+        }
+        // So do the models a request may name.
+        if tx.is_ai_request()
+            && self.ignition_activation.is_active(virtual_state.daa_score)
+            && let Some(req) = keryx_inference::AiRequestPayload::deserialize(&tx.payload)
+        {
+            let lineup = self.lineup_at(virtual_state.daa_score);
+            let decision = keryx_consensus_core::config::params::is_decision_model(&req.model_id, lineup);
+            if req.max_tokens > keryx_consensus_core::collateral::model_max_tokens_cap(&req.model_id, lineup) || (req.max_tokens != 0 && decision) {
+                return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} over the cap of the model", req.max_tokens)));
+            }
+        }
         // The price of a request moves too.
         if tx.is_ai_request() && self.h19_activation.is_active(virtual_state.daa_score) {
             check_ai_request_tx_payload_rules(
@@ -2460,7 +2476,7 @@ impl VirtualStateProcessor {
         );
         let suspended_blues =
             self.suspended_blues(&virtual_state.ghostdag_data, &virtual_state.mergeset_non_daa, virtual_state.daa_score);
-        let reward_mints = self.service_reward_mints_for(virtual_state.ghostdag_data.selected_parent);
+        let reward_mints = self.service_reward_mints_for(virtual_state.ghostdag_data.selected_parent, reward_grids.as_ref()).0;
         let tier_reserve = self.tier_reserve_before(virtual_state.ghostdag_data.selected_parent, virtual_state.daa_score);
         let coinbase = self
             .coinbase_manager

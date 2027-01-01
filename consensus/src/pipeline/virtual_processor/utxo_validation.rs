@@ -451,9 +451,12 @@ impl VirtualStateProcessor {
         // The reserve after every chain block, trusted or not, is read off its actual coinbase: a
         // verified coinbase equals the expected one, so this is the rule's own fold, and a trusted one
         // carries the chain's value within the range the rule allows for any holder ratio.
-        let reward_mints = self.service_reward_mints_for(ctx.selected_parent());
         let tier_reserve = self.tier_reserve_before(ctx.selected_parent(), header.daa_score);
         let reward_grids = self.reward_grids_before(ctx.selected_parent(), header.daa_score);
+        let (reward_mints, minted) = self.service_reward_mints_for(ctx.selected_parent(), reward_grids.as_ref());
+        if let Some(grids) = ctx.reward_grids_after.as_mut() {
+            grids.minted = minted;
+        }
         if let Some(before) = tier_reserve {
             let tier_bps_by_block = self.tier_bps_by_block(&ctx.ghostdag_data, &mergeset_non_daa, header.daa_score, reward_grids.as_ref());
             let suspended_blues = self.suspended_blues(&ctx.ghostdag_data, &mergeset_non_daa, header.daa_score);
@@ -1162,7 +1165,7 @@ impl VirtualStateProcessor {
                 let coinbase = self.coinbase_manager.deserialize_coinbase_payload(&txs[0].payload).unwrap();
                 let identity = keryx_consensus_core::collateral::miner_key(&coinbase.miner_data.script_public_key);
                 if !self.service_standing_at(&identity, pov_daa_score) {
-                    bps = schedule[0];
+                    bps = if published.is_some() { bps.min(schedule[0]) } else { schedule[0] };
                 }
             }
             map.insert(*blue, bps);

@@ -1,6 +1,6 @@
 use crate::imports::*;
 use keryx_consensus_core::collateral::{
-    PrivateCohortSeed, SERVICE_DRAW_ROUNDS, private_cohort_rank, private_cohort_seed, private_target_cohort,
+    KEY_RELEASE_WINDOW_DAA, PrivateCohortSeed, SERVICE_DRAW_ROUNDS, private_cohort_rank, private_cohort_seed, private_target_cohort,
 };
 use keryx_consensus_core::config::params::{
     CERNO_27B_MODEL_ID, GEMMA_4_26B_A4B_SMALL_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
@@ -64,6 +64,8 @@ const DEFAULT_MAX_TOKENS: u32 = 256;
 /// Tokens the template of a decision adds to each option, at most.
 const OPTION_TOKENS: u32 = 8;
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
+/// DAA score a draw is left to settle for before the key is released to it.
+const KEY_RELEASE_DEPTH_DAA: u64 = 100;
 /// Window of the providers a request is sealed to beyond the current cohort (~30 min at 10 BPS),
 /// so miners that return before the request arms can read it too.
 const SEAL_WINDOW_DAA: u64 = 18_000;
@@ -459,7 +461,8 @@ impl Inference {
     }
 
     /// Releases the key of a request sealed without recipients to the miners it awaits, if any.
-    /// Returns whether the node still holds the request.
+    /// The list of miners is the node's: use a node you trust. Returns whether it still holds the
+    /// request.
     async fn release_key(&self, ctx: &Arc<KaspaCli>, request_id: RpcHash, secret: &PrivateRequestSecret) -> Result<bool> {
         let rpc = ctx.wallet().rpc_api();
         let key = rpc.get_request_key(request_id).await?;
@@ -467,6 +470,11 @@ impl Inference {
             return Ok(key.pending);
         }
         let round = u8::try_from(key.awaited_round).ok().filter(|r| *r <= SERVICE_DRAW_ROUNDS).ok_or_else(|| Error::custom("unknown draw"))?;
+        // A draw this recent can still change with the chain.
+        let drawn_daa = key.deadline_daa.saturating_sub(KEY_RELEASE_WINDOW_DAA);
+        if rpc.get_server_info().await?.virtual_daa_score < drawn_daa + KEY_RELEASE_DEPTH_DAA {
+            return Ok(true);
+        }
         let context = ReleaseContext { request_txid: request_id.as_bytes(), round };
         let escrows: Vec<[u8; 32]> = key.awaited_escrows.iter().map(|e| e.as_bytes()).collect();
         let release = secret.release_key(&context, &escrows).map_err(|e| Error::custom(e.to_string()))?;

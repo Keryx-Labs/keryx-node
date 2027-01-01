@@ -1553,7 +1553,9 @@ async fn published_grids_change_the_rewards_after_their_notice() {
         // Before the gate, neither the mempool nor a block takes one.
         let early = publish(&tc.get_virtual_utxos(None, 1_000, false), 0, 1, new_tiers.clone());
         assert!(admitted(&early).unwrap_err().to_string().contains("before the Ignition activation"));
-        let refused = build(90, tip, 1, vec![early]);
+        let mut refused = build(90, tip, 1, vec![]);
+        refused.transactions.push(early);
+        refused.header.hash_merkle_root = calc_hash_merkle_root(refused.transactions.iter());
         assert!(matches!(tc.validate_and_insert_block(refused.to_immutable()).virtual_state_task.await, Err(RuleError::RewardGridBeforeActivation(_))));
         for n in 7..=10u64 {
             tip = mine(n, tip, 1 + (n % 2) as u8, vec![]).await;
@@ -1754,7 +1756,9 @@ async fn the_reward_grids_come_with_the_snapshot() {
     for sample in samples {
         let bytes = vp.service_ledger_snapshot_store.get(sample).unwrap().expect("a sample carries its snapshot");
         let snapshot = ServiceLedgerSnapshot::from_bytes(&bytes).unwrap();
-        assert_eq!(snapshot.reward_grids, Some(published));
+        let mut grids = snapshot.reward_grids.unwrap();
+        assert!(grids.minted.take().is_some());
+        assert_eq!(grids, published);
         let mut batch = rocksdb::WriteBatch::default();
         vp.reward_grids_store.delete_batch(&mut batch, sample).unwrap();
         db.write(batch).unwrap();
@@ -1762,8 +1766,9 @@ async fn the_reward_grids_come_with_the_snapshot() {
         without.reward_grids = None;
         assert!(vp.install_service_ledger_snapshot(sample, without.to_bytes(), without).is_err());
         assert!(vp.reward_grids_store.get(sample).is_err());
+        let carried = snapshot.reward_grids;
         vp.install_service_ledger_snapshot(sample, bytes, snapshot).unwrap();
-        assert_eq!(vp.reward_grids_store.get(sample).unwrap(), published);
+        assert_eq!(vp.reward_grids_store.get(sample).ok(), carried);
     }
     tc.shutdown(handles);
 }
@@ -2509,9 +2514,28 @@ async fn reward_mint_window_is_the_same_off_the_committed_chain() {
     let spk = ScriptPublicKey::from_vec(0, vec![0x20; 34]);
     vp.service_reward_recent.write().entry(side_daa - f).or_default().push(([9u8; 32], 123_456, Some(spk.clone())));
 
-    let off_chain = vp.service_reward_mints_for(side_hash);
-    assert_eq!(off_chain, vec![(spk, 123_456)]);
-    assert_eq!(vp.service_reward_mints_for(on_chain), off_chain);
+    let off_chain = vp.service_reward_mints_for(side_hash, None);
+    assert_eq!(off_chain, (vec![(spk.clone(), 123_456)], None));
+    assert_eq!(vp.service_reward_mints_for(on_chain, None), off_chain);
+
+    // The wins over the limit of a block are minted by the next ones, each once.
+    use keryx_consensus_core::{collateral::MAX_REWARD_MINTS_PER_BLOCK, reward_grid::RewardGrids};
+    let n = MAX_REWARD_MINTS_PER_BLOCK as u64 * 2 + 10;
+    let wins = (1..n).map(|i| {
+        let mut request = [0u8; 32];
+        request[..8].copy_from_slice(&i.to_be_bytes());
+        (request, i, Some(spk.clone()))
+    });
+    vp.service_reward_recent.write().get_mut(&(side_daa - f)).unwrap().extend(wins);
+    assert_eq!(vp.service_reward_mints_for(on_chain, None).0.len(), MAX_REWARD_MINTS_PER_BLOCK);
+    let (mut grids, mut paid) = (RewardGrids::default(), Vec::new());
+    for block in &chain[10..16] {
+        let (mints, minted) = vp.service_reward_mints_for(*block, Some(&grids));
+        assert!(mints.len() <= MAX_REWARD_MINTS_PER_BLOCK && minted > grids.minted);
+        grids.minted = minted;
+        paid.extend(mints.into_iter().map(|(_, amount)| amount));
+    }
+    assert_eq!(paid, (1..n).chain([123_456]).collect::<Vec<_>>());
 }
 
 #[tokio::test]
