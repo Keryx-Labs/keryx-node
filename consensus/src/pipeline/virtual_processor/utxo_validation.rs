@@ -41,7 +41,8 @@ use crate::model::stores::windowed_production_prefix::WindowedProductionPrefixSt
 use keryx_consensus_core::coin_age::eff_balance_from_buckets;
 use keryx_consensus_core::krx_rate::{KrxRates, decode_publication};
 use keryx_consensus_core::reward_grid::{Publication, RewardGrids};
-use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, inference_price_h19, inference_price_ignition, KRX_RATE_INITIAL, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_reward_bps_h19, RATIO_REWARD_BPS_V3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
+use keryx_consensus_core::model_schedule::{ModelSchedule, PublishedModel};
+use keryx_consensus_core::config::params::{Lineup, INFERENCE_REWARD_MINIMUMS_H18, inference_price_h19, inference_price_ignition, KRX_RATE_INITIAL, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_reward_bps_h19, RATIO_REWARD_BPS_V3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
 use keryx_database::prelude::StoreResultExt;
 use keryx_consensus_core::{
     BlockHashMap, BlockHashSet, ChainPath, HashMapCustomHasher,
@@ -291,6 +292,15 @@ impl VirtualStateProcessor {
                 {
                     grids.record(pov_daa_score, &self.reward_grid, publication);
                 }
+                if let Some(grids) = reward_grids.as_mut()
+                    && validated_tx.tx.is_reward_grid()
+                    && is_paid_by_key(&validated_tx.entries, &self.reward_grid.key)
+                    && let Some(model) = PublishedModel::decode(&validated_tx.tx.payload)
+                    && let Some(next) = ModelSchedule::record(self.model_schedule(grids.models), pov_daa_score, &self.reward_grid, &model)
+                {
+                    self.model_schedules_store.set(next).unwrap();
+                    grids.models = next.hash();
+                }
             }
 
             ctx.mergeset_acceptance_data.push(MergesetBlockAcceptanceData {
@@ -337,7 +347,7 @@ impl VirtualStateProcessor {
             return true;
         }
         let Some(req) = AiRequestPayload::deserialize(&tx.tx.payload) else { return false };
-        let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, pov_daa_score);
+        let lineup = self.lineup_at(pov_daa_score);
         let decision = keryx_consensus_core::config::params::is_decision_model(&req.model_id, lineup);
         req.max_tokens <= model_max_tokens_cap(&req.model_id, lineup)
             && (req.max_tokens == 0 || !decision)
@@ -798,7 +808,7 @@ impl VirtualStateProcessor {
                 }
             }
         } else {
-            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score);
+            let lineup = self.lineup_at(header.daa_score);
             for tx in txs.iter().skip(1) {
                 if tx.is_ai_request()
                     && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
@@ -811,7 +821,7 @@ impl VirtualStateProcessor {
             }
         }
         if self.h18_activation.is_active(header.daa_score) {
-            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score);
+            let lineup = self.lineup_at(header.daa_score);
             for tx in txs.iter().skip(1) {
                 if tx.is_ai_request()
                     && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
@@ -933,7 +943,7 @@ impl VirtualStateProcessor {
     fn ai_request_price_at(&self, daa_score: u64, rates: Option<&KrxRates>) -> RequestPrice {
         if let Some(rates) = rates {
             let rate = rates.accepted(daa_score, KRX_RATE_INITIAL);
-            if self.ignition_activation.is_active(daa_score) { RequestPrice::InFull(rate) } else { RequestPrice::AtRate(rate) }
+            if self.ignition_activation.is_active(daa_score) { RequestPrice::InFull(rate, self.lineup_at(daa_score)) } else { RequestPrice::AtRate(rate) }
         } else if self.private_inference_activation.is_active(daa_score) {
             RequestPrice::PerStep(0)
         } else {
@@ -2552,7 +2562,7 @@ pub(super) enum RequestPrice {
     /// KRX rate, from `h19_activation`.
     AtRate(u64),
     /// Like `AtRate`, the whole price going to the responder, from `ignition_activation`.
-    InFull(u64),
+    InFull(u64, Lineup),
 }
 
 /// Bytes of the sealed prompt, the envelope around it not counted, and the tokens it announces
@@ -2574,10 +2584,14 @@ fn check_ai_request_payload_rules(
     price: RequestPrice,
 ) -> BlockProcessResult<()> {
     let sized = match price {
-        RequestPrice::AtRate(rate) | RequestPrice::InFull(rate) => {
+        RequestPrice::AtRate(rate) | RequestPrice::InFull(rate, _) => {
             let (sealed_len, prompt_tokens) = sealed_prompt_size(&req.prompt);
-            let price_of = if matches!(price, RequestPrice::InFull(_)) { inference_price_ignition } else { inference_price_h19 };
-            price_of(&req.model_id, sealed_len, prompt_tokens, req.max_tokens, rate)
+            match price {
+                RequestPrice::InFull(_, lineup) => {
+                    inference_price_ignition(&req.model_id, sealed_len, prompt_tokens, req.max_tokens, rate, lineup)
+                }
+                _ => inference_price_h19(&req.model_id, sealed_len, prompt_tokens, req.max_tokens, rate),
+            }
         }
         RequestPrice::PerStep(_) => None,
     };
@@ -2588,7 +2602,8 @@ fn check_ai_request_payload_rules(
             .find(|(id, _)| *id == req.model_id)
             .map(|(_, base)| base + (req.max_tokens as u64).div_ceil(64) * step),
         // A known model without a price left the lineup.
-        (None, RequestPrice::AtRate(_) | RequestPrice::InFull(_)) => minimums.iter().any(|(id, _)| *id == req.model_id).then_some(u64::MAX),
+        (None, RequestPrice::InFull(..)) => Some(u64::MAX),
+        (None, RequestPrice::AtRate(_)) => minimums.iter().any(|(id, _)| *id == req.model_id).then_some(u64::MAX),
     };
     if let Some(effective_min) = reward_min {
         if req.inference_reward < effective_min {
@@ -3091,7 +3106,7 @@ mod tests {
         assert!(matches!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward, fee - 1, 50_000, 1, by_size), Err(AiRequestPriorityFeeBelowMinimum(..))));
         assert!(check(INKLING_2_MINI_MODEL_ID, reward, fee, 50_000, 1, RequestPrice::PerStep(0)).is_err(), "before the gate");
         // The whole price is the reward from Ignition, with the flat network fee.
-        let in_full = RequestPrice::InFull(RATE);
+        let in_full = RequestPrice::InFull(RATE, Lineup::H19);
         let ignition = |reward, fee| check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward, fee, 50_000, 1, in_full);
         assert!(ignition(5_000_000, 300_000).is_ok());
         assert!(matches!(ignition(4_999_999, 500_001), Err(AiRequestInferenceRewardBelowMinimum(..))));

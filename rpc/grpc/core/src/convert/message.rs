@@ -515,6 +515,17 @@ from!(item: RpcResult<&keryx_rpc_core::GetRewardGridsResponse>, protowire::GetRe
         next_holder_daa: item.next_holder_daa,
         next_holder_days: item.next_holder_days.clone(),
         next_holder_bps: item.next_holder_bps.clone(),
+        models: item
+            .models
+            .iter()
+            .map(|m| protowire::PublishedModelMessage {
+                tier: m.tier,
+                from_daa: m.from_daa,
+                name: m.name.clone(),
+                model_id: m.model_id.to_string(),
+                payload: m.payload.clone(),
+            })
+            .collect(),
         error: None,
     }
 });
@@ -1281,6 +1292,19 @@ try_from!(item: &protowire::GetRewardGridsResponseMessage, RpcResult<keryx_rpc_c
         next_holder_daa: item.next_holder_daa,
         next_holder_days: item.next_holder_days.clone(),
         next_holder_bps: item.next_holder_bps.clone(),
+        models: item
+            .models
+            .iter()
+            .map(|m| {
+                Ok(keryx_rpc_core::RpcPublishedModel {
+                    tier: m.tier,
+                    from_daa: m.from_daa,
+                    name: m.name.clone(),
+                    model_id: RpcHash::from_str(&m.model_id)?,
+                    payload: m.payload.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, RpcError>>()?,
     }
 });
 try_from!(item: &protowire::GetInferenceRewardsRequestMessage, keryx_rpc_core::GetInferenceRewardsRequest, {

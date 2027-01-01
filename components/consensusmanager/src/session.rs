@@ -243,6 +243,10 @@ impl ConsensusSessionOwned {
         self.clone().spawn_blocking(move |c| c.request_prompt(&request_hash)).await
     }
 
+    pub fn published_models(&self) -> Option<&'static keryx_consensus_core::model_schedule::ModelSchedule> {
+        self.consensus.published_models()
+    }
+
     pub fn get_reward_grids(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::reward_grid::RewardGrids>)> {
         self.consensus.reward_grids(hash)
     }

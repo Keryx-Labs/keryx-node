@@ -23,6 +23,7 @@ pub mod past_pruning_points;
 pub mod pom_proof;
 pub mod pom_tier;
 pub mod krx_rates;
+pub mod model_schedules;
 pub mod reward_grids;
 pub mod tier_reserve;
 pub mod production_seed;

@@ -9,6 +9,7 @@ use keryx_consensus_core::config::params::{
     QWEN3_5_9B_ABLITERATED_MODEL_ID, QWEN3_6_27B_MODEL_ID, QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
     max_split_prompt_len_h19, safe_prompt_len, service_tiers,
 };
+use keryx_consensus_core::model_schedule::ModelSchedule;
 use keryx_consensus_core::constants::{SOMPI_PER_KASPA, TX_VERSION};
 use keryx_consensus_core::sign::{Signed, sign_with_multiple_v2};
 use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART, SUBNETWORK_ID_AI_RESPONSE};
@@ -126,9 +127,11 @@ impl Inference {
         };
         let resp = ctx.wallet().rpc_api().get_service_providers(None).await?;
         tprintln!(ctx, "Service-eligible responders at DAA {} (tier, model, escrow key, identity):", resp.virtual_daa_score);
+        let published = published_models(ctx).await?;
         let mut shown = 0;
         for p in resp.providers.iter().filter(|p| tier_filter.is_none_or(|t| t == p.tier)) {
-            let name = MODEL_NAMES.iter().find(|(id, _)| *id == p.model_id.as_bytes()).map_or("?", |(_, n)| *n);
+            let known = MODEL_NAMES.iter().find(|(id, _)| *id == p.model_id.as_bytes()).map(|(_, n)| *n);
+            let name = known.or_else(|| published.iter().find(|m| m.model_id == p.model_id).map(|m| m.name.as_str())).unwrap_or("?");
             tprintln!(ctx, "  tier {} {:<18} escrow {}  identity {}", p.tier, name, p.escrow_pubkey, p.identity);
             shown += 1;
         }
@@ -178,8 +181,8 @@ impl Inference {
         };
         let request = parse_decision(options.kind.as_deref(), state, &options.words.join(" "))?;
         let plain = request.encode();
-        let (body, limit) = if lineup == Lineup::H19 {
-            (deflate_if_shorter(plain), max_split_prompt_len_h19(&model_id).unwrap_or_default())
+        let (body, limit) = if lineup.from_h19() {
+            (deflate_if_shorter(plain), max_split_prompt_len_h19(&model_id, lineup).unwrap_or_default())
         } else {
             let tier = service_tiers(true, lineup).iter().position(|t| t.model_id == model_id).unwrap_or_default() as u8;
             (plain, safe_prompt_len(tier, 0, lineup).unwrap_or_default() as usize)
@@ -194,7 +197,7 @@ impl Inference {
     async fn resolve_model(&self, ctx: &Arc<KaspaCli>, options: &RequestOptions) -> Result<([u8; 32], u64, Lineup)> {
         let params = Params::from(ctx.wallet().network_id()?);
         let daa = ctx.wallet().rpc_api().get_service_providers(None).await?.virtual_daa_score;
-        let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
+        let lineup = lineup_of_node(ctx, &params, daa).await?;
         let model_id = match (options.model, options.tier) {
             (Some(m), _) => m,
             (None, Some(t)) => {
@@ -221,7 +224,7 @@ impl Inference {
         let params = Params::from(ctx.wallet().network_id()?);
         let h19 = params.h19_activation.is_active(daa);
         let ignition = params.ignition_activation.is_active(daa);
-        let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
+        let lineup = lineup_of_node(ctx, &params, daa).await?;
         let estimate = match decision {
             Some(request) => decision_token_estimate(request, model_id == CERNO_27B_MODEL_ID),
             None => token_estimate(&String::from_utf8_lossy(plain)),
@@ -237,8 +240,11 @@ impl Inference {
             if !rate.active {
                 return Err(Error::custom("the node has no KRX rate yet: try again in a moment"));
             }
-            let price_of = if ignition { inference_price_ignition } else { inference_price_h19 };
-            price_of(&model_id, plain.len(), prompt_tokens, max_tokens, rate.rate)
+            if ignition {
+                inference_price_ignition(&model_id, plain.len(), prompt_tokens, max_tokens, rate.rate, lineup)
+            } else {
+                inference_price_h19(&model_id, plain.len(), prompt_tokens, max_tokens, rate.rate)
+            }
         } else {
             None
         };
@@ -719,6 +725,24 @@ fn inflate_answer(body: &[u8]) -> Vec<u8> {
 /// Letters and digits past which a run without a break is not read as words.
 const LONG_RUN: usize = 30;
 
+/// Models published on chain; none when the node does not serve them.
+async fn published_models(ctx: &Arc<KaspaCli>) -> Result<Vec<keryx_rpc_core::RpcPublishedModel>> {
+    Ok(ctx.wallet().rpc_api().get_reward_grids(None).await.map(|grids| grids.models).unwrap_or_default())
+}
+
+/// Lineup at `daa`, with the models published on chain.
+async fn lineup_of_node(ctx: &Arc<KaspaCli>, params: &Params, daa: u64) -> Result<Lineup> {
+    let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
+    if !params.ignition_activation.is_active(daa) {
+        return Ok(lineup);
+    }
+    let models = ctx.wallet().rpc_api().get_reward_grids(None).await?.models;
+    let payloads = models.iter().map(|m| Ok((m.from_daa, Vec::from_hex(&m.payload)?))).collect::<Result<Vec<_>>>()?;
+    let schedule = ModelSchedule::from_publications(payloads.iter().map(|(from, p)| (*from, &p[..])))
+        .ok_or_else(|| Error::custom("this wallet cannot read the models of the node: update it"))?;
+    Ok(lineup.published(Some(schedule), daa))
+}
+
 /// Tokens `text` takes with any model of the lineup, rounded up by a fifth. MUST match the web
 /// wallet's `tokenEstimate`.
 fn token_estimate(text: &str) -> u32 {
@@ -809,10 +833,10 @@ fn option_label(kind: QuestionType, option: &DecisionOption) -> String {
 /// its tier, completed by rank with the tier's providers of the last `SEAL_WINDOW_DAA` up to the
 /// recipient cap.
 async fn cohort_recipients(ctx: &Arc<KaspaCli>, model_id: &[u8; 32], seed: &PrivateCohortSeed) -> Result<Vec<[u8; 32]>> {
-    if !MODEL_NAMES.iter().any(|(id, _)| id == model_id) {
+    let rpc = ctx.wallet().rpc_api();
+    if !MODEL_NAMES.iter().any(|(id, _)| id == model_id) && !published_models(ctx).await?.iter().any(|m| m.model_id.as_bytes() == *model_id) {
         return Err(Error::custom("unknown model: no tier serves it"));
     }
-    let rpc = ctx.wallet().rpc_api();
     let keys_of = |resp: &keryx_rpc_core::GetServiceProvidersResponse| -> Vec<[u8; 32]> {
         let mut keys: Vec<[u8; 32]> = resp.providers.iter().filter(|p| p.model_id.as_bytes() == *model_id).map(|p| p.escrow_pubkey.as_bytes()).collect();
         keys.sort_unstable();

@@ -2219,6 +2219,19 @@ impl Deserializer for GetRewardGridsRequest {
     }
 }
 
+/// A model published on chain.
+#[derive(Clone, Debug, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcPublishedModel {
+    pub tier: u32,
+    /// DAA score the tier serves it from.
+    pub from_daa: u64,
+    pub name: String,
+    pub model_id: RpcHash,
+    /// Payload of the publication, in hex.
+    pub payload: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetRewardGridsResponse {
@@ -2240,6 +2253,8 @@ pub struct GetRewardGridsResponse {
     pub next_holder_daa: u64,
     pub next_holder_days: Vec<u64>,
     pub next_holder_bps: Vec<u64>,
+    /// Models published on the chain of the sink, oldest first.
+    pub models: Vec<RpcPublishedModel>,
 }
 
 impl Serializer for GetRewardGridsResponse {
@@ -2256,6 +2271,7 @@ impl Serializer for GetRewardGridsResponse {
         store!(u64, &self.next_holder_daa, writer)?;
         store!(Vec<u64>, &self.next_holder_days, writer)?;
         store!(Vec<u64>, &self.next_holder_bps, writer)?;
+        store!(Vec<RpcPublishedModel>, &self.models, writer)?;
         Ok(())
     }
 }
@@ -2274,7 +2290,8 @@ impl Deserializer for GetRewardGridsResponse {
         let next_holder_daa = load!(u64, reader)?;
         let next_holder_days = load!(Vec<u64>, reader)?;
         let next_holder_bps = load!(Vec<u64>, reader)?;
-        Ok(Self { block_hash, daa_score, active, tier_bps, holder_days, holder_bps, next_tiers_daa, next_tier_bps, next_holder_daa, next_holder_days, next_holder_bps })
+        let models = load!(Vec<RpcPublishedModel>, reader)?;
+        Ok(Self { block_hash, daa_score, active, tier_bps, holder_days, holder_bps, next_tiers_daa, next_tier_bps, next_holder_daa, next_holder_days, next_holder_bps, models })
     }
 }
 

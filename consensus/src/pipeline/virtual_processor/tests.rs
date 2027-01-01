@@ -1211,7 +1211,7 @@ async fn the_ignition_gate_switches_the_request_price() {
     let keys = [keryx_inference::escrow_pubkey_of(&[7; 32]).unwrap()];
     let model = &GEMMA_4_26B_A4B_SMALL_MODEL_ID;
     let old = inference_price_h19(model, prompt.len(), 1_000, 256, KRX_RATE_INITIAL).unwrap();
-    let new = inference_price_ignition(model, prompt.len(), 1_000, 256, KRX_RATE_INITIAL).unwrap();
+    let new = inference_price_ignition(model, prompt.len(), 1_000, 256, KRX_RATE_INITIAL, keryx_consensus_core::config::params::Lineup::H19).unwrap();
     assert_eq!(new.0, old.0 + old.1);
 
     let mut tip = config.genesis.hash;
@@ -1514,6 +1514,8 @@ async fn published_grids_change_the_rewards_after_their_notice() {
             key: Hash::from_bytes(pair(1).x_only_public_key().0.serialize()),
             tier_notice: TIER_NOTICE,
             holder_notice: HOLDER_NOTICE,
+            model_notice: 0,
+            model_lock: 0,
         };
         if verifying {
             params.ratio_verification_activation = ForkActivation::always();
@@ -1618,6 +1620,101 @@ async fn published_grids_change_the_rewards_after_their_notice() {
     }
 }
 
+/// A model published on chain replaces the one of its tier after the notice, for the blocks, the
+/// requests and the restarted node; only the publications of the address count.
+#[tokio::test]
+async fn a_published_model_changes_the_lineup() {
+    use crate::model::stores::{headers::HeaderStoreReader, reward_grids::RewardGridsStoreReader};
+    use keryx_addresses::{Address, Prefix, Version};
+    use keryx_consensus_core::api::args::TransactionValidationArgs;
+    use keryx_consensus_core::config::params::{Lineup, POM_TIERS_H19};
+    use keryx_consensus_core::model_schedule::h19_model;
+    use keryx_consensus_core::reward_grid::RewardGridParams;
+    use keryx_consensus_core::subnets::SUBNETWORK_ID_REWARD_GRID;
+    use keryx_consensus_core::tx::{MutableTransaction, TransactionInput, TransactionOutpoint, TransactionOutput};
+
+    const TIER: u8 = 2;
+    const NOTICE: u64 = 6;
+    let pair = |secret: u8| secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &[secret; 32]).unwrap();
+    let spk = |secret: u8| keryx_txscript::pay_to_address_script(&Address::new(Prefix::Mainnet, Version::PubKey, &pair(secret).x_only_public_key().0.serialize()));
+    let mut params = h19_params_at(0);
+    params.ignition_activation = ForkActivation::always();
+    params.reward_grid = RewardGridParams {
+        key: Hash::from_bytes(pair(1).x_only_public_key().0.serialize()),
+        tier_notice: 1,
+        holder_notice: 1,
+        model_notice: NOTICE,
+        model_lock: 2,
+    };
+    let config = ConfigBuilder::new(params).skip_proof_of_work().build();
+    let tc = TestConsensus::new(&config);
+    let handles = tc.init();
+    let vp = tc.virtual_processor().clone();
+    let mine = async |hash: u64, parent: Hash, secret: u8, txs: Vec<Transaction>| {
+        let block = tc.build_utxo_valid_block_with_parents(hash.into(), vec![parent], MinerData::new(spk(secret), keryx_inference::gen_opoi_extra_data(0)), txs);
+        assert_eq!(tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap(), BlockStatus::StatusUTXOValid, "block {hash}");
+        Hash::from(hash)
+    };
+    let publish = |utxos: &[(TransactionOutpoint, keryx_consensus_core::tx::UtxoEntry)], secret: u8, payload: Vec<u8>| {
+        let (outpoint, entry) = utxos.iter().find(|(_, e)| e.script_public_key == spk(secret)).expect("mined coins");
+        let outputs = vec![TransactionOutput::new(entry.amount - 10_000_000, spk(secret))];
+        let tx = Transaction::new(TX_VERSION, vec![TransactionInput::new(*outpoint, vec![], 0, 1)], outputs, 0, SUBNETWORK_ID_REWARD_GRID, 0, payload);
+        let mtx = MutableTransaction::with_entries(tx, vec![entry.clone()]);
+        mtx.tx.set_storage_mass(tc.calculate_transaction_contextual_masses(&MutableTransaction::with_entries(std::sync::Arc::new(mtx.tx.clone()), vec![entry.clone()])).unwrap().storage_mass);
+        keryx_consensus_core::sign::sign(mtx, pair(secret)).tx
+    };
+    let admitted = |tx: &Transaction| tc.validate_mempool_transaction(&mut MutableTransaction::from_tx(tx.clone()), &TransactionValidationArgs::new(None));
+    let mut model = h19_model(TIER).unwrap();
+    model.model_id = [0xa7; 32];
+    let payload = model.encode().unwrap();
+
+    let mut tip = config.genesis.hash;
+    for n in 1..=8u64 {
+        tip = mine(n, tip, 1 + (n % 2) as u8, vec![]).await;
+    }
+    let utxos = tc.get_virtual_utxos(None, 1_000, false);
+    let theirs = publish(&utxos, 2, payload.clone());
+    assert!(admitted(&theirs).unwrap_err().to_string().contains("without effect"));
+    let mut taken = model.clone();
+    taken.model_id = POM_TIERS_H19[3].model_id;
+    assert!(admitted(&publish(&utxos, 1, taken.encode().unwrap())).unwrap_err().to_string().contains("without effect"));
+    let ours = publish(&utxos, 1, payload.clone());
+    admitted(&ours).expect("the address publishes");
+
+    let fork = tip;
+    let carrier = mine(20, fork, 1, vec![theirs, ours]).await;
+    assert_eq!(vp.live_models.get(), None);
+    let accepting = mine(21, carrier, 1, vec![]).await;
+    let accepted = vp.headers_store.get_daa_score(accepting).unwrap();
+    let schedule = vp.live_models.get().expect("accepted");
+    assert_eq!(schedule.entries().iter().map(|(from, m)| (*from, m.encode().unwrap())).collect::<Vec<_>>(), vec![(accepted + NOTICE, payload)]);
+    assert_eq!(vp.reward_grids_store.get(accepting).unwrap().models, schedule.hash());
+    assert_eq!(vp.lineup_at(accepted + NOTICE - 1), Lineup::H19);
+    assert_eq!(vp.lineup_at(accepted + NOTICE).tiers()[TIER as usize].model_id, [0xa7; 32]);
+    assert_eq!(tc.published_models(), Some(schedule));
+    let mut tip = accepting;
+    for n in 22..=32u64 {
+        tip = mine(n, tip, 1, vec![]).await;
+    }
+    assert!(vp.headers_store.get_daa_score(tip).unwrap() > accepted + NOTICE);
+    assert_eq!(vp.live_models.get(), Some(schedule));
+
+    // A restarted node reads it back; a heavier branch that never saw it drops it.
+    vp.live_models.set(None);
+    vp.load_models_at_sink();
+    assert_eq!(vp.live_models.get(), Some(schedule));
+    let mut side = fork;
+    for n in 200..=220u64 {
+        let block = tc.build_utxo_valid_block_with_parents(n.into(), vec![side], MinerData::new(spk(2), keryx_inference::gen_opoi_extra_data(0)), vec![]);
+        tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap();
+        side = n.into();
+    }
+    assert_eq!(tc.get_sink(), side);
+    assert_eq!(vp.live_models.get(), None);
+    tc.shutdown(handles);
+    keryx_consensus_core::pom::set_published_models(None);
+}
+
 /// The snapshot of a pruning sample brings the reward grids to a node that never saw the
 /// publications, and a snapshot without them is refused.
 #[tokio::test]
@@ -1638,7 +1735,7 @@ async fn the_reward_grids_come_with_the_snapshot() {
     let handles = tc.init();
     let vp = tc.virtual_processor().clone();
     let block = |n: u64| Hash::from(9_000_000 + n);
-    let notices = RewardGridParams { key: Default::default(), tier_notice: 1, holder_notice: 1_000_000 };
+    let notices = RewardGridParams { key: Default::default(), tier_notice: 1, holder_notice: 1_000_000, model_notice: 0, model_lock: 0 };
     let mut published = RewardGrids::default();
     let mut tiers = TIER_GRID_INITIAL;
     tiers.0[5] = 17_500;

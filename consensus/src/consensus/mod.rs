@@ -880,6 +880,10 @@ impl ConsensusApi for Consensus {
         Ok((hash, daa, rates.map(|r| (r.reference(daa, KRX_RATE_INITIAL), r.accepted(daa, KRX_RATE_INITIAL)))))
     }
 
+    fn published_models(&self) -> Option<&'static keryx_consensus_core::model_schedule::ModelSchedule> {
+        self.storage.live_models.get()
+    }
+
     fn reward_grids(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::reward_grid::RewardGrids>)> {
         use crate::model::stores::reward_grids::RewardGridsStoreReader;
         let hash = hash.unwrap_or_else(|| self.get_sink());

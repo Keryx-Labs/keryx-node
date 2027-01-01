@@ -118,7 +118,9 @@ impl IbdFlow {
             if let Some(_guard) = self.ctx.try_set_ibd_running(self.router.key(), relay_block.header.daa_score) {
                 info!("IBD started with peer {}", self.router);
 
-                match self.ibd(relay_block).await {
+                let outcome = self.ibd(relay_block).await;
+                keryx_consensus_core::pom::set_published_models(self.ctx.consensus().unguarded_session().published_models());
+                match outcome {
                     Ok(_) => info!("IBD with peer {} completed successfully", self.router),
                     Err(e) => {
                         info!("IBD with peer {} completed with error: {}", self.router, e);
@@ -1341,6 +1343,7 @@ staging selected tip ({}) is too small or negative. Aborting IBD...",
                     }
                 ))
                 .await?;
+            keryx_consensus_core::pom::set_published_models(consensus.published_models());
             let mut jobs = Vec::with_capacity(chunk.len());
 
             for &hash in chunk.iter() {
@@ -1399,6 +1402,7 @@ staging selected tip ({}) is too small or negative. Aborting IBD...",
                     }
                 ))
                 .await?;
+            keryx_consensus_core::pom::set_published_models(consensus.published_models());
             let mut jobs = Vec::with_capacity(chunk.len());
 
             for &hash in chunk.iter() {
@@ -1502,6 +1506,7 @@ staging selected tip ({}) is too small or negative. Aborting IBD...",
         chunk: &[Hash],
         high_daa: u64,
     ) -> Result<QueueChunkOutput, ProtocolError> {
+        keryx_consensus_core::pom::set_published_models(consensus.published_models());
         let mut blocks = Vec::with_capacity(chunk.len());
         self.router
             .enqueue(make_message!(
@@ -1544,6 +1549,7 @@ staging selected tip ({}) is too small or negative. Aborting IBD...",
         chunk: &[Hash],
         high_daa: u64,
     ) -> Result<QueueChunkOutput, ProtocolError> {
+        keryx_consensus_core::pom::set_published_models(consensus.published_models());
         let mut blocks = Vec::with_capacity(chunk.len());
         self.router
             .enqueue(make_request!(

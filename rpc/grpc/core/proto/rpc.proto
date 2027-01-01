@@ -1258,6 +1258,15 @@ message GetRewardGridsRequestMessage {
   string blockHash = 1;
 }
 
+message PublishedModelMessage {
+  uint32 tier = 1;
+  uint64 fromDaa = 2;
+  string name = 3;
+  string modelId = 4;
+  // payload of the publication, in hex
+  string payload = 5;
+}
+
 message GetRewardGridsResponseMessage {
   string blockHash = 1;
   uint64 daaScore = 2;
@@ -1270,6 +1279,8 @@ message GetRewardGridsResponseMessage {
   uint64 nextHolderDaa = 9;
   repeated uint64 nextHolderDays = 10;
   repeated uint64 nextHolderBps = 11;
+  // models published on the chain of the sink, oldest first
+  repeated PublishedModelMessage models = 12;
 
   RPCError error = 1000;
 }

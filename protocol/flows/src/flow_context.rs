@@ -750,6 +750,7 @@ impl FlowContext {
         block: Block,
         virtual_state_task: BlockValidationFuture,
     ) {
+        keryx_consensus_core::pom::set_published_models(consensus.published_models());
         let hash = block.hash();
         let mut blocks = self.unorphan_blocks(consensus, hash).await;
 

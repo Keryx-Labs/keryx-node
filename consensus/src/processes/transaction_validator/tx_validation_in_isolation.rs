@@ -232,7 +232,12 @@ fn check_ai_payload_len(tx: &Transaction) -> TxResult<()> {
     } else if tx.is_krx_rate() {
         (keryx_consensus_core::krx_rate::PUBLICATION_LEN, keryx_consensus_core::krx_rate::PUBLICATION_LEN)
     } else if tx.is_reward_grid() {
-        (keryx_consensus_core::reward_grid::PUBLICATION_LEN_MIN, keryx_consensus_core::reward_grid::PUBLICATION_LEN_MAX)
+        use keryx_consensus_core::{model_schedule as model, reward_grid as grid};
+        if model::is_model_publication(&tx.payload) {
+            (model::MODEL_PUBLICATION_LEN_MIN, model::MODEL_PUBLICATION_LEN_MAX)
+        } else {
+            (grid::PUBLICATION_LEN_MIN, grid::PUBLICATION_LEN_MAX)
+        }
     } else {
         return Ok(());
     };

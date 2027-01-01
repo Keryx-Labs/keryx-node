@@ -343,6 +343,11 @@ pub trait ConsensusApi: Send + Sync {
         Err(crate::errors::consensus::ConsensusError::General("the KRX rate is not available"))
     }
 
+    /// Models published on the chain this consensus follows.
+    fn published_models(&self) -> Option<&'static crate::model_schedule::ModelSchedule> {
+        None
+    }
+
     /// Reward grids published up to chain block `hash` (the sink when `None`), its hash and DAA score;
     /// `None` before Ignition.
     fn reward_grids(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<crate::reward_grid::RewardGrids>)> {

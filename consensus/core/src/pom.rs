@@ -124,11 +124,18 @@ pub fn init_h19_activation(daa_score: u64) {
     H19_ACTIVATION_DAA.store(daa_score, Ordering::Relaxed);
 }
 
+static PUBLISHED_MODELS: crate::model_schedule::LiveModels = crate::model_schedule::LiveModels::new();
+
+/// Sets the models published on the active chain, for the paths that only hold a header.
+pub fn set_published_models(models: Option<&'static crate::model_schedule::ModelSchedule>) {
+    PUBLISHED_MODELS.set(models);
+}
+
 /// Tier lineup of a block at `daa_score`.
 pub fn lineup_at(daa_score: u64) -> crate::config::params::Lineup {
     use crate::config::params::Lineup;
     if daa_score >= H19_ACTIVATION_DAA.load(Ordering::Relaxed) {
-        Lineup::H19
+        Lineup::H19.published(PUBLISHED_MODELS.get(), daa_score)
     } else if h18_active(daa_score) {
         Lineup::H18
     } else {

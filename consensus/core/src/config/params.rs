@@ -569,16 +569,31 @@ pub const INFERENCE_FEE_MIN_IGNITION: u64 = 300_000;
 
 /// [`inference_price_h19`] from `ignition_activation`: the whole price is the `inference_reward`,
 /// the `priority_fee` is the flat network fee.
-pub fn inference_price_ignition(model_id: &[u8; 32], sealed_len: usize, prompt_tokens: u32, max_tokens: u32, rate: u64) -> Option<(u64, u64)> {
-    let (per_kilotoken, units) = inference_units_h19(model_id, sealed_len, prompt_tokens, max_tokens)?;
+pub fn inference_price_ignition(
+    model_id: &[u8; 32],
+    sealed_len: usize,
+    prompt_tokens: u32,
+    max_tokens: u32,
+    rate: u64,
+    lineup: Lineup,
+) -> Option<(u64, u64)> {
+    let tier = lineup.tiers().iter().position(|t| t.model_id == *model_id)? as u8;
+    let (per_kilotoken, units) = match lineup.published_model(tier) {
+        Some(m) => (m.price, inference_units(tier, sealed_len, prompt_tokens, max_tokens)),
+        None => inference_units_h19(model_id, sealed_len, prompt_tokens, max_tokens)?,
+    };
     Some((crate::krx_rate::full_price_at_rate(per_kilotoken, units, rate), INFERENCE_FEE_MIN_IGNITION))
 }
 
 /// Price per 1 000 tokens of `model_id` and the prompt tokens a request to it pays for.
 fn inference_units_h19(model_id: &[u8; 32], sealed_len: usize, prompt_tokens: u32, max_tokens: u32) -> Option<(u64, u64)> {
     let tier = INFERENCE_PRICES_H19.iter().position(|(id, _)| id == model_id)?;
-    let units = priced_prompt_tokens_h19(tier as u8, sealed_len, prompt_tokens) + max_tokens as u64 * INFERENCE_ANSWER_PRICE_FACTOR_H19;
-    Some((INFERENCE_PRICES_H19[tier].1, units))
+    Some((INFERENCE_PRICES_H19[tier].1, inference_units(tier as u8, sealed_len, prompt_tokens, max_tokens)))
+}
+
+/// Prompt tokens a request to `tier` pays for, its answer included.
+fn inference_units(tier: u8, sealed_len: usize, prompt_tokens: u32, max_tokens: u32) -> u64 {
+    priced_prompt_tokens_h19(tier, sealed_len, prompt_tokens) + max_tokens as u64 * INFERENCE_ANSWER_PRICE_FACTOR_H19
 }
 
 // --- Proof-of-Model possession (post-PoW). See POM_CONSENSUS_SPEC.md. ---
@@ -994,6 +1009,8 @@ pub enum Lineup {
     H18,
     /// `POM_TIERS_H19`, from `h19_activation`.
     H19,
+    /// The H19 lineup with the models published on chain.
+    Published(&'static crate::model_schedule::PublishedLineup),
 }
 
 impl Lineup {
@@ -1008,12 +1025,36 @@ impl Lineup {
         }
     }
 
+    /// [`Self::at`] with the models of `schedule`.
+    pub fn with_models(h18: ForkActivation, h19: ForkActivation, schedule: Option<&crate::model_schedule::ModelSchedule>, daa_score: u64) -> Lineup {
+        Self::at(h18, h19, daa_score).published(schedule, daa_score)
+    }
+
+    /// This lineup with the models `schedule` has in force at `daa_score`.
+    pub fn published(self, schedule: Option<&crate::model_schedule::ModelSchedule>, daa_score: u64) -> Lineup {
+        if self == Lineup::H19 { schedule.and_then(|s| s.at(daa_score)).unwrap_or(self) } else { self }
+    }
+
+    /// Whether the lineup is the H19 one or follows it.
+    pub fn from_h19(self) -> bool {
+        matches!(self, Lineup::H19 | Lineup::Published(_))
+    }
+
+    /// The published model `tier` serves, if any.
+    pub fn published_model(self, tier: u8) -> Option<&'static crate::model_schedule::PublishedModel> {
+        match self {
+            Lineup::Published(l) => l.model(tier),
+            _ => None,
+        }
+    }
+
     /// Possession anchors of the lineup.
     pub fn tiers(self) -> &'static [crate::pom::PomTier] {
         match self {
             Lineup::H14 => POM_TIERS_H14,
             Lineup::H18 => POM_TIERS_H18,
             Lineup::H19 => POM_TIERS_H19,
+            Lineup::Published(l) => l.tiers(),
         }
     }
 }
@@ -1026,9 +1067,12 @@ pub fn lineup_tier_replaced(tier: u8, from: Lineup, to: Lineup) -> bool {
 
 /// Context pad tiles of `tier`; 0 = no pad.
 pub fn pom_v5_pad_tiles(tier: u8, pad_margin: bool, lineup: Lineup) -> u64 {
+    if let Some(m) = lineup.published_model(tier) {
+        return m.pad_tiles;
+    }
     let table: &[u64] = match lineup {
         Lineup::H18 => POM_V5_PAD_TILES_H18,
-        Lineup::H19 => POM_V5_PAD_TILES_H19,
+        Lineup::H19 | Lineup::Published(_) => POM_V5_PAD_TILES_H19,
         Lineup::H14 if pad_margin => &POM_V5_PAD_TILES_H16,
         Lineup::H14 => &POM_V5_PAD_TILES_H14,
     };
@@ -1588,6 +1632,9 @@ pub const DECISION_MODELS_H19: &[[u8; 32]] = &[KEV_4B_MODEL_ID, GLIDE_9B_MODEL_I
 
 /// Whether `model_id` is a decision model under `lineup`.
 pub fn is_decision_model(model_id: &[u8; 32], lineup: Lineup) -> bool {
+    if let Lineup::Published(l) = lineup {
+        return l.is_decision(model_id);
+    }
     let models = if lineup == Lineup::H19 { DECISION_MODELS_H19 } else { DECISION_MODELS_H18 };
     models.contains(model_id)
 }
@@ -2103,7 +2150,9 @@ impl TraceRules {
     /// at/after `ignition_activation`.
     pub fn with_ignition(mut self, tier: u8, lineup: Lineup, active: bool) -> Self {
         if let (true, Some(chain), Some(t)) = (active, &mut self.chain, lineup.tiers().get(tier as usize)) {
-            (chain.resid_rms_min, chain.resid_rms_max) = resid_rms_ignition(&t.model_id);
+            if lineup.published_model(tier).is_none() {
+                (chain.resid_rms_min, chain.resid_rms_max) = resid_rms_ignition(&t.model_id);
+            }
         }
         self
     }
@@ -2436,8 +2485,19 @@ fn trace_tier(tier: u8, lineup: Lineup) -> Option<TraceTierH18> {
 /// Audit rules of `tier` in `lineup`; `prefix` selects the prefix rule and its manifests,
 /// `chain` stage 2 and its manifests, `attention` the attention manifests of the tiers that have one.
 pub fn trace_rules(tier: u8, prefix: bool, audit_all: bool, chain: bool, attention: bool, lineup: Lineup) -> Option<TraceRules> {
+    if let Some(m) = lineup.published_model(tier) {
+        return (chain && attention).then(|| TraceRules {
+            ctx: m.tier_ctx(),
+            prefix: Some(m.prefix.clone()),
+            chain: Some(m.chain.clone()),
+            audit_all,
+            attention: true,
+            decision: m.decision,
+            chain_parts: true,
+        });
+    }
     let h18 = match lineup {
-        Lineup::H18 | Lineup::H19 => Some(trace_tier(tier, lineup)?),
+        Lineup::H18 | Lineup::H19 | Lineup::Published(_) => Some(trace_tier(tier, lineup)?),
         Lineup::H14 => None,
     };
     let t = lineup.tiers().get(tier as usize)?;
@@ -2508,7 +2568,7 @@ pub fn context_floor(tier: u8, lineup: Lineup) -> Option<u32> {
     let floors: &[u32] = match lineup {
         Lineup::H14 => &CONTEXT_FLOORS_H14,
         Lineup::H18 => CONTEXT_FLOORS_H18,
-        Lineup::H19 => CONTEXT_FLOORS_H19,
+        Lineup::H19 | Lineup::Published(_) => CONTEXT_FLOORS_H19,
     };
     floors.get(tier as usize).copied()
 }
@@ -2521,8 +2581,8 @@ pub fn safe_prompt_len(tier: u8, max_tokens: u32, lineup: Lineup) -> Option<u32>
 
 /// Largest sealed prompt a request to `model_id` may send in parts: two bytes per token of the
 /// tier context floor.
-pub fn max_split_prompt_len_h19(model_id: &[u8; 32]) -> Option<usize> {
-    let tier = POM_TIERS_H19.iter().position(|t| t.model_id == *model_id)?;
+pub fn max_split_prompt_len_h19(model_id: &[u8; 32], lineup: Lineup) -> Option<usize> {
+    let tier = lineup.tiers().iter().position(|t| t.model_id == *model_id)?;
     Some(2 * context_floor(tier as u8, Lineup::H19)? as usize)
 }
 
@@ -3182,6 +3242,8 @@ pub const REWARD_GRID: crate::reward_grid::RewardGridParams = crate::reward_grid
     key: keryx_hashes::Hash::from_bytes(REWARD_GRID_KEY),
     tier_notice: 2 * 864_000,
     holder_notice: 2 * 864_000,
+    model_notice: 2 * 864_000,
+    model_lock: 864_000,
 };
 
 /// Consensus parameters. Contains settings and configurations which are consensus-sensitive.
@@ -5068,11 +5130,11 @@ mod pad_table_tests {
             for (sealed, tokens, answer) in [(0, 0, 0), (0, 1_001, 256), (23_606, 62_500, 4_096), (250_000, 62_500, 0)] {
                 for rate in [crate::krx_rate::MIN_RATE, KRX_RATE_INITIAL, crate::krx_rate::MAX_RATE] {
                     let (reward, fee) = inference_price_h19(model, sealed, tokens, answer, rate).unwrap();
-                    assert_eq!(inference_price_ignition(model, sealed, tokens, answer, rate), Some((reward + fee, 300_000)));
+                    assert_eq!(inference_price_ignition(model, sealed, tokens, answer, rate, Lineup::H19), Some((reward + fee, 300_000)));
                 }
             }
         }
-        assert_eq!(inference_price_ignition(&QWEN3_8_27B_MODEL_ID, 0, 1_000, 0, KRX_RATE_INITIAL), None);
+        assert_eq!(inference_price_ignition(&QWEN3_8_27B_MODEL_ID, 0, 1_000, 0, KRX_RATE_INITIAL, Lineup::H19), None);
     }
 
     #[test]
@@ -5102,8 +5164,8 @@ mod pad_table_tests {
         }
         assert_eq!(context_floor(H19_TIER_COUNT as u8, Lineup::H19), None);
         assert!(is_decision_model(&CERNO_27B_MODEL_ID, Lineup::H19) && !is_decision_model(&CERNO_27B_MODEL_ID, Lineup::H18));
-        assert_eq!(max_split_prompt_len_h19(&QWEN4_35B_A3B_MODEL_ID), Some(2 * 65_536));
-        assert_eq!(max_split_prompt_len_h19(&QWEN3_8_27B_TURBO_MODEL_ID), None);
+        assert_eq!(max_split_prompt_len_h19(&QWEN4_35B_A3B_MODEL_ID, Lineup::H19), Some(2 * 65_536));
+        assert_eq!(max_split_prompt_len_h19(&QWEN3_8_27B_TURBO_MODEL_ID, Lineup::H19), None);
         let bps = tier_reward_bps(true, true, true, true);
         assert_eq!(bps, &TIER_REWARD_BPS_H19);
         assert!(bps.windows(2).all(|w| w[0] < w[1]));

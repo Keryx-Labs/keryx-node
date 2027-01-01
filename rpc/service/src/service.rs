@@ -1218,6 +1218,18 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
             next_holder_daa: next_holder.map_or(0, |(from, _)| from),
             next_holder_days: next_holder.map_or(vec![], |(_, grid)| grid.days.to_vec()),
             next_holder_bps: next_holder.map_or(vec![], |(_, grid)| grid.bps.to_vec()),
+            models: session
+                .published_models()
+                .map_or(&[][..], |s| s.entries())
+                .iter()
+                .map(|(from_daa, m)| RpcPublishedModel {
+                    tier: m.tier as u32,
+                    from_daa: *from_daa,
+                    name: m.name.clone(),
+                    model_id: RpcHash::from_bytes(m.model_id),
+                    payload: keryx_utils::hex::ToHex::to_hex(&m.encode().unwrap_or_default()),
+                })
+                .collect(),
         })
     }
 

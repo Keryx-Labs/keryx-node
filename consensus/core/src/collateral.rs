@@ -178,7 +178,7 @@ const PHASE_GENERATIONS: u64 = 2;
 /// generated position at the generation floor of its tier.
 pub fn attn_phase_window_daa(tier: u8, max_tokens: u32, n_prompt: u32, n_pos: u32, lineup: Lineup) -> u64 {
     let generated = n_pos.saturating_sub(n_prompt).min(max_tokens);
-    let replay = if lineup == Lineup::H19 {
+    let replay = if lineup.from_h19() {
         PHASE_GENERATIONS * generation_daa(tier, generated, lineup)
     } else {
         let per_token: u64 = match tier {
@@ -193,7 +193,7 @@ pub fn attn_phase_window_daa(tier: u8, max_tokens: u32, n_prompt: u32, n_pos: u3
 
 /// Window of the first opening of a response, its prompt not counted.
 fn first_opening_window_daa(tier: u8, max_tokens: u32, generated: u32, v2: bool, lineup: Lineup) -> u64 {
-    if lineup == Lineup::H19 {
+    if lineup.from_h19() {
         SERVICE_WINDOW_BASE_DAA_V2 + FIRST_OPENING_GENERATIONS * generation_daa(tier, generated.min(max_tokens), lineup)
     } else {
         service_window_daa_at(tier, max_tokens, v2)
@@ -399,7 +399,7 @@ fn trace_shape_ok(req: &PendingRequest, shape: &TraceShape, rules: Option<&crate
         Some(_) => keryx_verifiable_inference::decision::shape_ok_within,
         None => keryx_verifiable_inference::shape::shape_ok_within,
     };
-    let max_positions = if lineup == Lineup::H19 { MAX_TRACE_POSITIONS_H19 } else { MAX_TRACE_POSITIONS };
+    let max_positions = if lineup.from_h19() { MAX_TRACE_POSITIONS_H19 } else { MAX_TRACE_POSITIONS };
     let (prompt_len, sized_ok) = match req.prompt_tokens {
         0 => (req.prompt_len, true),
         t => (
@@ -1003,7 +1003,7 @@ pub const AI_REQUEST_MAX_TOKENS_CAPS_H19: &[u32] = &[AI_REQUEST_MAX_TOKENS_CAP; 
 
 /// Most tokens a request to `tier` may ask for.
 pub fn max_tokens_cap(tier: u8, lineup: Lineup) -> u32 {
-    let caps: &[u32] = if lineup == Lineup::H19 { AI_REQUEST_MAX_TOKENS_CAPS_H19 } else { &[] };
+    let caps: &[u32] = if lineup.from_h19() { AI_REQUEST_MAX_TOKENS_CAPS_H19 } else { &[] };
     caps.get(tier as usize).copied().unwrap_or(AI_REQUEST_MAX_TOKENS_CAP)
 }
 
@@ -1058,7 +1058,7 @@ const SEALED_BYTE_TOKENS_H19: u32 = 10;
 
 /// Most prompt tokens the window of a request of `tier` counts for `prompt_len` sealed bytes.
 pub(crate) fn prompt_tokens_bound(tier: u8, prompt_len: u32, lineup: Lineup) -> u32 {
-    if lineup != Lineup::H19 {
+    if !lineup.from_h19() {
         return prompt_len;
     }
     let floor = crate::config::params::context_floor(tier, lineup).unwrap_or(u32::MAX);
@@ -1072,7 +1072,7 @@ pub const SERVICE_QUEUE_CAP: usize = 64;
 /// Serving work of one request under the v3 window, in DAA: `n_prompt` prompt tokens (or
 /// sealed bytes, which bound them) and `generated` generated tokens.
 pub fn service_work_daa(tier: u8, n_prompt: u32, generated: u32, lineup: Lineup) -> u64 {
-    let prompt_rate = if lineup == Lineup::H19 { SERVICE_PROMPT_RATE_H19 } else { SERVICE_PROMPT_RATE };
+    let prompt_rate = if lineup.from_h19() { SERVICE_PROMPT_RATE_H19 } else { SERVICE_PROMPT_RATE };
     prompt_rate * (n_prompt as u64).div_ceil(100) + generation_daa(tier, generated, lineup)
 }
 
@@ -1081,9 +1081,9 @@ fn generation_daa(tier: u8, generated: u32, lineup: Lineup) -> u64 {
     let rates: &[u64] = match lineup {
         Lineup::H14 => &SERVICE_WINDOW_RATE_V3,
         Lineup::H18 => SERVICE_WINDOW_RATE_H18,
-        Lineup::H19 => SERVICE_WINDOW_RATE_H19,
+        Lineup::H19 | Lineup::Published(_) => SERVICE_WINDOW_RATE_H19,
     };
-    let rate = rates[(tier as usize).min(rates.len() - 1)];
+    let rate = lineup.published_model(tier).map_or(rates[(tier as usize).min(rates.len() - 1)], |m| m.window_rate);
     (rate * generated.min(max_tokens_cap(tier, lineup)) as u64).div_ceil(100)
 }
 
@@ -1102,13 +1102,15 @@ pub fn reward_draw_window_daa(tier: u8, prompt_len: u32, max_tokens: u32, lineup
 struct LineupGates {
     h18: Option<u64>,
     h19: Option<u64>,
+    /// Models published on chain.
+    models: Option<&'static crate::model_schedule::ModelSchedule>,
 }
 
 /// Lineup of a request accepted at `accepted_daa`.
 fn lineup_from(gates: LineupGates, accepted_daa: u64) -> Lineup {
     let active = |gate: Option<u64>| gate.is_some_and(|a| accepted_daa >= a);
     if active(gates.h19) {
-        Lineup::H19
+        Lineup::H19.published(gates.models, accepted_daa)
     } else if active(gates.h18) {
         Lineup::H18
     } else {
@@ -1506,7 +1508,7 @@ pub enum RequestAwait {
 impl PendingRequest {
     /// Most prompt tokens the windows of the request count.
     fn prompt_bound(&self, lineup: Lineup) -> u32 {
-        if lineup != Lineup::H19 {
+        if !lineup.from_h19() {
             return prompt_tokens_bound(self.tier, self.prompt_len, lineup);
         }
         let tokens = match self.prompt_tokens {
@@ -2107,7 +2109,7 @@ impl ServiceLedger {
             for ev in trace_responses.iter() {
                 let answer_len = if ev.tokens {
                     let accepted_daa = self.pending.get(&ev.request_hash).map_or(daa, |req| req.accepted_daa);
-                    let unsized_len = if self.lineup_at(accepted_daa) == Lineup::H19 { 0 } else { u32::MAX };
+                    let unsized_len = if self.lineup_at(accepted_daa).from_h19() { 0 } else { u32::MAX };
                     keryx_verifiable_inference::answer::text_len(ev.answer_len, ev.n_pos.saturating_sub(ev.n_prompt)).unwrap_or(unsized_len)
                 } else {
                     ev.answer_len
@@ -2576,7 +2578,7 @@ impl ServiceLedger {
     /// Key of the strike record of `identity` for a judgement on `tier` at `daa`: per tier from
     /// the H19 gate, the identity alone before.
     pub fn strike_id(&self, identity: &Hash, tier: u8, daa: u64) -> Hash {
-        if lineup_from(self.lineup_gates, daa) == Lineup::H19 {
+        if lineup_from(self.lineup_gates, daa).from_h19() {
             strike_key(identity, tier)
         } else {
             *identity
@@ -2930,7 +2932,7 @@ impl ServiceLedger {
     /// Penalty of the `count`-th consecutive miss of `miner` at `daa`.
     fn strike_penalty_of(&self, miner: &Hash, count: u32, established: bool, daa: u64) -> ServicePenalty {
         match strike_penalty_at(count, established, self.v2_at(daa)) {
-            ServicePenalty::BurnClaims(_) if lineup_from(self.lineup_gates, daa) == Lineup::H19 => {
+            ServicePenalty::BurnClaims(_) if lineup_from(self.lineup_gates, daa).from_h19() => {
                 ServicePenalty::BurnClaims(first_strike_claims_h19(self.vault.get(miner).map_or(0, |c| c.len())))
             }
             penalty => penalty,
@@ -3185,6 +3187,11 @@ impl ServiceLedger {
     /// Installs the H19 activation daa.
     pub fn set_h19_activation(&mut self, daa: u64) {
         self.lineup_gates.h19 = Some(daa);
+    }
+
+    /// Installs the models published on chain.
+    pub fn set_models(&mut self, models: Option<&'static crate::model_schedule::ModelSchedule>) {
+        self.lineup_gates.models = models;
     }
 
     /// Lineup of a request accepted at `accepted_daa`.
@@ -3612,6 +3619,8 @@ pub struct ServiceLedgerSnapshot {
     pub krx_rates: Option<crate::krx_rate::KrxRates>,
     /// Reward grids published up to the snapshot block, from Ignition.
     pub reward_grids: Option<crate::reward_grid::RewardGrids>,
+    /// Models published up to the snapshot block, committed by `reward_grids`.
+    pub models: Option<&'static crate::model_schedule::ModelSchedule>,
 }
 
 const SNAPSHOT_ENCODING_VERSION: u8 = 1;
@@ -4153,6 +4162,9 @@ impl ServiceLedgerSnapshot {
         }
         if let Some(grids) = &self.reward_grids {
             out.extend_from_slice(&grids.to_bytes());
+            let models = self.models.map_or(&[][..], |m| m.to_bytes());
+            out.extend_from_slice(&(models.len() as u32).to_le_bytes());
+            out.extend_from_slice(models);
         }
         out
     }
@@ -4731,7 +4743,17 @@ impl ServiceLedgerSnapshot {
         }
         if version >= SNAPSHOT_ENCODING_VERSION_GRIDS {
             let mut rest = &bytes[r.pos..];
-            snap.reward_grids = Some(crate::reward_grid::RewardGrids::read(&mut rest).ok_or("malformed reward grid section")?);
+            let grids = crate::reward_grid::RewardGrids::read(&mut rest).ok_or("malformed reward grid section")?;
+            let len = rest.split_off(..4).ok_or("malformed model section")?;
+            let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+            let models = rest.split_off(..len).ok_or("malformed model section")?;
+            if len > 0 {
+                snap.models = Some(crate::model_schedule::ModelSchedule::intern(models).ok_or("malformed model section")?);
+            }
+            if snap.models.map_or(keryx_hashes::ZERO_HASH, |m| m.hash()) != grids.models {
+                return Err("published models do not match the reward grids".into());
+            }
+            snap.reward_grids = Some(grids);
             r.pos = bytes.len() - rest.len();
         }
         if r.pos != bytes.len() {
@@ -5002,6 +5024,7 @@ impl ServiceLedger {
             tier_reserve: None,
             krx_rates: None,
             reward_grids: None,
+            models: None,
         }
     }
 
@@ -5031,11 +5054,25 @@ mod tests {
     fn snapshot_carries_the_reward_grids_only_when_set() {
         use super::{SNAPSHOT_ENCODING_VERSION_GRIDS, SNAPSHOT_ENCODING_VERSION_KRX_RATES, ServiceLedgerSnapshot};
         use crate::reward_grid::{HOLDER_GRID_INITIAL, Publication, RewardGridParams, RewardGrids, TIER_GRID_INITIAL};
-        let params = RewardGridParams { key: Default::default(), tier_notice: 10, holder_notice: 20 };
+        let params = RewardGridParams { key: Default::default(), tier_notice: 10, holder_notice: 20, model_notice: 0, model_lock: 0 };
         let priced = ServiceLedgerSnapshot { tier_reserve: Some(Default::default()), krx_rates: Some(Default::default()), ..super::ServiceLedger::default().snapshot() };
         assert_eq!(priced.to_bytes()[0], SNAPSHOT_ENCODING_VERSION_KRX_RATES);
         let mut grids = RewardGrids::default();
         let mut hashes = std::collections::HashSet::from([priced.hash()]);
+        let model = crate::model_schedule::h19_model(5).unwrap();
+        let models = crate::model_schedule::ModelSchedule::record(None, 5, &params, &model).unwrap();
+        let mut with_models = RewardGrids::default();
+        with_models.models = models.hash();
+        let committed = ServiceLedgerSnapshot {
+            reward_grids: Some(with_models),
+            models: Some(models),
+            ..priced.clone()
+        };
+        let back = ServiceLedgerSnapshot::from_bytes(&committed.to_bytes()).unwrap();
+        assert_eq!((back.models, back.hash()), (Some(models), committed.hash()));
+        for broken in [ServiceLedgerSnapshot { models: None, ..committed.clone() }, ServiceLedgerSnapshot { reward_grids: Some(Default::default()), ..committed }] {
+            assert!(ServiceLedgerSnapshot::from_bytes(&broken.to_bytes()).is_err());
+        }
         for step in 0..4u64 {
             for base in [priced.clone(), ServiceLedgerSnapshot { krx_rates: None, ..priced.clone() }] {
                 let snap = ServiceLedgerSnapshot { reward_grids: Some(grids), ..base };

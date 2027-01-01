@@ -168,6 +168,8 @@ pub enum DatabaseStorePrefixes {
     KrxRates = 206,
     /// Reward grids published up to each UTXO-valid chain block: block hash → grids.
     RewardGrids = 207,
+    /// Schedules of the models published on chain: schedule hash → schedule.
+    ModelSchedules = 208,
 
     // ---- Separator ----
     /// Reserved as a separator

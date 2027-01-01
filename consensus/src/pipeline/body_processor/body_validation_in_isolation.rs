@@ -9,7 +9,7 @@ use crate::model::stores::headers::HeaderStoreReader;
 use crate::model::stores::pom_proof::PomProofStoreReader;
 use crate::processes::{
     coinbase::coinbase_outputs_limit,
-    private_inference::{PrivateEraViolation, check_private_inference_era},
+    private_inference::{PrivateEraViolation, check_private_inference_era_in},
     verifiable_inference::{VerifiableEraViolation, check_verifiable_inference_era},
     transaction_validator::errors::TxRuleError,
 };
@@ -106,7 +106,7 @@ impl BlockBodyProcessor {
             false,
             true,
             false,
-            keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, block.header.daa_score),
+            self.lineup_at(block.header.daa_score),
         )
             .ok_or(RuleError::BadBlockTask(Fail::Manifest))?;
         let (Some(chain), Some(prefix)) = (rules.chain.as_ref(), rules.prefix.as_ref()) else {
@@ -115,6 +115,11 @@ impl BlockBodyProcessor {
         let seed = self.task_window_seed(header).ok_or(RuleError::BlockTaskMissing)?;
         verify_block_task(&rules.ctx, chain, prefix, &header.task_root.as_bytes(), &seed.as_bytes(), &header.hash.as_bytes(), &opening)
             .map_err(RuleError::BadBlockTask)
+    }
+
+    /// Tier lineup of a block at `daa_score`.
+    fn lineup_at(&self, daa_score: u64) -> keryx_consensus_core::config::params::Lineup {
+        keryx_consensus_core::config::params::Lineup::with_models(self.h18_activation, self.h19_activation, self.live_models.get(), daa_score)
     }
 
     fn check_has_transactions(block: &Block) -> BlockProcessResult<()> {
@@ -206,7 +211,7 @@ impl BlockBodyProcessor {
             if tx.is_reward_grid() && !self.ignition_activation.is_active(block.header.daa_score) {
                 return Err(RuleError::RewardGridBeforeActivation(tx.id()));
             }
-            if let Err(v) = check_private_inference_era(tx, block.header.daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation) {
+            if let Err(v) = check_private_inference_era_in(tx, block.header.daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation, self.lineup_at(block.header.daa_score)) {
                 return Err(match v {
                     PrivateEraViolation::RequestTooLongBeforeActivation(len) | PrivateEraViolation::RequestTooLongBeforeH19(len) => RuleError::AiRequestTooLongBeforeActivation(tx.id(), len),
                     PrivateEraViolation::ResponseBodyBeforeActivation(_) => RuleError::AiResponseBodyBeforeActivation(tx.id()),
@@ -402,7 +407,7 @@ impl BlockBodyProcessor {
         let pom_v3 = self.pom_v3_activation.is_active(header.daa_score);
         let pom_v4 = self.pom_v4_activation.is_active(header.daa_score);
         let tiers = pom_tiers(
-            keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score),
+            self.lineup_at(header.daa_score),
             self.private_inference_activation.is_active(header.daa_score),
             pom_v3,
             self.h5_activation.is_active(header.daa_score),
@@ -452,7 +457,7 @@ impl BlockBodyProcessor {
             let n_pad = keryx_consensus_core::config::params::pom_v5_pad_tiles(
                 proof.tier,
                 self.pad_margin_activation.is_active(header.daa_score),
-                keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score),
+                self.lineup_at(header.daa_score),
             );
             let pad_seed = v5_pad_seed(proof.tier, &tier.model_id, &tier.root);
             return verify_pom_proof_v5_container(seed, proof, tier.chunks, &tier.root, &pad_seed, n_pad, &target, final_hash)

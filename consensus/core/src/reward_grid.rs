@@ -38,6 +38,9 @@ pub struct RewardGridParams {
     pub key: keryx_hashes::Hash,
     pub tier_notice: u64,
     pub holder_notice: u64,
+    /// Notice of a published model, and its last part during which the model is no longer replaced.
+    pub model_notice: u64,
+    pub model_lock: u64,
 }
 
 /// Tier rewards, in bps by tier.
@@ -211,6 +214,8 @@ impl<G: Grid> Track<G> {
 pub struct RewardGrids {
     tiers: Track<TierGrid>,
     holder: Track<HolderGrid>,
+    /// Hash of the [`crate::model_schedule::ModelSchedule`]; zero = no published model.
+    pub models: keryx_hashes::Hash,
 }
 
 impl keryx_utils::mem_size::MemSizeEstimator for RewardGrids {
@@ -253,12 +258,17 @@ impl RewardGrids {
         let mut out = Vec::new();
         self.tiers.write(&mut out);
         self.holder.write(&mut out);
+        out.extend_from_slice(&self.models.as_bytes());
         out
     }
 
     /// Parses [`Self::to_bytes`] output from the front of `bytes`, which moves past it.
     pub fn read(bytes: &mut &[u8]) -> Option<Self> {
-        Some(Self { tiers: Track::read(bytes)?, holder: Track::read(bytes)? })
+        Some(Self {
+            tiers: Track::read(bytes)?,
+            holder: Track::read(bytes)?,
+            models: keryx_hashes::Hash::from_bytes(bytes.split_off(..32)?.try_into().unwrap()),
+        })
     }
 }
 
@@ -267,7 +277,7 @@ mod tests {
     use super::*;
     use crate::config::params::ratio_reward_bps_h19;
 
-    const PARAMS: RewardGridParams = RewardGridParams { key: keryx_hashes::ZERO_HASH, tier_notice: 100, holder_notice: 1_000 };
+    const PARAMS: RewardGridParams = RewardGridParams { key: keryx_hashes::ZERO_HASH, tier_notice: 100, holder_notice: 1_000, model_notice: 0, model_lock: 0 };
 
     fn tiers(t5: u64) -> TierGrid {
         let mut grid = TIER_GRID_INITIAL;
@@ -361,7 +371,8 @@ mod tests {
     #[test]
     fn the_state_encodes_canonically() {
         let mut state = RewardGrids::default();
-        assert_eq!(state.to_bytes(), [0, 0]);
+        assert_eq!(state.to_bytes(), [0; 34]);
+        state.models = keryx_hashes::Hash::from_bytes([7; 32]);
         let mut daa = 0;
         for step in 0..40u64 {
             daa += 37 * (step % 5);

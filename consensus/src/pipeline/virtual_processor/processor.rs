@@ -95,7 +95,8 @@ use once_cell::unsync::Lazy;
 
 use super::bounds::SeqCommitBounds;
 use super::utxo_validation::{check_ai_request_tx_payload_rules, is_paid_by_key};
-use crate::processes::private_inference::{PrivateEraViolation, check_private_inference_era};
+use keryx_consensus_core::model_schedule::{ModelSchedule, PublishedModel};
+use crate::processes::private_inference::{PrivateEraViolation, check_private_inference_era_in};
 use crate::processes::verifiable_inference::check_verifiable_inference_era;
 use super::errors::{PruningImportError, PruningImportResult};
 use crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender};
@@ -154,6 +155,8 @@ pub struct VirtualStateProcessor {
     pub(super) tier_reserve_store: Arc<DbTierReserveStore>,
     pub(super) krx_rates_store: Arc<DbKrxRatesStore>,
     pub(super) reward_grids_store: Arc<DbRewardGridsStore>,
+    pub(super) model_schedules_store: Arc<crate::model::stores::model_schedules::DbModelSchedulesStore>,
+    pub(super) live_models: Arc<keryx_consensus_core::model_schedule::LiveModels>,
     /// RAM-only service-bond ledger (H6), folded along the committed selected chain.
     pub(super) service_ledger: parking_lot::Mutex<super::service_bond::ServiceLedgerSync>,
     /// Burned escrow outpoints (finality-deep misses), persisted counterpart in `service_burn_store`.
@@ -476,6 +479,8 @@ impl VirtualStateProcessor {
             tier_reserve_store: storage.tier_reserve_store.clone(),
             krx_rates_store: storage.krx_rates_store.clone(),
             reward_grids_store: storage.reward_grids_store.clone(),
+            model_schedules_store: storage.model_schedules_store.clone(),
+            live_models: storage.live_models.clone(),
             service_ledger: Default::default(),
             service_burned: Default::default(),
             service_burn_store: storage.service_burn_store.clone(),
@@ -738,6 +743,7 @@ impl VirtualStateProcessor {
             )
             .expect("all possible rule errors are unexpected here");
 
+        self.load_models_at(new_sink);
         self.advance_service_ledger(&chain_path, pruning_point);
 
         let compact_sink_ghostdag_data = if let Some(sink_ghostdag_data) = Lazy::get(&sink_ghostdag_data) {
@@ -982,6 +988,7 @@ impl VirtualStateProcessor {
         }
         if let Some(grids) = reward_grids_after {
             self.reward_grids_store.insert_batch(&mut batch, current, grids).unwrap();
+            self.follow_models(grids.models);
         }
         self.utxo_diffs_store.insert_batch(&mut batch, current, Arc::new(mergeset_diff)).unwrap();
         self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap();
@@ -2083,7 +2090,7 @@ impl VirtualStateProcessor {
         } else if mutable_tx.tx.is_ai_request()
             && let Some(req) = keryx_inference::AiRequestPayload::deserialize(&mutable_tx.tx.payload)
         {
-            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score);
+            let lineup = self.lineup_at(virtual_daa_score);
             let cap = keryx_consensus_core::collateral::model_max_tokens_cap(&req.model_id, lineup);
             if req.max_tokens > cap {
                 return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} exceeds the cap {}", req.max_tokens, cap)));
@@ -2094,7 +2101,7 @@ impl VirtualStateProcessor {
             && req.max_tokens != 0
             && keryx_consensus_core::config::params::is_decision_model(
                 &req.model_id,
-                keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score),
+                self.lineup_at(virtual_daa_score),
             )
         {
             return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} on a decision model", req.max_tokens)));
@@ -2103,7 +2110,7 @@ impl VirtualStateProcessor {
             return Err(TxRuleError::AiRequestPayloadRule("reward grid before the Ignition activation".to_string()));
         }
         // Private inference: the block rule, evaluated at the virtual score.
-        check_private_inference_era(&mutable_tx.tx, virtual_daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation).map_err(|v| match v {
+        check_private_inference_era_in(&mutable_tx.tx, virtual_daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation, self.lineup_at(virtual_daa_score)).map_err(|v| match v {
             PrivateEraViolation::RequestTooLongBeforeActivation(len) => {
                 TxRuleError::AiPayloadTooLong(len, keryx_inference::MAX_AI_REQUEST_PAYLOAD_LEN)
             }
@@ -2132,7 +2139,12 @@ impl VirtualStateProcessor {
         }
         if mutable_tx.tx.is_reward_grid() {
             let entries: Vec<_> = mutable_tx.entries.iter().flatten().cloned().collect();
-            if keryx_consensus_core::reward_grid::Publication::decode(&mutable_tx.tx.payload).is_none() || !is_paid_by_key(&entries, &self.reward_grid.key) {
+            let payload = &mutable_tx.tx.payload;
+            let effective = || match PublishedModel::decode(payload) {
+                Some(model) => ModelSchedule::record(self.live_models.get(), virtual_daa_score, &self.reward_grid, &model).is_some(),
+                None => keryx_consensus_core::reward_grid::Publication::decode(payload).is_some(),
+            };
+            if !is_paid_by_key(&entries, &self.reward_grid.key) || !effective() {
                 return Err(TxRuleError::AiRequestPayloadRule("reward grid without effect".to_string()));
             }
         }
@@ -2239,7 +2251,7 @@ impl VirtualStateProcessor {
             virtual_state.past_median_time,
         )?;
         // The block era rules move with the score, past the admission of the transaction.
-        check_private_inference_era(tx, virtual_state.daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation)
+        check_private_inference_era_in(tx, virtual_state.daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation, self.lineup_at(virtual_state.daa_score))
             .map_err(|v| TxRuleError::AiRequestPayloadRule(v.to_string()))?;
         check_verifiable_inference_era(
             tx,
@@ -2558,6 +2570,7 @@ impl VirtualStateProcessor {
     /// Make sure pruning point-related stores are initialized
     pub fn init(self: &Arc<Self>) {
         self.check_tier_reserve_at_sink();
+        self.load_models_at_sink();
         self.load_service_burned();
         // Restores the pending event queue before the first resolution.
         if let Some(pruning_point) = self.pruning_point_store.read().pruning_point().optional().unwrap() {
@@ -2577,6 +2590,39 @@ impl VirtualStateProcessor {
             drop(pruning_point_write);
             drop(pruning_meta_write);
         }
+    }
+
+    pub(super) fn load_models_at_sink(&self) {
+        let Some(state) = self.virtual_stores.read().state.get().optional().unwrap() else { return };
+        if self.load_models_at(state.ghostdag_data.selected_parent) {
+            keryx_consensus_core::pom::set_published_models(self.live_models.get());
+        }
+    }
+
+    /// Serves the schedule of chain block `hash`; false before Ignition.
+    fn load_models_at(&self, hash: Hash) -> bool {
+        let grids = self.reward_grids_store.get(hash).optional().unwrap();
+        if let Some(grids) = grids {
+            self.follow_models(grids.models);
+        }
+        grids.is_some()
+    }
+
+    /// Serves the schedule of `hash` from now on.
+    pub(super) fn follow_models(&self, hash: Hash) {
+        if self.live_models.get().map_or(ZERO_HASH, |m| m.hash()) != hash {
+            self.live_models.set(self.model_schedule(hash));
+        }
+    }
+
+    /// The published models `hash` commits to.
+    pub(super) fn model_schedule(&self, hash: Hash) -> Option<&'static ModelSchedule> {
+        self.model_schedules_store.get(hash).unwrap_or_else(|e| panic!("model schedule {hash} is missing ({e}): resync this node from scratch"))
+    }
+
+    /// Tier lineup of a block or request at `daa_score`.
+    pub(super) fn lineup_at(&self, daa_score: u64) -> keryx_consensus_core::config::params::Lineup {
+        keryx_consensus_core::config::params::Lineup::with_models(self.h18_activation, self.h19_activation, self.live_models.get(), daa_score)
     }
 
     /// Refuses to start when the sink is past the H18 gate without a tier reserve: chain blocks

@@ -1277,6 +1277,7 @@ mod mockery {
                 next_holder_daa: mock(),
                 next_holder_days: vec![mock(), mock()],
                 next_holder_bps: vec![mock(), mock()],
+                models: vec![RpcPublishedModel { tier: mock(), from_daa: mock(), name: "model".to_string(), model_id: mock(), payload: "0102".to_string() }],
             }
         }
     }

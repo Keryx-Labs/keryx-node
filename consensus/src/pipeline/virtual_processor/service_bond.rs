@@ -242,7 +242,9 @@ impl VirtualStateProcessor {
     pub(super) fn service_producers_of_chain_block(&self, hash: Hash) -> Vec<(Hash, u8, Hash)> {
         let ghostdag_data = self.ghostdag_store.get_data(hash).unwrap();
         let non_daa = self.daa_excluded_store.get_mergeset_non_daa(hash).unwrap();
-        let h19 = self.h19_activation.is_active(self.headers_store.get_daa_score(hash).unwrap());
+        let daa = self.headers_store.get_daa_score(hash).unwrap();
+        let h19 = self.h19_activation.is_active(daa);
+        let lineup = self.lineup_at(daa);
         ghostdag_data
             .mergeset_blues
             .iter()
@@ -251,6 +253,9 @@ impl VirtualStateProcessor {
                 let header = self.headers_store.get_header(*b).unwrap();
                 let tier = header.pom_tier;
                 if h19 && !self.h19_activation.is_active(header.daa_score) && lineup_tier_replaced(tier, Lineup::H18, Lineup::H19) {
+                    return None;
+                }
+                if matches!(lineup, Lineup::Published(_)) && lineup_tier_replaced(tier, self.lineup_at(header.daa_score), lineup) {
                     return None;
                 }
                 let txs = self.block_transactions_store.get(*b).unwrap();
@@ -310,6 +315,9 @@ impl VirtualStateProcessor {
         }
         if self.h19_activation.is_active(seed_header.daa_score) && lineup_tier_replaced(target_tier, Lineup::H18, Lineup::H19) {
             daa_bound = daa_bound.max(self.h19_activation.daa_score().saturating_sub(1));
+        }
+        if let Some(from) = self.live_models.get().and_then(|m| m.served_from(target_tier, seed_header.daa_score)) {
+            daa_bound = daa_bound.max(from.saturating_sub(1));
         }
         // A window crossing below retained history only happens while re-validating blocks near
         // the local pruning point (fresh IBD / restart catch-up). Past the ledger gate the part
@@ -372,7 +380,7 @@ impl VirtualStateProcessor {
     /// `private` set, a request sealed to named responders also yields its recipient set.
     #[allow(clippy::type_complexity)]
     fn service_events_of_chain_block(&self, hash: Hash, txid_identity: bool, private: bool, lineup: Lineup) -> ServiceEvents {
-        let h19 = lineup == Lineup::H19;
+        let h19 = lineup.from_h19();
         let mut requests = Vec::new();
         let mut request_rewards = Vec::new();
         let mut request_recipients = Vec::new();
@@ -614,7 +622,7 @@ impl VirtualStateProcessor {
             self.trace_audit_activation.is_active(at),
             self.trace_chain_activation.is_active(at),
             self.attention_activation.is_active(at),
-            Lineup::at(self.h18_activation, self.h19_activation, at),
+            self.lineup_at(at),
         );
         keryx_consensus_core::collateral::required_pieces(rules.as_ref())
     }
@@ -779,7 +787,7 @@ impl VirtualStateProcessor {
         };
         for (tier, model) in service_tiers(
             self.private_inference_activation.is_active(virtual_daa_score),
-            Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score),
+            self.lineup_at(virtual_daa_score),
         )
         .iter()
         .enumerate()
@@ -808,7 +816,7 @@ impl VirtualStateProcessor {
             return None;
         }
         let tier =
-            service_tiers(true, Lineup::at(self.h18_activation, self.h19_activation, virtual_daa_score)).iter().position(|t| t.model_id == *model_id)? as u8;
+            service_tiers(true, self.lineup_at(virtual_daa_score)).iter().position(|t| t.model_id == *model_id)? as u8;
         let (own_pp, sc) = self.retained_pruning_point_and_chain();
         let sink = sc.get_tip().ok()?.1;
         let cohort: Vec<Hash> = self
@@ -885,6 +893,7 @@ impl VirtualStateProcessor {
         ledger.set_reward_routing_activation(self.reward_routing_activation.daa_score());
         ledger.set_h18_activation(self.h18_activation.daa_score());
         ledger.set_h19_activation(self.h19_activation.daa_score());
+        ledger.set_models(self.live_models.get());
         ledger.set_burnable_window(self.service_burnable_window_daa);
         ledger.set_strike_interval(self.service_strike_interval_daa);
         let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, key_requests, key_releases, responses } = self
@@ -892,7 +901,7 @@ impl VirtualStateProcessor {
                 hash,
                 self.reward_routing_activation.is_active(daa),
                 self.private_inference_activation.is_active(daa),
-                Lineup::at(self.h18_activation, self.h19_activation, daa),
+                self.lineup_at(daa),
             );
         let producers =
             if self.reward_routing_activation.is_active(daa) { self.service_producer_spks_of_chain_block(hash) } else { Vec::new() };
@@ -943,7 +952,7 @@ impl VirtualStateProcessor {
             let attn_at = |at: u64| self.attention_activation.is_active(at);
             let tier = |t: u8, at: u64| {
                 if h14 {
-                    let lineup = Lineup::at(self.h18_activation, self.h19_activation, at);
+                    let lineup = self.lineup_at(at);
                     trace_rules(t, prefix_at(at), audit_at(at), chain_at(at), attn_at(at), lineup)
                         .map(|rules| rules.with_h19(self.h19_activation.is_active(at)).with_ignition(t, lineup, self.ignition_activation.is_active(at)))
                 } else {
@@ -1204,6 +1213,7 @@ impl VirtualStateProcessor {
                 snapshot.tier_reserve = self.tier_reserve_at_sample(hash);
                 snapshot.krx_rates = self.krx_rates_at_sample(hash);
                 snapshot.reward_grids = self.reward_grids_at_sample(hash);
+                snapshot.models = snapshot.reward_grids.and_then(|g| self.model_schedule(g.models));
                 let bytes = snapshot.to_bytes();
                 let snapshot_hash = ServiceLedgerSnapshot::hash_of_bytes(&bytes);
                 self.service_ledger_hashes.write().insert(hash, snapshot_hash);
@@ -1326,6 +1336,7 @@ impl VirtualStateProcessor {
                 snapshot.tier_reserve = self.tier_reserve_at_sample(*h);
                 snapshot.krx_rates = self.krx_rates_at_sample(*h);
                 snapshot.reward_grids = self.reward_grids_at_sample(*h);
+                snapshot.models = snapshot.reward_grids.and_then(|g| self.model_schedule(g.models));
                 let bytes = snapshot.to_bytes();
                 self.service_ledger_hashes.write().insert(*h, ServiceLedgerSnapshot::hash_of_bytes(&bytes));
                 self.service_ledger_snapshot_store.set(*h, bytes).unwrap();
@@ -1730,7 +1741,11 @@ impl VirtualStateProcessor {
             self.krx_rates_store.set(sample, rates).unwrap();
         }
         if let Some(grids) = snapshot.reward_grids {
+            if let Some(models) = snapshot.models {
+                self.model_schedules_store.set(models).unwrap();
+            }
             self.reward_grids_store.set(sample, grids).unwrap();
+            self.follow_models(grids.models);
         }
         self.service_ledger_hashes.write().insert(sample, ServiceLedgerSnapshot::hash_of_bytes(&bytes));
         self.service_ledger_snapshot_store.set(sample, bytes).unwrap();

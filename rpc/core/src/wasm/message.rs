@@ -445,6 +445,7 @@ declare! {
         nextHolderDaa: bigint;
         nextHolderDays: bigint[];
         nextHolderBps: bigint[];
+        models: { tier: number; fromDaa: bigint; name: string; modelId: HexString; payload: HexString }[];
     }
     "#,
 }
