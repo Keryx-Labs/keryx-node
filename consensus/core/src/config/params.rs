@@ -216,7 +216,10 @@ pub const TESTNET_H18_ACTIVATION_DAA: u64 = 1;
 pub const H19_ACTIVATION_DAA: u64 = 189_350_000;
 
 /// Testnet H19 gate. Node and miner.
-pub const TESTNET_H19_ACTIVATION_DAA: u64 = 3_000;
+pub const TESTNET_H19_ACTIVATION_DAA: u64 = 1;
+
+/// Testnet Ignition gate.
+pub const TESTNET_IGNITION_ACTIVATION_DAA: u64 = 3_000;
 
 /// Number of tiers of the H18 lineup.
 pub const H18_TIER_COUNT: usize = 8;
@@ -3258,6 +3261,15 @@ pub const REWARD_GRID: crate::reward_grid::RewardGridParams = crate::reward_grid
     model_lock: 864_000,
 };
 
+/// Testnet notices, in the proportion of its finality depth.
+pub const TESTNET_REWARD_GRID: crate::reward_grid::RewardGridParams = crate::reward_grid::RewardGridParams {
+    tier_notice: 24_000,
+    holder_notice: 24_000,
+    model_notice: 24_000,
+    model_lock: 12_000,
+    ..REWARD_GRID
+};
+
 /// Consensus parameters. Contains settings and configurations which are consensus-sensitive.
 /// Changing one of these on a network node would exclude and prevent it from reaching consensus
 /// with the other unmodified nodes.
@@ -4319,8 +4331,8 @@ pub const TESTNET_PARAMS: Params = Params {
     inference_reward_minimums: INFERENCE_REWARD_MINIMUMS,
 
     // Testnet mirrors the current mainnet state from genesis: every fork shipped on mainnet
-    // (up to H14) is active from the first blocks, so the only transition exercised on this
-    // testnet is the H15 crossing at `TESTNET_H15_ACTIVATION_DAA`.
+    // is active from the first blocks, so the only transition exercised on this testnet is
+    // Ignition at `TESTNET_IGNITION_ACTIVATION_DAA`.
     opoi_v2_activation: ForkActivation::new(0),
     inference_reward_minimums_v2: INFERENCE_REWARD_MINIMUMS_V2,
 
@@ -4411,12 +4423,12 @@ pub const TESTNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::new(TESTNET_H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(TESTNET_H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(TESTNET_H19_ACTIVATION_DAA),
-    ignition_activation: ForkActivation::never(),
-    trace_slot_activation: ForkActivation::never(),
-    key_release_activation: ForkActivation::never(),
+    ignition_activation: ForkActivation::new(TESTNET_IGNITION_ACTIVATION_DAA),
+    trace_slot_activation: ForkActivation::new(TESTNET_IGNITION_ACTIVATION_DAA),
+    key_release_activation: ForkActivation::new(TESTNET_IGNITION_ACTIVATION_DAA),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
-    reward_grid: REWARD_GRID,
+    reward_grid: TESTNET_REWARD_GRID,
     service_burnable_window_daa: 6_000,
     service_strike_interval_daa: 3_000,
     service_suspension_daa: 6_000,
@@ -5258,7 +5270,7 @@ mod pad_table_tests {
     fn h19_and_toccata_share_one_score() {
         for p in [&MAINNET_PARAMS, &TESTNET_PARAMS] {
             assert_eq!(p.h19_activation, p.toccata_activation);
-            assert!(p.h19_activation == ForkActivation::never() || p.h19_activation.daa_score() > p.h18_activation.daa_score());
+            assert!(p.h19_activation == ForkActivation::never() || p.h19_activation.daa_score() >= p.h18_activation.daa_score());
         }
     }
 
