@@ -1398,7 +1398,7 @@ async fn a_block_merged_across_the_h19_gate_keeps_its_old_tier() {
     for (merging, blue, bps) in [(3u64, 2u64, TIER_REWARD_BPS_H18[0]), (4, 3, TIER_REWARD_BPS_H19[0])] {
         let ghostdag = vp.ghostdag_store.get_data(merging.into()).unwrap();
         let non_daa = vp.daa_excluded_store.get_mergeset_non_daa(merging.into()).unwrap();
-        let map = vp.tier_bps_by_block(&ghostdag, &non_daa, merging - 1);
+        let map = vp.tier_bps_by_block(&ghostdag, &non_daa, merging - 1, None);
         assert_eq!(map.get(&Hash::from(blue)), Some(&bps), "block {blue} merged by {merging}");
     }
 
@@ -1479,6 +1479,197 @@ async fn the_ignition_gate_switches_the_reserve_rule() {
         }
         tc.shutdown(handles);
     }
+}
+
+/// Grids published by their address change the rewards at the end of their notice, block for block the
+/// same on a verifying and on a trusting node, and only on the chain that accepted them.
+#[tokio::test]
+async fn published_grids_change_the_rewards_after_their_notice() {
+    use crate::model::stores::headers::HeaderStoreReader;
+    use crate::model::stores::reward_grids::RewardGridsStoreReader;
+    use crate::model::stores::tier_reserve::TierReserveStoreReader;
+    use keryx_addresses::{Address, Prefix, Version};
+    use keryx_consensus_core::api::args::TransactionValidationArgs;
+    use keryx_consensus_core::errors::block::RuleError;
+    use keryx_consensus_core::merkle::calc_hash_merkle_root;
+    use keryx_consensus_core::reward_grid::{HOLDER_GRID_INITIAL, Publication, RewardGridParams, RewardGrids, TIER_GRID_INITIAL};
+    use keryx_consensus_core::subnets::SUBNETWORK_ID_REWARD_GRID;
+    use keryx_consensus_core::tx::{MutableTransaction, TransactionInput, TransactionOutpoint, TransactionOutput};
+
+    const GATE: u64 = 8;
+    const TIER_NOTICE: u64 = 4;
+    const HOLDER_NOTICE: u64 = 7;
+    let pair = |secret: u8| secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &[secret; 32]).unwrap();
+    let spk = |secret: u8| keryx_txscript::pay_to_address_script(&Address::new(Prefix::Mainnet, Version::PubKey, &pair(secret).x_only_public_key().0.serialize()));
+    let (mut tiers, mut holder) = (TIER_GRID_INITIAL, HOLDER_GRID_INITIAL);
+    tiers.0[0] = 5_000;
+    // A floor below the previous one: the reserve takes more than the old rule allows.
+    holder.bps[0] = 200;
+
+    for verifying in [false, true] {
+        let mut params = h19_params_at(0);
+        params.pom_activation = ForkActivation::always();
+        params.ratio_reward_activation = ForkActivation::always();
+        params.ignition_activation = ForkActivation::new(GATE);
+        params.reward_grid = RewardGridParams {
+            key: Hash::from_bytes(pair(1).x_only_public_key().0.serialize()),
+            tier_notice: TIER_NOTICE,
+            holder_notice: HOLDER_NOTICE,
+        };
+        if verifying {
+            params.ratio_verification_activation = ForkActivation::always();
+            params.exact_verification_activation = ForkActivation::always();
+        }
+        let config = ConfigBuilder::new(params).skip_proof_of_work().build();
+        let tc = TestConsensus::new(&config);
+        let handles = tc.init();
+        let vp = tc.virtual_processor().clone();
+        assert_eq!(vp.trust_coinbase_at(GATE), !verifying);
+
+        let build = |hash: u64, parent: Hash, secret: u8, txs: Vec<Transaction>| {
+            tc.build_utxo_valid_block_with_parents(hash.into(), vec![parent], MinerData::new(spk(secret), keryx_inference::gen_opoi_extra_data(0)), txs)
+        };
+        let mine = async |hash: u64, parent: Hash, secret: u8, txs: Vec<Transaction>| {
+            let block = build(hash, parent, secret, txs);
+            assert_eq!(tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap(), BlockStatus::StatusUTXOValid, "block {hash}");
+            Hash::from(hash)
+        };
+        let publish = |utxos: &[(TransactionOutpoint, keryx_consensus_core::tx::UtxoEntry)], nth: usize, secret: u8, payload: Vec<u8>| {
+            let (outpoint, entry) = utxos.iter().filter(|(_, e)| e.script_public_key == spk(secret)).nth(nth).expect("mined coins");
+            let outputs = vec![TransactionOutput::new(entry.amount - 1_000_000, spk(secret))];
+            let tx = Transaction::new(TX_VERSION, vec![TransactionInput::new(*outpoint, vec![], 0, 1)], outputs, 0, SUBNETWORK_ID_REWARD_GRID, 0, payload);
+            let mtx = MutableTransaction::with_entries(tx, vec![entry.clone()]);
+            mtx.tx.set_storage_mass(tc.calculate_transaction_contextual_masses(&MutableTransaction::with_entries(std::sync::Arc::new(mtx.tx.clone()), vec![entry.clone()])).unwrap().storage_mass);
+            keryx_consensus_core::sign::sign(mtx, pair(secret)).tx
+        };
+        let admitted = |tx: &Transaction| tc.validate_mempool_transaction(&mut MutableTransaction::from_tx(tx.clone()), &TransactionValidationArgs::new(None));
+        let (new_tiers, new_holder) = (Publication::Tiers(tiers).encode().unwrap(), Publication::Holder(holder).encode().unwrap());
+
+        let mut tip = config.genesis.hash;
+        for n in 1..=6u64 {
+            tip = mine(n, tip, 1 + (n % 2) as u8, vec![]).await;
+        }
+        // Before the gate, neither the mempool nor a block takes one.
+        let early = publish(&tc.get_virtual_utxos(None, 1_000, false), 0, 1, new_tiers.clone());
+        assert!(admitted(&early).unwrap_err().to_string().contains("before the Ignition activation"));
+        let refused = build(90, tip, 1, vec![early]);
+        assert!(matches!(tc.validate_and_insert_block(refused.to_immutable()).virtual_state_task.await, Err(RuleError::RewardGridBeforeActivation(_))));
+        for n in 7..=10u64 {
+            tip = mine(n, tip, 1 + (n % 2) as u8, vec![]).await;
+        }
+        assert!(vp.headers_store.get_daa_score(tip).unwrap() >= GATE);
+
+        let utxos = tc.get_virtual_utxos(None, 1_000, false);
+        let theirs = publish(&utxos, 0, 2, new_tiers.clone());
+        assert!(admitted(&theirs).unwrap_err().to_string().contains("without effect"));
+        let mut malformed = new_tiers.clone();
+        malformed[2..6].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(admitted(&publish(&utxos, 0, 1, malformed)).unwrap_err().to_string().contains("without effect"));
+        let ours = [publish(&utxos, 0, 1, new_tiers), publish(&utxos, 1, 1, new_holder)];
+        ours.iter().for_each(|tx| admitted(tx).expect("the address publishes"));
+
+        // A block carrying them all is valid; those of the address count once a chain block accepts them.
+        let fork = tip;
+        let carrier = mine(20, fork, 1, [vec![theirs], ours.to_vec()].concat()).await;
+        assert_eq!(vp.reward_grids_store.get(carrier).unwrap(), RewardGrids::default());
+        let accepting = mine(21, carrier, 1, vec![]).await;
+        let accepted = vp.headers_store.get_daa_score(accepting).unwrap();
+        let state = vp.reward_grids_store.get(accepting).unwrap();
+        assert_eq!(state.next_tiers(accepted), Some((accepted + TIER_NOTICE, tiers)));
+        assert_eq!(state.next_holder(accepted), Some((accepted + HOLDER_NOTICE, holder)));
+
+        let mut tip = accepting;
+        let mut reserve = vp.tier_reserve_store.get(accepting).unwrap().reserve;
+        for n in 22..=34u64 {
+            let block = build(n, tip, 1, vec![]);
+            let daa = block.header.daa_score;
+            let tier_bps = if daa >= accepted + TIER_NOTICE { 5_000 } else { TIER_GRID_INITIAL.0[0] };
+            let holder_bps = if daa >= accepted + HOLDER_NOTICE { 200 } else { HOLDER_GRID_INITIAL.bps[0] };
+            let paid = vp.coinbase_manager.base_miner_cut(daa - 1) * tier_bps / 10_000 * holder_bps / 10_000;
+            assert_eq!(block.transactions[0].outputs.iter().filter(|o| o.script_public_key == spk(1)).map(|o| o.value).sum::<u64>(), paid, "daa {daa}");
+
+            // The verifying node refuses a coinbase that pays one sompi more than the grid.
+            let mut forged = block.clone();
+            forged.transactions[0].outputs.iter_mut().find(|o| o.script_public_key == spk(1)).unwrap().value += 1;
+            forged.transactions[0].finalize();
+            forged.header.hash_merkle_root = calc_hash_merkle_root(forged.transactions.iter());
+            forged.header.hash = (1_000 + n).into();
+            if verifying {
+                let status = tc.validate_and_insert_block(forged.to_immutable()).virtual_state_task.await.unwrap();
+                assert_eq!(status, BlockStatus::StatusDisqualifiedFromChain, "daa {daa}");
+            }
+            assert_eq!(tc.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap(), BlockStatus::StatusUTXOValid, "daa {daa}, verifying {verifying}");
+            let after = vp.tier_reserve_store.get(n.into()).unwrap().reserve;
+            assert_eq!(after - reserve, vp.coinbase_manager.base_miner_cut(daa - 1) - paid, "daa {daa}, verifying {verifying}");
+            reserve = after;
+            tip = n.into();
+        }
+        assert_eq!(vp.reward_grids_store.get(tip).unwrap(), state);
+
+        // A heavier branch that never saw them keeps the initial grids.
+        let mut side = fork;
+        for n in 200..=220u64 {
+            tc.validate_and_insert_block(build(n, side, 2, vec![]).to_immutable()).virtual_state_task.await.unwrap();
+            side = n.into();
+        }
+        assert_eq!(tc.get_sink(), side, "verifying {verifying}");
+        assert_eq!(tc.block_status(side), BlockStatus::StatusUTXOValid);
+        assert_eq!(vp.reward_grids_store.get(side).unwrap(), RewardGrids::default());
+        tc.shutdown(handles);
+    }
+}
+
+/// The snapshot of a pruning sample brings the reward grids to a node that never saw the
+/// publications, and a snapshot without them is refused.
+#[tokio::test]
+async fn the_reward_grids_come_with_the_snapshot() {
+    use crate::model::stores::reward_grids::RewardGridsStoreReader;
+    use keryx_consensus_core::collateral::ServiceLedgerSnapshot;
+    use keryx_consensus_core::reward_grid::{HOLDER_GRID_INITIAL, Publication, RewardGridParams, RewardGrids, TIER_GRID_INITIAL};
+    use keryx_database::prelude::ConnBuilder;
+
+    let mut params = h19_params_at(1_000);
+    params.ignition_activation = ForkActivation::always();
+    params.blockrate.finality_depth = 10;
+    let config = ConfigBuilder::new(params).skip_proof_of_work().build();
+    let (db_lifetime, db) = keryx_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+    let (dummy_sender, _receiver) = async_channel::unbounded();
+    let tc = TestConsensus::with_db(db.clone(), &config, dummy_sender);
+    std::mem::forget(db_lifetime);
+    let handles = tc.init();
+    let vp = tc.virtual_processor().clone();
+    let block = |n: u64| Hash::from(9_000_000 + n);
+    let notices = RewardGridParams { key: Default::default(), tier_notice: 1, holder_notice: 1_000_000 };
+    let mut published = RewardGrids::default();
+    let mut tiers = TIER_GRID_INITIAL;
+    tiers.0[5] = 17_500;
+    published.record(900, &notices, Publication::Tiers(tiers));
+    published.record(900, &notices, Publication::Holder(HOLDER_GRID_INITIAL));
+    let mut parent = config.genesis.hash;
+    for n in 1..=45u64 {
+        assert_eq!(tc.add_utxo_valid_block_with_parents(block(n), vec![parent], vec![]).await.unwrap(), BlockStatus::StatusUTXOValid);
+        if n == 2 {
+            vp.reward_grids_store.set(block(n), published).unwrap();
+        }
+        parent = block(n);
+    }
+    let samples: Vec<Hash> = (3..=45u64).map(block).filter(|h| vp.is_pruning_sample_block(*h)).collect();
+    assert!(samples.len() >= 3);
+    for sample in samples {
+        let bytes = vp.service_ledger_snapshot_store.get(sample).unwrap().expect("a sample carries its snapshot");
+        let snapshot = ServiceLedgerSnapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(snapshot.reward_grids, Some(published));
+        let mut batch = rocksdb::WriteBatch::default();
+        vp.reward_grids_store.delete_batch(&mut batch, sample).unwrap();
+        db.write(batch).unwrap();
+        let mut without = snapshot.clone();
+        without.reward_grids = None;
+        assert!(vp.install_service_ledger_snapshot(sample, without.to_bytes(), without).is_err());
+        assert!(vp.reward_grids_store.get(sample).is_err());
+        vp.install_service_ledger_snapshot(sample, bytes, snapshot).unwrap();
+        assert_eq!(vp.reward_grids_store.get(sample).unwrap(), published);
+    }
+    tc.shutdown(handles);
 }
 
 /// Gold-standard prefix-sum production index E2E: maintained in lockstep through the real
@@ -3634,7 +3825,7 @@ async fn probation_bracket_of_last_block(probation: bool, continuous: bool) -> u
 
     let vp = tc.virtual_processor().clone();
     let state = vp.virtual_stores.read().state.get().unwrap();
-    let map = vp.ratio_bps_by_block(&state.ghostdag_data, &state.mergeset_non_daa, &state.mergeset_rewards, state.daa_score, &[]);
+    let map = vp.ratio_bps_by_block(&state.ghostdag_data, &state.mergeset_non_daa, &state.mergeset_rewards, state.daa_score, &[], None);
     let bps = *map.get(&Hash::from(7_400_000 + 503)).expect("the last block is a rewarded blue of the virtual");
     tc.shutdown(handles);
     bps

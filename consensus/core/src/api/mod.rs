@@ -343,6 +343,13 @@ pub trait ConsensusApi: Send + Sync {
         Err(crate::errors::consensus::ConsensusError::General("the KRX rate is not available"))
     }
 
+    /// Reward grids published up to chain block `hash` (the sink when `None`), its hash and DAA score;
+    /// `None` before Ignition.
+    fn reward_grids(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<crate::reward_grid::RewardGrids>)> {
+        let _ = hash;
+        Err(crate::errors::consensus::ConsensusError::General("the reward grids are not available"))
+    }
+
     /// The finalized reward wins of `request_hashes`; a request without one is absent.
     fn inference_rewards(&self, request_hashes: &[[u8; 32]]) -> Vec<([u8; 32], crate::collateral::RewardEntry)> {
         let _ = request_hashes;

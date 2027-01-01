@@ -1190,6 +1190,31 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         Ok(GetAwaitedOpeningsResponse { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked, undrawn_requests })
     }
 
+    async fn get_reward_grids_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetRewardGridsRequest,
+    ) -> RpcResult<GetRewardGridsResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let (block_hash, daa_score, published) = session.get_reward_grids(request.block_hash)?;
+        let grids = published.unwrap_or_default();
+        let (tiers, holder) = (grids.tiers(daa_score), grids.holder(daa_score));
+        let (next_tiers, next_holder) = (grids.next_tiers(daa_score), grids.next_holder(daa_score));
+        Ok(GetRewardGridsResponse {
+            block_hash,
+            daa_score,
+            active: published.is_some(),
+            tier_bps: tiers.0.to_vec(),
+            holder_days: holder.days.to_vec(),
+            holder_bps: holder.bps.to_vec(),
+            next_tiers_daa: next_tiers.map_or(0, |(from, _)| from),
+            next_tier_bps: next_tiers.map_or(vec![], |(_, grid)| grid.0.to_vec()),
+            next_holder_daa: next_holder.map_or(0, |(from, _)| from),
+            next_holder_days: next_holder.map_or(vec![], |(_, grid)| grid.days.to_vec()),
+            next_holder_bps: next_holder.map_or(vec![], |(_, grid)| grid.bps.to_vec()),
+        })
+    }
+
     async fn get_inference_rewards_call(
         &self,
         connection: Option<&DynRpcConnection>,

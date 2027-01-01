@@ -27,6 +27,7 @@ pub mod config;
 pub mod constants;
 pub mod daa_score_timestamp;
 pub mod krx_rate;
+pub mod reward_grid;
 pub mod errors;
 pub mod spk_rule;
 pub mod hashing;

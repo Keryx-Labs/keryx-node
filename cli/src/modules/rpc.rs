@@ -263,6 +263,10 @@ impl Rpc {
                 let result = rpc.get_request_key_call(None, GetRequestKeyRequest { request_hash }).await?;
                 self.println(&ctx, result);
             }
+            RpcApiOps::GetRewardGrids => {
+                let result = rpc.get_reward_grids_call(None, GetRewardGridsRequest::default()).await?;
+                self.println(&ctx, result);
+            }
             RpcApiOps::GetInferenceRewards => {
                 if argv.is_empty() {
                     return Err(Error::custom("Missing request transaction id argument"));

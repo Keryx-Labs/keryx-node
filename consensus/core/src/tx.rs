@@ -426,6 +426,11 @@ impl Transaction {
         self.subnetwork_id == subnets::SUBNETWORK_ID_KRX_RATE
     }
 
+    #[inline(always)]
+    pub fn is_reward_grid(&self) -> bool {
+        self.subnetwork_id == subnets::SUBNETWORK_ID_REWARD_GRID
+    }
+
     /// Recompute and finalize the tx id based on updated tx fields
     pub fn finalize(&mut self) {
         self.id = hashing::tx::id(self);

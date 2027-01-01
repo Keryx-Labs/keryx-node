@@ -4,7 +4,7 @@ use keryx_consensus_core::{
     coinbase::*,
     collateral::{CHALLENGE_WINDOW_BLOCKS, SERVICE_BOND_CSV_WINDOW_BLOCKS},
     config::params::{
-        ForkActivation, RATIO_REWARD_BPS_DIVISOR, RATIO_REWARD_BPS_V3, TIER_RESERVE_AVERAGE_BLOCKS, TIER_RESERVE_HORIZON_BLOCKS,
+        ForkActivation, RATIO_REWARD_BPS_DIVISOR, TIER_RESERVE_AVERAGE_BLOCKS, TIER_RESERVE_HORIZON_BLOCKS,
         TIER_RESERVE_RULE_H18, TIER_RESERVE_RULE_IGNITION, TIER_REWARD_BPS_DIVISOR, TierReserveRule,
     },
     errors::coinbase::{CoinbaseError, CoinbaseResult},
@@ -116,9 +116,9 @@ pub fn fold_tier_reserve(
     }
 }
 
-/// Bounds of the reserve after a block over every holder ratio: no draw and the lowest ratio at most,
+/// Bounds of the reserve after a block over every holder ratio from `lowest_ratio_bps` up: no draw and the lowest ratio at most,
 /// full-ratio draws at least.
-pub fn tier_reserve_bounds(rule: &TierReserveRule, before: TierReserve, rewarded: &[(Hash, u64, u64)]) -> TierReserveBounds {
+pub fn tier_reserve_bounds(rule: &TierReserveRule, before: TierReserve, rewarded: &[(Hash, u64, u64)], lowest_ratio_bps: u64) -> TierReserveBounds {
     let available = before.reserve.saturating_add(tier_inflow(rewarded)) as u128;
     let full: u128 = rewarded.iter().map(|(_, cut, bps)| tier_fill(&before, tier_excess(*cut, *bps))).sum();
     let withheld: u128 = if rule.keeps_ratio_shortfall {
@@ -126,7 +126,7 @@ pub fn tier_reserve_bounds(rule: &TierReserveRule, before: TierReserve, rewarded
             .iter()
             .map(|(_, cut, bps)| {
                 let earned = tier_earned(*cut, *bps);
-                (earned - ratio_paid(earned, RATIO_REWARD_BPS_V3[0])) as u128
+                (earned - ratio_paid(earned, lowest_ratio_bps)) as u128
             })
             .sum()
     } else {
@@ -928,7 +928,7 @@ mod tests {
     // ── tier-reward ───────────────────────────────────────────────────────────
 
     use keryx_consensus_core::blockhash::BlockHashes;
-    use keryx_consensus_core::config::params::{RATIO_REWARD_BPS, RATIO_REWARD_BPS_DIVISOR, TIER_REWARD_BPS};
+    use keryx_consensus_core::config::params::{RATIO_REWARD_BPS, RATIO_REWARD_BPS_DIVISOR, RATIO_REWARD_BPS_V3, TIER_REWARD_BPS};
     use keryx_consensus_core::{HashKTypeMap, HashMapCustomHasher};
     use keryx_hashes::Hash;
 
@@ -1039,13 +1039,13 @@ mod tests {
             assert_eq!(cbm.tier_reserve_implied(before, &t.tx, &ghostdag, &mergeset_rewards, &none, &[]), Some(after));
             let suspended = if std::ptr::eq(t, &sus) { sus_set.clone() } else { none.clone() };
             let rewarded = cbm.tier_reserve_entries(&ghostdag, &mergeset_rewards, &none, &tier_bps, &suspended);
-            let bounds = tier_reserve_bounds(&TIER_RESERVE_RULE_H18, TierReserve { reserve: before, ask_average: 0 }, &rewarded);
+            let bounds = tier_reserve_bounds(&TIER_RESERVE_RULE_H18, TierReserve { reserve: before, ask_average: 0 }, &rewarded, RATIO_REWARD_BPS_V3[0]);
             assert!((bounds.min..=bounds.max).contains(&after));
         }
         // Full holder ratio is the lowest the reserve can end.
         let rewarded = cbm.tier_reserve_entries(&ghostdag, &mergeset_rewards, &none, &tier_bps, &none);
         assert_eq!(
-            tier_reserve_bounds(&TIER_RESERVE_RULE_H18, TierReserve { reserve: 10 * wanted, ask_average: 0 }, &rewarded).min,
+            tier_reserve_bounds(&TIER_RESERVE_RULE_H18, TierReserve { reserve: 10 * wanted, ask_average: 0 }, &rewarded, RATIO_REWARD_BPS_V3[0]).min,
             full.tier_reserve_after.unwrap().reserve
         );
         // A coinbase paying out more than it had to distribute implies no reserve.
@@ -1088,7 +1088,7 @@ mod tests {
         assert_eq!((rich_half.draws.get(&a), rich_half.after.reserve), (Some(&500), 3_500));
         // Trusted bounds hold for any ratio, rounding included.
         for (before, ratios) in [(at(1_001, 0), &full), (at(600, 0), &half), (at(budget / 6, avg), &half), (at(5_000, 0), &half)] {
-            let bounds = tier_reserve_bounds(&TIER_RESERVE_RULE_H18, before, &two);
+            let bounds = tier_reserve_bounds(&TIER_RESERVE_RULE_H18, before, &two, RATIO_REWARD_BPS_V3[0]);
             let fold = fold_tier_reserve(&TIER_RESERVE_RULE_H18, before, &two, ratios);
             assert!((bounds.min..=bounds.max).contains(&fold.after.reserve));
             assert_eq!(bounds.ask_average, fold.after.ask_average);
@@ -1168,7 +1168,7 @@ mod tests {
             let reserve = if near_cap { top - next(1_000_000_000) } else { next(scale + 1) };
             let before = TierReserve { reserve, ask_average: next(3_000_000_000) * next(2) };
             let fold = fold_tier_reserve(rule, before, &entries, &ratios);
-            let bounds = tier_reserve_bounds(rule, before, &entries);
+            let bounds = tier_reserve_bounds(rule, before, &entries, RATIO_REWARD_BPS_V3[0]);
             assert!((bounds.min..=bounds.max).contains(&fold.after.reserve), "{rule:?} {before:?} {entries:?} {ratios:?} {bounds:?} {fold:?}");
             assert_eq!(bounds.ask_average, fold.after.ask_average);
             assert!(fold.overflow == 0 || Some(fold.after.reserve) == rule.cap);

@@ -3107,6 +3107,7 @@ pub struct OverrideParams {
     pub zk_precompiles_activation: Option<ForkActivation>,
     pub service_control_key: Option<keryx_hashes::Hash>,
     pub krx_rate_key: Option<keryx_hashes::Hash>,
+    pub reward_grid: Option<crate::reward_grid::RewardGridParams>,
 }
 
 impl From<Params> for OverrideParams {
@@ -3150,6 +3151,7 @@ impl From<Params> for OverrideParams {
             zk_precompiles_activation: Some(p.zk_precompiles_activation),
             service_control_key: Some(p.service_control_key),
             krx_rate_key: Some(p.krx_rate_key),
+            reward_grid: Some(p.reward_grid),
         }
     }
 }
@@ -3165,6 +3167,14 @@ pub const KRX_RATE_KEY: [u8; 32] = [
     0xb9, 0x29, 0x81, 0xb6, 0x26, 0x3b, 0x3b, 0xde, 0x1f, 0xb4, 0x9b, 0xa7, 0x29, 0x99, 0x93, 0x91,
     0x2d, 0xc4, 0xac, 0x87, 0xab, 0x24, 0x1a, 0x9d, 0xd7, 0x06, 0xd5, 0x61, 0x97, 0x47, 0xe9, 0x36,
 ];
+
+/// Publisher and notices of the reward grids. No address holds the zero key: none can be published
+/// until it is set.
+pub const REWARD_GRID: crate::reward_grid::RewardGridParams = crate::reward_grid::RewardGridParams {
+    key: keryx_hashes::ZERO_HASH,
+    tier_notice: 2 * 864_000,
+    holder_notice: 2 * 864_000,
+};
 
 /// Consensus parameters. Contains settings and configurations which are consensus-sensitive.
 /// Changing one of these on a network node would exclude and prevent it from reaching consensus
@@ -3520,6 +3530,8 @@ pub struct Params {
     pub service_control_key: keryx_hashes::Hash,
     /// Key of the address whose KRX rate publications count.
     pub krx_rate_key: keryx_hashes::Hash,
+    /// Publisher and notices of the reward grids, from `ignition_activation`.
+    pub reward_grid: crate::reward_grid::RewardGridParams,
     /// DAA window during which an escrow claim stays burnable (`collateral::SERVICE_BURNABLE_WINDOW_DAA`
     /// on mainnet; shrunk on test networks together with the depths).
     pub service_burnable_window_daa: u64,
@@ -3896,6 +3908,7 @@ impl Params {
             key_release_activation: self.key_release_activation,
             service_control_key: overrides.service_control_key.unwrap_or(self.service_control_key),
             krx_rate_key: overrides.krx_rate_key.unwrap_or(self.krx_rate_key),
+            reward_grid: overrides.reward_grid.unwrap_or(self.reward_grid),
             service_burnable_window_daa: overrides.service_burnable_window_daa.unwrap_or(self.service_burnable_window_daa),
             service_strike_interval_daa: overrides.service_strike_interval_daa.unwrap_or(self.service_strike_interval_daa),
             service_suspension_daa: overrides.service_suspension_daa.unwrap_or(self.service_suspension_daa),
@@ -4145,6 +4158,7 @@ pub const MAINNET_PARAMS: Params = Params {
     key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
+    reward_grid: REWARD_GRID,
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
     service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
@@ -4314,6 +4328,7 @@ pub const TESTNET_PARAMS: Params = Params {
     key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
+    reward_grid: REWARD_GRID,
     service_burnable_window_daa: 6_000,
     service_strike_interval_daa: 3_000,
     service_suspension_daa: 6_000,
@@ -4447,6 +4462,7 @@ pub const SIMNET_PARAMS: Params = Params {
     key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
+    reward_grid: REWARD_GRID,
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
     service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
@@ -4574,6 +4590,7 @@ pub const DEVNET_PARAMS: Params = Params {
     key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
+    reward_grid: REWARD_GRID,
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
     service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,

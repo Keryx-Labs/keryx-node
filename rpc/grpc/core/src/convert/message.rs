@@ -499,6 +499,25 @@ from!(item: RpcResult<&keryx_rpc_core::GetAwaitedOpeningsResponse>, protowire::G
     }
 });
 
+from!(item: &keryx_rpc_core::GetRewardGridsRequest, protowire::GetRewardGridsRequestMessage, {
+    Self { block_hash: item.block_hash.map_or(Default::default(), |x| x.to_string()) }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetRewardGridsResponse>, protowire::GetRewardGridsResponseMessage, {
+    Self {
+        block_hash: item.block_hash.to_string(),
+        daa_score: item.daa_score,
+        active: item.active,
+        tier_bps: item.tier_bps.clone(),
+        holder_days: item.holder_days.clone(),
+        holder_bps: item.holder_bps.clone(),
+        next_tiers_daa: item.next_tiers_daa,
+        next_tier_bps: item.next_tier_bps.clone(),
+        next_holder_daa: item.next_holder_daa,
+        next_holder_days: item.next_holder_days.clone(),
+        next_holder_bps: item.next_holder_bps.clone(),
+        error: None,
+    }
+});
 from!(item: &keryx_rpc_core::GetInferenceRewardsRequest, protowire::GetInferenceRewardsRequestMessage, {
     Self { request_hashes: item.request_hashes.iter().map(|h| h.to_string()).collect() }
 });
@@ -1246,6 +1265,24 @@ try_from!(item: &protowire::GetAwaitedOpeningsResponseMessage, RpcResult<keryx_r
     }
 });
 
+try_from!(item: &protowire::GetRewardGridsRequestMessage, keryx_rpc_core::GetRewardGridsRequest, {
+    Self { block_hash: if item.block_hash.is_empty() { None } else { Some(RpcHash::from_str(&item.block_hash)?) } }
+});
+try_from!(item: &protowire::GetRewardGridsResponseMessage, RpcResult<keryx_rpc_core::GetRewardGridsResponse>, {
+    Self {
+        block_hash: RpcHash::from_str(&item.block_hash)?,
+        daa_score: item.daa_score,
+        active: item.active,
+        tier_bps: item.tier_bps.clone(),
+        holder_days: item.holder_days.clone(),
+        holder_bps: item.holder_bps.clone(),
+        next_tiers_daa: item.next_tiers_daa,
+        next_tier_bps: item.next_tier_bps.clone(),
+        next_holder_daa: item.next_holder_daa,
+        next_holder_days: item.next_holder_days.clone(),
+        next_holder_bps: item.next_holder_bps.clone(),
+    }
+});
 try_from!(item: &protowire::GetInferenceRewardsRequestMessage, keryx_rpc_core::GetInferenceRewardsRequest, {
     Self { request_hashes: item.request_hashes.iter().map(|h| RpcHash::from_str(h)).collect::<Result<Vec<_>, _>>()? }
 });

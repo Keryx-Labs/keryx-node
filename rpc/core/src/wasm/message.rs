@@ -412,6 +412,48 @@ try_from! ( args: GetRequestPromptResponse, IGetRequestPromptResponse, {
 });
 
 declare! {
+    IGetRewardGridsRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRewardGridsRequest {
+        blockHash?: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: IGetRewardGridsRequest, GetRewardGridsRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetRewardGridsResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRewardGridsResponse {
+        blockHash: HexString;
+        daaScore: bigint;
+        active: boolean;
+        tierBps: bigint[];
+        holderDays: bigint[];
+        holderBps: bigint[];
+        nextTiersDaa: bigint;
+        nextTierBps: bigint[];
+        nextHolderDaa: bigint;
+        nextHolderDays: bigint[];
+        nextHolderBps: bigint[];
+    }
+    "#,
+}
+
+try_from! ( args: GetRewardGridsResponse, IGetRewardGridsResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+declare! {
     IGetInferenceRewardsRequest,
     r#"
     /**

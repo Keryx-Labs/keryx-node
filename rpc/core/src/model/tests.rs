@@ -1255,6 +1255,34 @@ mod mockery {
 
     test!(GetAwaitedOpeningsResponse);
 
+    impl Mock for GetRewardGridsRequest {
+        fn mock() -> Self {
+            GetRewardGridsRequest { block_hash: Some(mock()) }
+        }
+    }
+
+    test!(GetRewardGridsRequest);
+
+    impl Mock for GetRewardGridsResponse {
+        fn mock() -> Self {
+            GetRewardGridsResponse {
+                block_hash: mock(),
+                daa_score: mock(),
+                active: true,
+                tier_bps: vec![mock(), mock()],
+                holder_days: vec![mock(), mock()],
+                holder_bps: vec![mock(), mock()],
+                next_tiers_daa: mock(),
+                next_tier_bps: vec![mock(), mock()],
+                next_holder_daa: mock(),
+                next_holder_days: vec![mock(), mock()],
+                next_holder_bps: vec![mock(), mock()],
+            }
+        }
+    }
+
+    test!(GetRewardGridsResponse);
+
     impl Mock for GetInferenceRewardsRequest {
         fn mock() -> Self {
             GetInferenceRewardsRequest { request_hashes: vec![mock(), mock()] }

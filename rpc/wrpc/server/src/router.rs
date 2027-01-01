@@ -51,6 +51,7 @@ impl Router {
                 GetRequestPrompt,
                 GetRequestKey,
                 GetInferenceRewards,
+                GetRewardGrids,
                 GetBlock,
                 GetBlockCount,
                 GetBlockDagInfo,

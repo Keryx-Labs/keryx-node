@@ -496,6 +496,17 @@ pub trait RpcApi: Sync + Send + AnySync {
         request: GetAwaitedOpeningsRequest,
     ) -> RpcResult<GetAwaitedOpeningsResponse>;
 
+    /// The tier rewards and the holder reward in force after a chain block, the sink when `None`,
+    /// and the ones published for later.
+    async fn get_reward_grids(&self, block_hash: Option<RpcHash>) -> RpcResult<GetRewardGridsResponse> {
+        self.get_reward_grids_call(None, GetRewardGridsRequest { block_hash }).await
+    }
+    async fn get_reward_grids_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetRewardGridsRequest,
+    ) -> RpcResult<GetRewardGridsResponse>;
+
     /// The finalized reward wins among `request_hashes`: winner identity, amount and DAA score.
     async fn get_inference_rewards(&self, request_hashes: Vec<RpcHash>) -> RpcResult<GetInferenceRewardsResponse> {
         self.get_inference_rewards_call(None, GetInferenceRewardsRequest { request_hashes }).await

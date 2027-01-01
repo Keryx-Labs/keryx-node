@@ -701,6 +701,7 @@ impl PruningProcessor {
                 self.pom_tier_store.delete_batch(&mut batch, current).unwrap();
                 self.tier_reserve_store.delete_batch(&mut batch, current).unwrap();
                 self.krx_rates_store.delete_batch(&mut batch, current).unwrap();
+                self.reward_grids_store.delete_batch(&mut batch, current).unwrap();
                 // The full PoM possession proof shares the same lifecycle (no-op if the block had none).
                 self.pom_proof_store.delete_batch(&mut batch, current).unwrap();
                 self.smt_metadata_store.delete_batch(&mut batch, current).unwrap();

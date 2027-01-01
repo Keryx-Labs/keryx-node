@@ -164,6 +164,8 @@ pub enum RpcApiOps {
     GetRequestKey = 163,
     /// Finalized reward wins of a set of requests
     GetInferenceRewards = 164,
+    /// Tier rewards and holder reward in force, and the ones published for later
+    GetRewardGrids = 165,
 }
 
 impl RpcApiOps {

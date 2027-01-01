@@ -2196,6 +2196,88 @@ impl Deserializer for GetAwaitedOpeningsResponse {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRewardGridsRequest {
+    /// The sink when `None`.
+    pub block_hash: Option<RpcHash>,
+}
+
+impl Serializer for GetRewardGridsRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(Option<RpcHash>, &self.block_hash, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRewardGridsRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(Option<RpcHash>, reader)?;
+        Ok(Self { block_hash })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRewardGridsResponse {
+    /// Chain block the grids are read after.
+    pub block_hash: RpcHash,
+    pub daa_score: u64,
+    /// Whether publications change the grids yet.
+    pub active: bool,
+    /// Tier rewards in force, in bps by tier.
+    pub tier_bps: Vec<u64>,
+    /// Days of production held that enter each holder bracket.
+    pub holder_days: Vec<u64>,
+    /// Holder reward of each bracket, in bps.
+    pub holder_bps: Vec<u64>,
+    /// DAA score the next tier rewards take effect at, 0 when none is published.
+    pub next_tiers_daa: u64,
+    pub next_tier_bps: Vec<u64>,
+    /// DAA score the next holder reward takes effect at, 0 when none is published.
+    pub next_holder_daa: u64,
+    pub next_holder_days: Vec<u64>,
+    pub next_holder_bps: Vec<u64>,
+}
+
+impl Serializer for GetRewardGridsResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.block_hash, writer)?;
+        store!(u64, &self.daa_score, writer)?;
+        store!(bool, &self.active, writer)?;
+        store!(Vec<u64>, &self.tier_bps, writer)?;
+        store!(Vec<u64>, &self.holder_days, writer)?;
+        store!(Vec<u64>, &self.holder_bps, writer)?;
+        store!(u64, &self.next_tiers_daa, writer)?;
+        store!(Vec<u64>, &self.next_tier_bps, writer)?;
+        store!(u64, &self.next_holder_daa, writer)?;
+        store!(Vec<u64>, &self.next_holder_days, writer)?;
+        store!(Vec<u64>, &self.next_holder_bps, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRewardGridsResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(RpcHash, reader)?;
+        let daa_score = load!(u64, reader)?;
+        let active = load!(bool, reader)?;
+        let tier_bps = load!(Vec<u64>, reader)?;
+        let holder_days = load!(Vec<u64>, reader)?;
+        let holder_bps = load!(Vec<u64>, reader)?;
+        let next_tiers_daa = load!(u64, reader)?;
+        let next_tier_bps = load!(Vec<u64>, reader)?;
+        let next_holder_daa = load!(u64, reader)?;
+        let next_holder_days = load!(Vec<u64>, reader)?;
+        let next_holder_bps = load!(Vec<u64>, reader)?;
+        Ok(Self { block_hash, daa_score, active, tier_bps, holder_days, holder_bps, next_tiers_daa, next_tier_bps, next_holder_daa, next_holder_days, next_holder_bps })
+    }
+}
+
 /// The finalized reward win of a request.
 #[derive(Clone, Debug, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 #[serde(rename_all = "camelCase")]

@@ -36,6 +36,7 @@ use crate::{
             selected_chain::{DbSelectedChainStore, SelectedChainStore, SelectedChainStoreReader},
             statuses::{DbStatusesStore, StatusesStore, StatusesStoreBatchExtensions, StatusesStoreReader},
             krx_rates::{DbKrxRatesStore, KrxRatesStoreReader},
+            reward_grids::{DbRewardGridsStore, RewardGridsStoreReader},
             tier_reserve::{DbTierReserveStore, TierReserveStoreReader},
             tips::{DbTipsStore, TipsStoreReader},
             utxo_diffs::{DbUtxoDiffsStore, UtxoDiffsStoreReader},
@@ -93,7 +94,7 @@ use keryx_smt_store::processor::SmtReadBounds;
 use once_cell::unsync::Lazy;
 
 use super::bounds::SeqCommitBounds;
-use super::utxo_validation::check_ai_request_tx_payload_rules;
+use super::utxo_validation::{check_ai_request_tx_payload_rules, is_paid_by_key};
 use crate::processes::private_inference::{PrivateEraViolation, check_private_inference_era};
 use crate::processes::verifiable_inference::check_verifiable_inference_era;
 use super::errors::{PruningImportError, PruningImportResult};
@@ -152,6 +153,7 @@ pub struct VirtualStateProcessor {
     pub(super) pom_tier_store: Arc<DbPomTierStore>,
     pub(super) tier_reserve_store: Arc<DbTierReserveStore>,
     pub(super) krx_rates_store: Arc<DbKrxRatesStore>,
+    pub(super) reward_grids_store: Arc<DbRewardGridsStore>,
     /// RAM-only service-bond ledger (H6), folded along the committed selected chain.
     pub(super) service_ledger: parking_lot::Mutex<super::service_bond::ServiceLedgerSync>,
     /// Burned escrow outpoints (finality-deep misses), persisted counterpart in `service_burn_store`.
@@ -215,6 +217,8 @@ pub struct VirtualStateProcessor {
     pub(super) key_release_activation: ForkActivation,
     pub(super) service_control_key: Hash,
     pub(super) krx_rate_key: Hash,
+    /// Publisher and notices of the reward grids.
+    pub(super) reward_grid: keryx_consensus_core::reward_grid::RewardGridParams,
     /// Verifiable-inference activation (see `params.verifiable_inference_activation`).
     pub(super) verifiable_inference_activation: ForkActivation,
     /// Trace shape rule activation (see `params.trace_shape_activation`).
@@ -471,6 +475,7 @@ impl VirtualStateProcessor {
             pom_tier_store: storage.pom_tier_store.clone(),
             tier_reserve_store: storage.tier_reserve_store.clone(),
             krx_rates_store: storage.krx_rates_store.clone(),
+            reward_grids_store: storage.reward_grids_store.clone(),
             service_ledger: Default::default(),
             service_burned: Default::default(),
             service_burn_store: storage.service_burn_store.clone(),
@@ -510,6 +515,7 @@ impl VirtualStateProcessor {
             key_release_activation: params.key_release_activation,
             service_control_key: params.service_control_key,
             krx_rate_key: params.krx_rate_key,
+            reward_grid: params.reward_grid,
             verifiable_inference_activation: params.verifiable_inference_activation,
             trace_shape_activation: params.trace_shape_activation,
             trace_prefix_activation: params.trace_prefix_activation,
@@ -932,6 +938,7 @@ impl VirtualStateProcessor {
                                 ctx.pruning_sample_from_pov.expect("verified"),
                                 ctx.tier_reserve_after,
                                 ctx.krx_rates_after,
+                                ctx.reward_grids_after,
                                 smt_build,
                                 header.blue_score,
                             );
@@ -962,6 +969,7 @@ impl VirtualStateProcessor {
         pruning_sample_from_pov: Hash,
         tier_reserve_after: Option<keryx_consensus_core::coinbase::TierReserve>,
         krx_rates_after: Option<keryx_consensus_core::krx_rate::KrxRates>,
+        reward_grids_after: Option<keryx_consensus_core::reward_grid::RewardGrids>,
         smt_build: Option<keryx_smt_store::processor::SmtBuild>,
         blue_score: u64,
     ) {
@@ -971,6 +979,9 @@ impl VirtualStateProcessor {
         }
         if let Some(rates) = krx_rates_after {
             self.krx_rates_store.insert_batch(&mut batch, current, rates).unwrap();
+        }
+        if let Some(grids) = reward_grids_after {
+            self.reward_grids_store.insert_batch(&mut batch, current, grids).unwrap();
         }
         self.utxo_diffs_store.insert_batch(&mut batch, current, Arc::new(mergeset_diff)).unwrap();
         self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap();
@@ -2088,6 +2099,9 @@ impl VirtualStateProcessor {
         {
             return Err(TxRuleError::AiRequestPayloadRule(format!("max_tokens {} on a decision model", req.max_tokens)));
         }
+        if mutable_tx.tx.is_reward_grid() && !self.ignition_activation.is_active(virtual_daa_score) {
+            return Err(TxRuleError::AiRequestPayloadRule("reward grid before the Ignition activation".to_string()));
+        }
         // Private inference: the block rule, evaluated at the virtual score.
         check_private_inference_era(&mutable_tx.tx, virtual_daa_score, self.private_inference_activation, self.h19_activation, self.key_release_activation).map_err(|v| match v {
             PrivateEraViolation::RequestTooLongBeforeActivation(len) => {
@@ -2112,8 +2126,14 @@ impl VirtualStateProcessor {
         self.validate_mempool_transaction_in_utxo_context(mutable_tx, virtual_utxo_view, virtual_daa_score, args, selected_parent)?;
         if mutable_tx.tx.is_krx_rate() {
             let entries: Vec<_> = mutable_tx.entries.iter().flatten().cloned().collect();
-            if keryx_consensus_core::krx_rate::decode_publication(&mutable_tx.tx.payload).is_none() || !self.is_paid_by_rate_key(&entries) {
+            if keryx_consensus_core::krx_rate::decode_publication(&mutable_tx.tx.payload).is_none() || !is_paid_by_key(&entries, &self.krx_rate_key) {
                 return Err(TxRuleError::AiRequestPayloadRule("KRX rate without effect".to_string()));
+            }
+        }
+        if mutable_tx.tx.is_reward_grid() {
+            let entries: Vec<_> = mutable_tx.entries.iter().flatten().cloned().collect();
+            if keryx_consensus_core::reward_grid::Publication::decode(&mutable_tx.tx.payload).is_none() || !is_paid_by_key(&entries, &self.reward_grid.key) {
+                return Err(TxRuleError::AiRequestPayloadRule("reward grid without effect".to_string()));
             }
         }
         Ok(())
@@ -2409,8 +2429,13 @@ impl VirtualStateProcessor {
         let pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
         let header_pruning_point =
             self.pruning_point_manager.expected_header_pruning_point(virtual_state.ghostdag_data.to_compact()).pruning_point;
-        let tier_bps_by_block =
-            self.tier_bps_by_block(&virtual_state.ghostdag_data, &virtual_state.mergeset_non_daa, virtual_state.daa_score);
+        let reward_grids = self.reward_grids_before(virtual_state.ghostdag_data.selected_parent, virtual_state.daa_score);
+        let tier_bps_by_block = self.tier_bps_by_block(
+            &virtual_state.ghostdag_data,
+            &virtual_state.mergeset_non_daa,
+            virtual_state.daa_score,
+            reward_grids.as_ref(),
+        );
         // Build path: the rewarding block is virtual itself, so its view is the committed virtual the
         // balance index already reflects ⇒ no view correction needed (`view_diffs = &[]`).
         let ratio_bps_by_block = self.ratio_bps_by_block(
@@ -2419,6 +2444,7 @@ impl VirtualStateProcessor {
             &virtual_state.mergeset_rewards,
             virtual_state.daa_score,
             &[],
+            reward_grids.as_ref(),
         );
         let suspended_blues =
             self.suspended_blues(&virtual_state.ghostdag_data, &virtual_state.mergeset_non_daa, virtual_state.daa_score);
@@ -2576,13 +2602,19 @@ impl VirtualStateProcessor {
             error!("KRX rates missing at the sink {sink} past the H19 gate: this database was built by an older binary, resync from scratch");
             panic!("KRX rates missing at the sink past the H19 gate");
         }
+        if self.ignition_activation.is_active(self.headers_store.get_daa_score(sink).unwrap())
+            && self.reward_grids_store.get(sink).optional().unwrap().is_none()
+        {
+            error!("reward grids missing at the sink {sink} past the Ignition gate: this database was built by an older binary, resync from scratch");
+            panic!("reward grids missing at the sink past the Ignition gate");
+        }
     }
 
     /// Initializes UTXO state of genesis and points virtual at genesis.
     /// Note that pruning point-related stores are initialized by `init`
     pub fn process_genesis(self: &Arc<Self>) {
         // Write the UTXO state of genesis
-        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH, None, None, None, 0);
+        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH, None, None, None, None, 0);
 
         // Init the virtual selected chain store
         let mut batch = WriteBatch::default();

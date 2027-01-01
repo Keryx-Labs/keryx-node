@@ -956,6 +956,9 @@ build_wrpc_wasm_bindgen_interface!(
         /// Retrieves the finalized reward wins of a set of requests: winner
         /// identity, amount and DAA score.
         GetInferenceRewards,
+        /// Retrieves the tier rewards and the holder reward in force, and
+        /// the ones published for later.
+        GetRewardGrids,
         /// Retrieves information about the peers connected to the Kaspa node.
         /// Returned information: Peer ID, IP address and port, connection
         /// status, protocol version.

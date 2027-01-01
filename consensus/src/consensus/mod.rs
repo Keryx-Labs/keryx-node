@@ -880,6 +880,15 @@ impl ConsensusApi for Consensus {
         Ok((hash, daa, rates.map(|r| (r.reference(daa, KRX_RATE_INITIAL), r.accepted(daa, KRX_RATE_INITIAL)))))
     }
 
+    fn reward_grids(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::reward_grid::RewardGrids>)> {
+        use crate::model::stores::reward_grids::RewardGridsStoreReader;
+        let hash = hash.unwrap_or_else(|| self.get_sink());
+        let Some(daa) = self.headers_store.get_daa_score(hash).optional().unwrap() else {
+            return Err(ConsensusError::HeaderNotFound(hash));
+        };
+        Ok((hash, daa, self.storage.reward_grids_store.get(hash).optional().unwrap()))
+    }
+
     fn inference_rewards(&self, request_hashes: &[[u8; 32]]) -> Vec<([u8; 32], keryx_consensus_core::collateral::RewardEntry)> {
         use crate::model::stores::service_reward::RewardKey;
         let store = &self.storage.service_reward_store;

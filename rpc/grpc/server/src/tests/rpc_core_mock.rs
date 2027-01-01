@@ -402,6 +402,14 @@ impl RpcApi for RpcCoreMock {
         Err(RpcError::NotImplemented)
     }
 
+    async fn get_reward_grids_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetRewardGridsRequest,
+    ) -> RpcResult<GetRewardGridsResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
     async fn get_inference_rewards_call(
         &self,
         _connection: Option<&DynRpcConnection>,

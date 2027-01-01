@@ -274,6 +274,7 @@ impl RpcApi for GrpcClient {
     route!(get_request_prompt_call, GetRequestPrompt);
     route!(get_request_key_call, GetRequestKey);
     route!(get_inference_rewards_call, GetInferenceRewards);
+    route!(get_reward_grids_call, GetRewardGrids);
     route!(get_balance_by_address_call, GetBalanceByAddress);
     route!(get_balances_by_addresses_call, GetBalancesByAddresses);
     route!(get_sink_blue_score_call, GetSinkBlueScore);

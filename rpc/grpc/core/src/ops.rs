@@ -79,6 +79,7 @@ pub enum KaspadPayloadOps {
     GetRequestPrompt,
     GetRequestKey,
     GetInferenceRewards,
+    GetRewardGrids,
     GetBalanceByAddress,
     GetBalancesByAddresses,
     GetSinkBlueScore,

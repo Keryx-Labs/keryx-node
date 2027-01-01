@@ -250,6 +250,9 @@ pub enum RuleError {
     #[error("KRX rate tx {0} before the H19 activation")]
     KrxRateBeforeActivation(TransactionId),
 
+    #[error("reward grid tx {0} before the Ignition activation")]
+    RewardGridBeforeActivation(TransactionId),
+
     #[error("block carries {0} request part transactions, at most one is allowed")]
     TooManyAiRequestParts(usize),
 

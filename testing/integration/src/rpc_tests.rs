@@ -572,6 +572,16 @@ async fn sanity_test() {
                 })
             }
 
+            KaspadPayloadOps::GetRewardGrids => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    let response = rpc_client.get_reward_grids_call(None, GetRewardGridsRequest::default()).await.unwrap();
+                    assert!(!response.active);
+                    assert_eq!((response.tier_bps.len(), response.holder_bps.len()), (9, 13));
+                    assert_eq!((response.next_tiers_daa, response.next_holder_daa), (0, 0));
+                })
+            }
+
             KaspadPayloadOps::GetInferenceRewards => {
                 let rpc_client = client.clone();
                 tst!(op, {

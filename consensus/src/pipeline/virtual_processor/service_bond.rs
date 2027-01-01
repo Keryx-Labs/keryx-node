@@ -1,5 +1,6 @@
 use super::VirtualStateProcessor;
 use crate::model::stores::krx_rates::KrxRatesStoreReader;
+use crate::model::stores::reward_grids::RewardGridsStoreReader;
 use crate::model::stores::tier_reserve::TierReserveStoreReader;
 use crate::processes::service_commit;
 use crate::model::stores::{
@@ -1202,6 +1203,7 @@ impl VirtualStateProcessor {
                 snapshot.recent_producers = self.recent_producers_below(sc, i, daa, pruning_point);
                 snapshot.tier_reserve = self.tier_reserve_at_sample(hash);
                 snapshot.krx_rates = self.krx_rates_at_sample(hash);
+                snapshot.reward_grids = self.reward_grids_at_sample(hash);
                 let bytes = snapshot.to_bytes();
                 let snapshot_hash = ServiceLedgerSnapshot::hash_of_bytes(&bytes);
                 self.service_ledger_hashes.write().insert(hash, snapshot_hash);
@@ -1323,6 +1325,7 @@ impl VirtualStateProcessor {
                 snapshot.recent_producers = self.recent_producers_below(&*sc, idx, daa, pruning_point);
                 snapshot.tier_reserve = self.tier_reserve_at_sample(*h);
                 snapshot.krx_rates = self.krx_rates_at_sample(*h);
+                snapshot.reward_grids = self.reward_grids_at_sample(*h);
                 let bytes = snapshot.to_bytes();
                 self.service_ledger_hashes.write().insert(*h, ServiceLedgerSnapshot::hash_of_bytes(&bytes));
                 self.service_ledger_snapshot_store.set(*h, bytes).unwrap();
@@ -1715,11 +1718,19 @@ impl VirtualStateProcessor {
                 "ledger snapshot KRX rates do not match the gate at its sample",
             ));
         }
+        if self.ignition_activation.is_active(sample_daa) != snapshot.reward_grids.is_some() {
+            return Err(keryx_consensus_core::errors::consensus::ConsensusError::General(
+                "ledger snapshot reward grids do not match the gate at its sample",
+            ));
+        }
         if let Some(reserve) = snapshot.tier_reserve {
             self.tier_reserve_store.set(sample, reserve).unwrap();
         }
         if let Some(rates) = snapshot.krx_rates.clone() {
             self.krx_rates_store.set(sample, rates).unwrap();
+        }
+        if let Some(grids) = snapshot.reward_grids {
+            self.reward_grids_store.set(sample, grids).unwrap();
         }
         self.service_ledger_hashes.write().insert(sample, ServiceLedgerSnapshot::hash_of_bytes(&bytes));
         self.service_ledger_snapshot_store.set(sample, bytes).unwrap();
@@ -1895,6 +1906,14 @@ impl VirtualStateProcessor {
             return None;
         }
         Some(self.krx_rates_store.get(hash).unwrap_or_else(|e| panic!("KRX rates of pruning sample {hash} are missing ({e})")))
+    }
+
+    /// Reward grids after pruning sample `hash`, required from Ignition.
+    fn reward_grids_at_sample(&self, hash: Hash) -> Option<keryx_consensus_core::reward_grid::RewardGrids> {
+        if !self.ignition_activation.is_active(self.headers_store.get_daa_score(hash).unwrap()) {
+            return None;
+        }
+        Some(self.reward_grids_store.get(hash).unwrap_or_else(|e| panic!("reward grids of pruning sample {hash} are missing ({e})")))
     }
 
     /// Coinbase mint expectation for a block whose selected parent is `sp`: the reward wins

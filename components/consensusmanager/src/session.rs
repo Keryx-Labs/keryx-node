@@ -243,6 +243,10 @@ impl ConsensusSessionOwned {
         self.clone().spawn_blocking(move |c| c.request_prompt(&request_hash)).await
     }
 
+    pub fn get_reward_grids(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::reward_grid::RewardGrids>)> {
+        self.consensus.reward_grids(hash)
+    }
+
     pub fn get_krx_rate(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<(u64, u64)>)> {
         self.consensus.krx_rate(hash)
     }

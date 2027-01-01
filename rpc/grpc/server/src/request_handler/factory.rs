@@ -73,6 +73,7 @@ impl Factory {
                 GetRequestPrompt,
                 GetRequestKey,
                 GetInferenceRewards,
+                GetRewardGrids,
                 GetBalanceByAddress,
                 GetBalancesByAddresses,
                 GetSinkBlueScore,

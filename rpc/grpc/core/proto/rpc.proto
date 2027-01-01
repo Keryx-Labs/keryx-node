@@ -1253,6 +1253,27 @@ message GetAwaitedOpeningsResponseMessage {
   RPCError error = 1000;
 }
 
+message GetRewardGridsRequestMessage {
+  // the sink when empty
+  string blockHash = 1;
+}
+
+message GetRewardGridsResponseMessage {
+  string blockHash = 1;
+  uint64 daaScore = 2;
+  bool active = 3;
+  repeated uint64 tierBps = 4;
+  repeated uint64 holderDays = 5;
+  repeated uint64 holderBps = 6;
+  uint64 nextTiersDaa = 7;
+  repeated uint64 nextTierBps = 8;
+  uint64 nextHolderDaa = 9;
+  repeated uint64 nextHolderDays = 10;
+  repeated uint64 nextHolderBps = 11;
+
+  RPCError error = 1000;
+}
+
 message InferenceRewardMessage {
   string requestHash = 1;
   string winner = 2;

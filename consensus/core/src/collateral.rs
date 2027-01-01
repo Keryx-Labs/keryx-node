@@ -3610,6 +3610,8 @@ pub struct ServiceLedgerSnapshot {
     pub tier_reserve: Option<crate::coinbase::TierReserve>,
     /// KRX rates published up to the snapshot block, from H19.
     pub krx_rates: Option<crate::krx_rate::KrxRates>,
+    /// Reward grids published up to the snapshot block, from Ignition.
+    pub reward_grids: Option<crate::reward_grid::RewardGrids>,
 }
 
 const SNAPSHOT_ENCODING_VERSION: u8 = 1;
@@ -3687,6 +3689,9 @@ const SNAPSHOT_ENCODING_VERSION_KRX_RATES: u8 = 20;
 /// [block: 32 when released] [awaited: u8] when awaited ([since: u64] [k: u32] k × [identity: 32]
 /// [escrow key: 32])`, pending order), not empty.
 const SNAPSHOT_ENCODING_VERSION_KEYS: u8 = 21;
+/// Sections of version 21 (the keyless requests possibly empty) followed by the reward grids
+/// (`RewardGrids::to_bytes`).
+const SNAPSHOT_ENCODING_VERSION_GRIDS: u8 = 22;
 /// Children an attention phase may commit.
 const MAX_ATTN_CHILDREN: u64 = 1 << 16;
 
@@ -3784,7 +3789,9 @@ impl ServiceLedgerSnapshot {
         let split: Vec<(&[u8; 32], &PromptParts)> = self.pending.iter().filter_map(|(rh, r)| r.parts.as_ref().map(|p| (rh, p))).collect();
         let sized: Vec<(&[u8; 32], u32)> = self.pending.iter().filter(|(_, r)| r.prompt_tokens > 0).map(|(rh, r)| (rh, r.prompt_tokens)).collect();
         let keyed: Vec<(&[u8; 32], &RequestKey)> = self.pending.iter().filter_map(|(rh, r)| r.key.as_ref().map(|k| (rh, k))).collect();
-        let version = if !keyed.is_empty() {
+        let version = if self.reward_grids.is_some() {
+            SNAPSHOT_ENCODING_VERSION_GRIDS
+        } else if !keyed.is_empty() {
             SNAPSHOT_ENCODING_VERSION_KEYS
         } else if self.krx_rates.is_some() {
             SNAPSHOT_ENCODING_VERSION_KRX_RATES
@@ -4144,6 +4151,9 @@ impl ServiceLedgerSnapshot {
                 }
             }
         }
+        if let Some(grids) = &self.reward_grids {
+            out.extend_from_slice(&grids.to_bytes());
+        }
         out
     }
 
@@ -4173,6 +4183,7 @@ impl ServiceLedgerSnapshot {
                 | SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
                 | SNAPSHOT_ENCODING_VERSION_KRX_RATES
                 | SNAPSHOT_ENCODING_VERSION_KEYS
+                | SNAPSHOT_ENCODING_VERSION_GRIDS
         ) {
             return Err("unsupported snapshot encoding".into());
         }
@@ -4685,7 +4696,7 @@ impl ServiceLedgerSnapshot {
         }
         if version >= SNAPSHOT_ENCODING_VERSION_KEYS {
             let n = r.u32()?;
-            if n == 0 {
+            if n == 0 && version == SNAPSHOT_ENCODING_VERSION_KEYS {
                 return Err("empty request key section".into());
             }
             for _ in 0..n {
@@ -4717,6 +4728,11 @@ impl ServiceLedgerSnapshot {
                     _ => return Err("malformed request key section".into()),
                 }
             }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_GRIDS {
+            let mut rest = &bytes[r.pos..];
+            snap.reward_grids = Some(crate::reward_grid::RewardGrids::read(&mut rest).ok_or("malformed reward grid section")?);
+            r.pos = bytes.len() - rest.len();
         }
         if r.pos != bytes.len() {
             return Err("trailing bytes".into());
@@ -4985,6 +5001,7 @@ impl ServiceLedger {
             held_draws: self.held_draws.clone(),
             tier_reserve: None,
             krx_rates: None,
+            reward_grids: None,
         }
     }
 
@@ -5009,6 +5026,29 @@ impl ServiceLedger {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn snapshot_carries_the_reward_grids_only_when_set() {
+        use super::{SNAPSHOT_ENCODING_VERSION_GRIDS, SNAPSHOT_ENCODING_VERSION_KRX_RATES, ServiceLedgerSnapshot};
+        use crate::reward_grid::{HOLDER_GRID_INITIAL, Publication, RewardGridParams, RewardGrids, TIER_GRID_INITIAL};
+        let params = RewardGridParams { key: Default::default(), tier_notice: 10, holder_notice: 20 };
+        let priced = ServiceLedgerSnapshot { tier_reserve: Some(Default::default()), krx_rates: Some(Default::default()), ..super::ServiceLedger::default().snapshot() };
+        assert_eq!(priced.to_bytes()[0], SNAPSHOT_ENCODING_VERSION_KRX_RATES);
+        let mut grids = RewardGrids::default();
+        let mut hashes = std::collections::HashSet::from([priced.hash()]);
+        for step in 0..4u64 {
+            for base in [priced.clone(), ServiceLedgerSnapshot { krx_rates: None, ..priced.clone() }] {
+                let snap = ServiceLedgerSnapshot { reward_grids: Some(grids), ..base };
+                let bytes = snap.to_bytes();
+                assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_GRIDS);
+                assert_eq!(ServiceLedgerSnapshot::from_bytes(&bytes).unwrap(), snap);
+                assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+                assert!(ServiceLedgerSnapshot::from_bytes(&[&bytes[..], &[0]].concat()).is_err());
+                assert!(hashes.insert(snap.hash()));
+            }
+            grids.record(step * 30, &params, if step % 2 == 0 { Publication::Tiers(TIER_GRID_INITIAL) } else { Publication::Holder(HOLDER_GRID_INITIAL) });
+        }
+    }
 
     #[test]
     fn snapshot_carries_the_krx_rates_only_when_set() {

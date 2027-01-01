@@ -166,6 +166,8 @@ pub enum DatabaseStorePrefixes {
     TierReserve = 205,
     /// KRX rates published up to each UTXO-valid chain block: block hash → rates.
     KrxRates = 206,
+    /// Reward grids published up to each UTXO-valid chain block: block hash → grids.
+    RewardGrids = 207,
 
     // ---- Separator ----
     /// Reserved as a separator
