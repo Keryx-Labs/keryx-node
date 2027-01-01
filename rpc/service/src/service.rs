@@ -1198,13 +1198,19 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         let session = self.consensus_manager.consensus().unguarded_session();
         let (block_hash, daa_score, published) = session.get_reward_grids(request.block_hash)?;
         let grids = published.unwrap_or_default();
-        let (tiers, holder) = (grids.tiers(daa_score), grids.holder(daa_score));
-        let (next_tiers, next_holder) = (grids.next_tiers(daa_score), grids.next_holder(daa_score));
+        let tier_bps = if published.is_some() { grids.tiers(daa_score).0 } else { keryx_consensus_core::config::params::TIER_REWARD_BPS_H19 };
+        let holder = grids.holder(daa_score);
+        let ignition = self.config.params.ignition_activation;
+        let next_tiers = match published {
+            Some(_) => grids.next_tiers(daa_score),
+            None => (ignition != keryx_consensus_core::config::params::ForkActivation::never()).then(|| (ignition.daa_score(), keryx_consensus_core::reward_grid::TIER_GRID_INITIAL)),
+        };
+        let next_holder = grids.next_holder(daa_score);
         Ok(GetRewardGridsResponse {
             block_hash,
             daa_score,
             active: published.is_some(),
-            tier_bps: tiers.0.to_vec(),
+            tier_bps: tier_bps.to_vec(),
             holder_days: holder.days.to_vec(),
             holder_bps: holder.bps.to_vec(),
             next_tiers_daa: next_tiers.map_or(0, |(from, _)| from),

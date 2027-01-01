@@ -1503,8 +1503,7 @@ async fn published_grids_change_the_rewards_after_their_notice() {
     let spk = |secret: u8| keryx_txscript::pay_to_address_script(&Address::new(Prefix::Mainnet, Version::PubKey, &pair(secret).x_only_public_key().0.serialize()));
     let (mut tiers, mut holder) = (TIER_GRID_INITIAL, HOLDER_GRID_INITIAL);
     tiers.0[0] = 5_000;
-    // A floor below the previous one: the reserve takes more than the old rule allows.
-    holder.bps[0] = 200;
+    holder.bps[0] = 800;
 
     for verifying in [false, true] {
         let mut params = h19_params_at(0);
@@ -1584,7 +1583,7 @@ async fn published_grids_change_the_rewards_after_their_notice() {
             let block = build(n, tip, 1, vec![]);
             let daa = block.header.daa_score;
             let tier_bps = if daa >= accepted + TIER_NOTICE { 5_000 } else { TIER_GRID_INITIAL.0[0] };
-            let holder_bps = if daa >= accepted + HOLDER_NOTICE { 200 } else { HOLDER_GRID_INITIAL.bps[0] };
+            let holder_bps = if daa >= accepted + HOLDER_NOTICE { 800 } else { HOLDER_GRID_INITIAL.bps[0] };
             let paid = vp.coinbase_manager.base_miner_cut(daa - 1) * tier_bps / 10_000 * holder_bps / 10_000;
             assert_eq!(block.transactions[0].outputs.iter().filter(|o| o.script_public_key == spk(1)).map(|o| o.value).sum::<u64>(), paid, "daa {daa}");
 

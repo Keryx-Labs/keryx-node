@@ -1,6 +1,6 @@
 //! Reward grids published on chain: tier rewards and holder reward, in force after a notice.
 
-use crate::config::params::{H19_TIER_COUNT, RATIO_REWARD_BPS_DIVISOR, RATIO_REWARD_BPS_V3, RATIO_REWARD_THRESHOLDS_H19, TIER_REWARD_BPS_H19};
+use crate::config::params::{H19_TIER_COUNT, RATIO_REWARD_BPS_DIVISOR, RATIO_REWARD_BPS_V3, RATIO_REWARD_THRESHOLDS_H19, TIER_REWARD_BPS_IGNITION};
 use serde::{Deserialize, Serialize};
 
 /// Tier rewards a publication may set, in bps, by tier.
@@ -16,9 +16,9 @@ pub const TIER_GRID_BOUNDS: [(u64, u64); H19_TIER_COUNT] = [
     (1_000, 240_000),
 ];
 /// Days of production held for the full holder reward a publication may set.
-pub const HOLDER_TOP_DAYS_BOUNDS: (u64, u64) = (30, 360);
+pub const HOLDER_TOP_DAYS_BOUNDS: (u64, u64) = (30, 300);
 /// Lowest holder reward a publication may set, in bps.
-pub const HOLDER_FLOOR_BPS_MIN: u64 = 100;
+pub const HOLDER_FLOOR_BPS_MIN: u64 = 500;
 /// Brackets of a holder grid.
 pub const HOLDER_BRACKETS: usize = RATIO_REWARD_BPS_V3.len();
 
@@ -52,7 +52,7 @@ pub struct HolderGrid {
 }
 
 /// Grids in force until the first publications.
-pub const TIER_GRID_INITIAL: TierGrid = TierGrid(TIER_REWARD_BPS_H19);
+pub const TIER_GRID_INITIAL: TierGrid = TierGrid(TIER_REWARD_BPS_IGNITION);
 pub const HOLDER_GRID_INITIAL: HolderGrid = HolderGrid { days: RATIO_REWARD_THRESHOLDS_H19, bps: RATIO_REWARD_BPS_V3 };
 
 /// A grid within its bounds, encoded in a fixed number of bytes.
@@ -310,7 +310,7 @@ mod tests {
         let edits: [fn(&mut HolderGrid); 9] = [
             |g| g.days[0] = 1,
             |g| g.days[4] = g.days[3],
-            |g| g.days[12] = 361,
+            |g| g.days[12] = 301,
             |g| g.days = std::array::from_fn(|i| i as u64),
             |g| g.bps[0] = HOLDER_FLOOR_BPS_MIN - 1,
             |g| g.bps[5] = g.bps[4] - 1,

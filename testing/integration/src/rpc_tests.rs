@@ -577,7 +577,8 @@ async fn sanity_test() {
                 tst!(op, {
                     let response = rpc_client.get_reward_grids_call(None, GetRewardGridsRequest::default()).await.unwrap();
                     assert!(!response.active);
-                    assert_eq!((response.tier_bps.len(), response.holder_bps.len()), (9, 13));
+                    assert_eq!(response.tier_bps, keryx_consensus_core::config::params::TIER_REWARD_BPS_H19);
+                    assert_eq!(response.holder_bps.len(), 13);
                     assert_eq!((response.next_tiers_daa, response.next_holder_daa), (0, 0));
                 })
             }

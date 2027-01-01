@@ -2624,6 +2624,9 @@ pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [4_500, 6_000, 7_500, 8_5
 /// H19 (9-tier) tier-reward schedule, gated by `h19_activation`.
 pub const TIER_REWARD_BPS_H19: [u64; H19_TIER_COUNT] = [2_500, 4_000, 5_500, 6_000, 9_500, 20_000, 35_000, 40_000, 120_000];
 
+/// Tier-reward schedule from `ignition_activation` until the first one published on chain.
+pub const TIER_REWARD_BPS_IGNITION: [u64; H19_TIER_COUNT] = [2_500, 4_000, 5_500, 6_000, 7_000, 8_500, 35_000, 36_000, 90_000];
+
 /// Ceiling of the tier reserve before `ignition_activation`, in sompi; inflow above it is burned.
 pub const TIER_RESERVE_CAP_SOMPI: u64 = 360_000 * crate::constants::SOMPI_PER_KASPA;
 
@@ -3168,10 +3171,15 @@ pub const KRX_RATE_KEY: [u8; 32] = [
     0x2d, 0xc4, 0xac, 0x87, 0xab, 0x24, 0x1a, 0x9d, 0xd7, 0x06, 0xd5, 0x61, 0x97, 0x47, 0xe9, 0x36,
 ];
 
-/// Publisher and notices of the reward grids. No address holds the zero key: none can be published
-/// until it is set.
+/// Key of the address that publishes the reward grids.
+pub const REWARD_GRID_KEY: [u8; 32] = [
+    0x06, 0xe9, 0x76, 0x59, 0xe4, 0xb2, 0xaf, 0x96, 0xab, 0xef, 0x76, 0xf6, 0x96, 0x61, 0x55, 0xb7,
+    0x80, 0x68, 0x4a, 0x58, 0x57, 0x3c, 0x77, 0x59, 0x7c, 0x54, 0xbe, 0x7d, 0xcf, 0xde, 0xbd, 0xcd,
+];
+
+/// Publisher and notices of the reward grids.
 pub const REWARD_GRID: crate::reward_grid::RewardGridParams = crate::reward_grid::RewardGridParams {
-    key: keryx_hashes::ZERO_HASH,
+    key: keryx_hashes::Hash::from_bytes(REWARD_GRID_KEY),
     tier_notice: 2 * 864_000,
     holder_notice: 2 * 864_000,
 };
@@ -5006,6 +5014,13 @@ mod pad_table_tests {
             let step = p.finality_depth() / 8 + p.mergeset_size_limit();
             assert!(p.service_standing_lag_daa > p.finality_depth() + step, "{}", p.net);
         }
+    }
+
+    #[test]
+    fn the_reward_grid_key_is_the_publishing_address() {
+        let address = keryx_addresses::Address::new(keryx_addresses::Prefix::Mainnet, keryx_addresses::Version::PubKey, &REWARD_GRID_KEY);
+        assert_eq!(address.to_string(), "keryx:qqrwjajeuje2l94taam0d9np2kmcq6z2tptnca6e032tulw0m67u67ugn2xwf");
+        assert_ne!(REWARD_GRID_KEY, KRX_RATE_KEY);
     }
 
     #[test]
