@@ -218,6 +218,9 @@ pub const H19_ACTIVATION_DAA: u64 = 189_350_000;
 /// Testnet H19 gate. Node and miner.
 pub const TESTNET_H19_ACTIVATION_DAA: u64 = 1;
 
+/// Mainnet Ignition gate. Node and miner.
+pub const IGNITION_ACTIVATION_DAA: u64 = 201_450_000;
+
 /// Testnet Ignition gate.
 pub const TESTNET_IGNITION_ACTIVATION_DAA: u64 = 3_000;
 
@@ -4252,9 +4255,9 @@ pub const MAINNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::new(H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(H19_ACTIVATION_DAA),
-    ignition_activation: ForkActivation::never(),
-    trace_slot_activation: ForkActivation::never(),
-    key_release_activation: ForkActivation::never(),
+    ignition_activation: ForkActivation::new(IGNITION_ACTIVATION_DAA),
+    trace_slot_activation: ForkActivation::new(IGNITION_ACTIVATION_DAA),
+    key_release_activation: ForkActivation::new(IGNITION_ACTIVATION_DAA),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
     reward_grid: REWARD_GRID,
@@ -5271,6 +5274,16 @@ mod pad_table_tests {
         for p in [&MAINNET_PARAMS, &TESTNET_PARAMS] {
             assert_eq!(p.h19_activation, p.toccata_activation);
             assert!(p.h19_activation == ForkActivation::never() || p.h19_activation.daa_score() >= p.h18_activation.daa_score());
+        }
+    }
+
+    #[test]
+    fn ignition_gates_share_one_score() {
+        assert_eq!(MAINNET_PARAMS.ignition_activation.daa_score(), IGNITION_ACTIVATION_DAA);
+        assert_eq!(TESTNET_PARAMS.ignition_activation.daa_score(), TESTNET_IGNITION_ACTIVATION_DAA);
+        for p in [&MAINNET_PARAMS, &TESTNET_PARAMS, &SIMNET_PARAMS, &DEVNET_PARAMS] {
+            assert_eq!(p.trace_slot_activation, p.ignition_activation);
+            assert_eq!(p.key_release_activation, p.ignition_activation);
         }
     }
 
