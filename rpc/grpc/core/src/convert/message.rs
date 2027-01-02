@@ -446,7 +446,7 @@ from!(item: RpcResult<&keryx_rpc_core::GetServiceStrikesResponse>, protowire::Ge
     }
 });
 
-from!(item: &keryx_rpc_core::GetServiceProvidersRequest, protowire::GetServiceProvidersRequestMessage, { Self { window_daa: item.window_daa } });
+from!(item: &keryx_rpc_core::GetServiceProvidersRequest, protowire::GetServiceProvidersRequestMessage, { Self { window_daa: item.window_daa, with_blocks: item.with_blocks } });
 from!(item: RpcResult<&keryx_rpc_core::GetServiceProvidersResponse>, protowire::GetServiceProvidersResponseMessage, {
     Self {
         virtual_daa_score: item.virtual_daa_score,
@@ -458,6 +458,7 @@ from!(item: RpcResult<&keryx_rpc_core::GetServiceProvidersResponse>, protowire::
                 model_id: p.model_id.to_string(),
                 identity: p.identity.to_string(),
                 escrow_pubkey: p.escrow_pubkey.to_string(),
+                blocks: p.blocks,
             })
             .collect(),
         error: None,
@@ -1219,7 +1220,7 @@ try_from!(item: &protowire::GetServiceStrikesResponseMessage, RpcResult<keryx_rp
     }
 });
 
-try_from!(item: &protowire::GetServiceProvidersRequestMessage, keryx_rpc_core::GetServiceProvidersRequest, { Self { window_daa: item.window_daa } });
+try_from!(item: &protowire::GetServiceProvidersRequestMessage, keryx_rpc_core::GetServiceProvidersRequest, { Self { window_daa: item.window_daa, with_blocks: item.with_blocks } });
 try_from!(item: &protowire::GetServiceProvidersResponseMessage, RpcResult<keryx_rpc_core::GetServiceProvidersResponse>, {
     Self {
         virtual_daa_score: item.virtual_daa_score,
@@ -1232,6 +1233,7 @@ try_from!(item: &protowire::GetServiceProvidersResponseMessage, RpcResult<keryx_
                     model_id: RpcHash::from_str(&p.model_id)?,
                     identity: RpcHash::from_str(&p.identity)?,
                     escrow_pubkey: RpcHash::from_str(&p.escrow_pubkey)?,
+                    blocks: p.blocks,
                 })
             })
             .collect::<RpcResult<Vec<_>>>()?,

@@ -391,6 +391,7 @@ impl VirtualStateProcessor {
         let mut prompt_parts = Vec::new();
         let mut prompt_tokens = Vec::new();
         let mut key_requests = Vec::new();
+        let mut named = Vec::new();
         let mut key_releases = Vec::new();
         let mut responses = Vec::new();
         let acceptance = self.acceptance_data_store.get(hash).unwrap();
@@ -433,6 +434,9 @@ impl VirtualStateProcessor {
                             }
                             if let Some(keyless) = &envelope.keyless {
                                 key_requests.push((request_hash, commitment_bytes(&keyless.commitment)));
+                                if let Some(escrows) = envelope.named_escrows() {
+                                    named.push((request_hash, escrows.iter().map(escrow_miner_key).collect(), mbad.block_hash));
+                                }
                             }
                             if let Some(split) = envelope.split {
                                 split_prompts.push((request_hash, split.parts));
@@ -457,7 +461,7 @@ impl VirtualStateProcessor {
                 }
             }
         }
-        ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, key_requests, key_releases, responses }
+        ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, key_requests, named, key_releases, responses }
     }
 
     /// Traced responses with a verified responder, and correctly signed openings, accepted by
@@ -793,11 +797,11 @@ impl VirtualStateProcessor {
         .iter()
         .enumerate()
         {
-            for (identity, escrow) in self.service_eligible_miners_in(&*sc, sink, tier as u8, window, own_pp) {
+            for (identity, escrow, blocks) in self.service_weighted_miners_in(&*sc, sink, tier as u8, window, own_pp) {
                 if !is_valid_escrow_pubkey(&escrow.as_bytes()) {
                     continue;
                 }
-                providers.push(ServiceProvider { tier: tier as u8, model_id: model.model_id, identity, escrow_pubkey: escrow.as_bytes() });
+                providers.push(ServiceProvider { tier: tier as u8, model_id: model.model_id, identity, escrow_pubkey: escrow.as_bytes(), blocks });
             }
         }
         providers.sort_by_key(|x| (x.tier, x.identity, x.escrow_pubkey));
@@ -897,7 +901,7 @@ impl VirtualStateProcessor {
         ledger.set_models(self.live_models.get());
         ledger.set_burnable_window(self.service_burnable_window_daa);
         ledger.set_strike_interval(self.service_strike_interval_daa);
-        let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, key_requests, key_releases, responses } = self
+        let ServiceEvents { requests, request_rewards, request_recipients, request_prompt_lens, control, split_prompts, prompt_parts, prompt_tokens, key_requests, named, key_releases, responses } = self
             .service_events_of_chain_block(
                 hash,
                 self.reward_routing_activation.is_active(daa),
@@ -985,6 +989,7 @@ impl VirtualStateProcessor {
                 prompt_parts: &prompt_parts,
                 prompt_tokens: &prompt_tokens,
                 key_requests: &key_requests,
+                named: &named,
                 key_releases: &release_events,
                 key_release_valid: &|commitment, i| release_valid(commitment, &key_releases[i].0),
             };
@@ -2027,6 +2032,7 @@ struct ServiceEvents {
     prompt_parts: Vec<PromptPartEvent>,
     prompt_tokens: Vec<([u8; 32], u32)>,
     key_requests: Vec<([u8; 32], KeyCommitmentBytes)>,
+    named: Vec<([u8; 32], Vec<Hash>, Hash)>,
     key_releases: Vec<(AiKeyRelease, Hash)>,
     responses: Vec<([u8; 32], Option<Hash>)>,
 }

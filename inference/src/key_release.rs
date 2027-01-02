@@ -217,6 +217,11 @@ impl KeyRelease {
         Ok(sub(point, &shared)?.serialize())
     }
 
+    /// Length of a release of `n` keys.
+    pub const fn serialized_len(n: usize) -> usize {
+        1 + n * RELEASED_KEY_LEN + KEY_PROOF_LEN
+    }
+
     pub fn escrows(&self) -> impl Iterator<Item = &[u8; 32]> {
         self.keys.iter().map(|(escrow, _)| escrow)
     }

@@ -28,7 +28,7 @@ pub use ai_payload::{
 };
 pub use fraud_proof::{verify_fraud_proof, compute_ai_commitment, FraudProofResult, FRAUD_PROOF_LEN};
 pub use private::{
-    escrow_pubkey_of, max_private_prompt_len, max_private_prompt_len_h19, open_request, open_request_parts, open_response, part_hash, seal_request, seal_request_h19, seal_request_keyless, open_request_keyless, seal_request_in_parts, seal_request_v1, seal_request_v1_with_rng, seal_request_with_rng, seal_response,
+    escrow_pubkey_of, max_private_prompt_len, max_private_prompt_len_h19, open_request, open_request_named, open_request_parts, open_response, max_named_prompt_len, part_hash, seal_request, seal_request_h19, seal_request_keyless, seal_request_named, open_request_keyless, seal_request_in_parts, seal_request_v1, seal_request_v1_with_rng, seal_request_with_rng, seal_response,
     seal_response_with_rng, OpenedRequest, KeylessHeader, PrivateError, PrivateRecipient, PrivateRequestEnvelope, PrivateRequestSecret, ResponseKey,
     PrivateResponseEnvelope, SplitPrompt, MAX_PRIVATE_RECIPIENTS, PRIVATE_MAGIC, PRIVATE_VERSION, PRIVATE_VERSION_SIZED, PRIVATE_VERSION_SPLIT,
 };

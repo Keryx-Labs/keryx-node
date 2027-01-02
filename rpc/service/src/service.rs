@@ -1137,6 +1137,7 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                     model_id: RpcHash::from_bytes(p.model_id),
                     identity: p.identity,
                     escrow_pubkey: RpcHash::from_bytes(p.escrow_pubkey),
+                    blocks: if request.with_blocks { p.blocks } else { 0 },
                 })
                 .collect(),
         })

@@ -2041,6 +2041,10 @@ pub struct RpcServiceProvider {
     /// The x-only escrow pubkey the miner announces: what a private request is sealed to and
     /// what signs its V2 responses.
     pub escrow_pubkey: RpcHash,
+    /// Blocks of the window announcing this key; zero unless the request asks for them.
+    #[borsh(skip)]
+    #[serde(default)]
+    pub blocks: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2049,12 +2053,16 @@ pub struct GetServiceProvidersRequest {
     /// Widens the eligibility window (DAA), bounded by the node; `None` = the eligibility window.
     #[serde(default)]
     pub window_daa: Option<u64>,
+    /// Also return the blocks of each provider.
+    #[serde(default)]
+    pub with_blocks: bool,
 }
 
 impl Serializer for GetServiceProvidersRequest {
     fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        store!(u16, &2, writer)?;
+        store!(u16, &3, writer)?;
         store!(Option<u64>, &self.window_daa, writer)?;
+        store!(bool, &self.with_blocks, writer)?;
         Ok(())
     }
 }
@@ -2063,7 +2071,8 @@ impl Deserializer for GetServiceProvidersRequest {
     fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
         let version = load!(u16, reader)?;
         let window_daa = if version > 1 { load!(Option<u64>, reader)? } else { None };
-        Ok(Self { window_daa })
+        let with_blocks = if version > 2 { load!(bool, reader)? } else { false };
+        Ok(Self { window_daa, with_blocks })
     }
 }
 
@@ -2076,18 +2085,28 @@ pub struct GetServiceProvidersResponse {
 
 impl Serializer for GetServiceProvidersResponse {
     fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        store!(u16, &1, writer)?;
+        // The blocks follow only when asked for: an older client reads the first version alone.
+        let blocks: Vec<u64> = self.providers.iter().map(|p| p.blocks).collect();
+        let with_blocks = blocks.iter().any(|n| *n > 0);
+        store!(u16, &(1 + with_blocks as u16), writer)?;
         store!(u64, &self.virtual_daa_score, writer)?;
         store!(Vec<RpcServiceProvider>, &self.providers, writer)?;
+        if with_blocks {
+            store!(Vec<u64>, &blocks, writer)?;
+        }
         Ok(())
     }
 }
 
 impl Deserializer for GetServiceProvidersResponse {
     fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
-        let _version = load!(u16, reader)?;
+        let version = load!(u16, reader)?;
         let virtual_daa_score = load!(u64, reader)?;
-        let providers = load!(Vec<RpcServiceProvider>, reader)?;
+        let mut providers = load!(Vec<RpcServiceProvider>, reader)?;
+        if version > 1 {
+            let blocks = load!(Vec<u64>, reader)?;
+            providers.iter_mut().zip(blocks).for_each(|(p, n)| p.blocks = n);
+        }
         Ok(Self { virtual_daa_score, providers })
     }
 }

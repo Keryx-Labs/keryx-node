@@ -95,6 +95,8 @@ pub const PRIVATE_VERSION_SPLIT: u8 = 3;
 pub const PRIVATE_VERSION_KEYLESS: u8 = 4;
 /// [`PRIVATE_VERSION_KEYLESS`] with the ciphertext sent in parts.
 pub const PRIVATE_VERSION_KEYLESS_SPLIT: u8 = 5;
+/// [`PRIVATE_VERSION_KEYLESS`] whose header ends with a first release of the key, to named miners.
+pub const PRIVATE_VERSION_NAMED: u8 = 6;
 /// Header of a keyless envelope: magic, version, ephemeral key, nonce, response key, key
 /// commitment, owner proof.
 pub const PRIVATE_KEYLESS_HEADER_LEN: usize = PRIVATE_MAGIC.len() + 1 + 33 + PRIVATE_NONCE_LEN + 33 + 33 + KEY_PROOF_LEN;
@@ -235,6 +237,8 @@ pub struct PrivateRequestEnvelope {
     pub split: Option<SplitPrompt>,
     /// Present when the envelope names no recipient.
     pub keyless: Option<KeylessHeader>,
+    /// First release of the key of a keyless envelope, to the miners the requester names.
+    pub first_release: Option<KeyRelease>,
 }
 
 impl PrivateRequestEnvelope {
@@ -270,7 +274,7 @@ impl PrivateRequestEnvelope {
             PRIVATE_VERSION => (false, false),
             PRIVATE_VERSION_SIZED => (true, false),
             PRIVATE_VERSION_SPLIT => (true, true),
-            PRIVATE_VERSION_KEYLESS | PRIVATE_VERSION_KEYLESS_SPLIT => return Self::parse_keyless(prompt),
+            PRIVATE_VERSION_KEYLESS | PRIVATE_VERSION_KEYLESS_SPLIT | PRIVATE_VERSION_NAMED => return Self::parse_keyless(prompt),
             _ => return Err(PrivateError::Malformed("unsupported version")),
         };
         let ephemeral_pubkey: [u8; 33] = prompt[5..38].try_into().unwrap();
@@ -309,7 +313,7 @@ impl PrivateRequestEnvelope {
             rest = sealed;
         }
         let (ciphertext, split) = if in_parts { (Vec::new(), Some(SplitPrompt::parse(rest)?)) } else { (rest.to_vec(), None) };
-        Ok(Self { ephemeral_pubkey, nonce, recipients, ciphertext, prompt_tokens, split, keyless: None })
+        Ok(Self { ephemeral_pubkey, nonce, recipients, ciphertext, prompt_tokens, split, keyless: None, first_release: None })
     }
 
     fn parse_prompt_size(rest: &[u8], in_parts: bool) -> Result<(u32, &[u8]), PrivateError> {
@@ -329,6 +333,13 @@ impl PrivateRequestEnvelope {
         let in_parts = header[4] == PRIVATE_VERSION_KEYLESS_SPLIT;
         let point = |at: usize| PublicKey::from_slice(&header[at..at + 33]).map_err(|_| PrivateError::InvalidKey);
         let (ephemeral, response, commitment) = (point(5)?, point(50)?, point(83)?);
+        let (first_release, rest) = if header[4] == PRIVATE_VERSION_NAMED {
+            let len = KeyRelease::serialized_len(*rest.first().ok_or(PrivateError::Malformed("truncated release"))? as usize);
+            let (release, rest) = rest.split_at_checked(len).ok_or(PrivateError::Malformed("truncated release"))?;
+            (Some(KeyRelease::parse(release)?), rest)
+        } else {
+            (None, rest)
+        };
         let (tokens, rest) = Self::parse_prompt_size(rest, in_parts)?;
         let (ciphertext, split) = if in_parts { (Vec::new(), Some(SplitPrompt::parse(rest)?)) } else { (rest.to_vec(), None) };
         Ok(Self {
@@ -343,6 +354,7 @@ impl PrivateRequestEnvelope {
                 commitment: KeyCommitment { ephemeral, commitment },
                 owner_proof: header[116..].try_into().unwrap(),
             }),
+            first_release,
         })
     }
 
@@ -366,12 +378,19 @@ impl PrivateRequestEnvelope {
         let mut out = Vec::with_capacity(self.header_len());
         out.extend_from_slice(&PRIVATE_MAGIC);
         if let Some(keyless) = &self.keyless {
-            out.push(if self.split.is_some() { PRIVATE_VERSION_KEYLESS_SPLIT } else { PRIVATE_VERSION_KEYLESS });
+            out.push(match (&self.first_release, &self.split) {
+                (Some(_), _) => PRIVATE_VERSION_NAMED,
+                (None, Some(_)) => PRIVATE_VERSION_KEYLESS_SPLIT,
+                (None, None) => PRIVATE_VERSION_KEYLESS,
+            });
             out.extend_from_slice(&self.ephemeral_pubkey);
             out.extend_from_slice(&self.nonce);
             out.extend_from_slice(&keyless.response_ephemeral);
             out.extend_from_slice(&keyless.commitment.commitment.serialize());
             out.extend_from_slice(&keyless.owner_proof);
+            if let Some(release) = &self.first_release {
+                out.extend_from_slice(&release.serialize());
+            }
             return out;
         }
         out.push(match (&self.split, self.prompt_tokens) {
@@ -392,7 +411,7 @@ impl PrivateRequestEnvelope {
     /// Bytes before the ciphertext — the part of the prompt field bound as associated data.
     pub fn header_len(&self) -> usize {
         if self.keyless.is_some() {
-            return PRIVATE_KEYLESS_HEADER_LEN;
+            return PRIVATE_KEYLESS_HEADER_LEN + self.first_release.as_ref().map_or(0, |r| KeyRelease::serialized_len(r.keys.len()));
         }
         PRIVATE_REQUEST_HEADER_LEN + self.recipients.len() * PRIVATE_RECIPIENT_ENTRY_LEN
     }
@@ -403,6 +422,13 @@ impl PrivateRequestEnvelope {
         let keyless = self.keyless.as_ref().ok_or(PrivateError::Malformed("the envelope names its recipients"))?;
         let context = owner_context(&payload.header_bytes(), &self.nonce, &keyless.response_ephemeral, outpoint);
         keyless.commitment.verify_owner(&context, &keyless.owner_proof)
+    }
+
+    /// The escrow keys the envelope releases its key to, when that release holds the committed key.
+    pub fn named_escrows(&self) -> Option<Vec<[u8; 32]>> {
+        let (keyless, release) = (self.keyless.as_ref()?, self.first_release.as_ref()?);
+        release.verify(&keyless.commitment, &first_release_context(&keyless.owner_proof)).ok()?;
+        Some(release.escrows().copied().collect())
     }
 
     /// The named responders' escrow pubkeys, ascending.
@@ -802,6 +828,7 @@ fn seal_envelope(
         prompt_tokens,
         split: in_parts.then(|| SplitPrompt { sealed_len: 0, parts: Vec::new() }),
         keyless: None,
+        first_release: None,
     };
     for (key, point) in keys.iter().zip(points.iter()) {
         let shared = SharedSecret::new(point, ephemeral_secret);
@@ -844,6 +871,49 @@ pub fn seal_request_keyless(
     prompt_tokens: u32,
     outpoint: &[u8; 36],
 ) -> Result<(AiRequestPayload, Vec<Vec<u8>>, PrivateRequestSecret), PrivateError> {
+    seal_keyless(model_id, max_tokens, inference_reward, priority_fee, prompt, prompt_tokens, outpoint, &[])
+}
+
+/// Largest prompt [`seal_request_named`] takes for `n_escrows` keys.
+pub fn max_named_prompt_len(n_escrows: usize) -> usize {
+    MAX_KEYLESS_PROMPT_LEN.saturating_sub(KeyRelease::serialized_len(n_escrows))
+}
+
+/// [`seal_request_keyless`] that also gives the key to the miners of `escrows`.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_request_named(
+    model_id: [u8; 32],
+    max_tokens: u32,
+    inference_reward: u64,
+    priority_fee: u64,
+    prompt: &[u8],
+    prompt_tokens: u32,
+    outpoint: &[u8; 36],
+    escrows: &[[u8; 32]],
+) -> Result<(AiRequestPayload, PrivateRequestSecret), PrivateError> {
+    if escrows.is_empty() {
+        return Err(PrivateError::Malformed("no recipients"));
+    }
+    let room = max_named_prompt_len(escrows.len());
+    if prompt.len() > room {
+        return Err(PrivateError::PromptTooLarge(prompt.len(), room));
+    }
+    let (request, _, secret) =
+        seal_keyless(model_id, max_tokens, inference_reward, priority_fee, prompt, prompt_tokens, outpoint, escrows)?;
+    Ok((request, secret))
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn seal_keyless(
+    model_id: [u8; 32],
+    max_tokens: u32,
+    inference_reward: u64,
+    priority_fee: u64,
+    prompt: &[u8],
+    prompt_tokens: u32,
+    outpoint: &[u8; 36],
+    escrows: &[[u8; 32]],
+) -> Result<(AiRequestPayload, Vec<Vec<u8>>, PrivateRequestSecret), PrivateError> {
     let max_prompt = MAX_PROMPT_PARTS * PROMPT_PART_LEN - PRIVATE_TAG_LEN;
     if prompt.len() > max_prompt {
         return Err(PrivateError::PromptTooLarge(prompt.len(), max_prompt));
@@ -859,6 +929,8 @@ pub fn seal_request_keyless(
     let commitment = KeyCommitment::new(&secret.key_point(), &e)?;
     let response_ephemeral = seed_scalar(&secret.bytes, INFO_RESPONSE_EPHEMERAL).public_key(SECP256K1).serialize();
     let owner_proof = commitment.prove_owner(&e, &owner_context(&header, &nonce, &response_ephemeral, outpoint))?;
+    let first_release =
+        if escrows.is_empty() { None } else { Some(secret.release_key(&first_release_context(&owner_proof), escrows)?) };
     let in_parts = prompt.len() > MAX_KEYLESS_PROMPT_LEN;
     let mut envelope = PrivateRequestEnvelope {
         ephemeral_pubkey: commitment.ephemeral.serialize(),
@@ -868,6 +940,7 @@ pub fn seal_request_keyless(
         prompt_tokens: Some(prompt_tokens.max(1)),
         split: in_parts.then(|| SplitPrompt { sealed_len: 0, parts: Vec::new() }),
         keyless: Some(KeylessHeader { response_ephemeral, commitment, owner_proof }),
+        first_release,
     };
     let aad = [&header[..], &envelope.header_bytes()].concat();
     let sealed = aead_encrypt(&hkdf(KDF_SALT_V2, &secret.root_key(), &[INFO_PROMPT]), &nonce, prompt, &aad)?;
@@ -915,6 +988,15 @@ pub fn open_request_keyless(
     let prompt = aead_read(&hkdf(KDF_SALT_V2, &root_key, &[INFO_PROMPT]), &envelope.nonce, &sealed, &aad)?;
     let recipient_index = release.escrows().position(|k| *k == responder).ok_or(PrivateError::NotARecipient)?;
     Ok(OpenedRequest { prompt, response_key: ResponseKey { key: response_key_v2(&shared, &root_key, &responder), responder }, recipient_index })
+}
+
+/// [`open_request_keyless`] with the release the request itself carries.
+pub fn open_request_named(payload: &AiRequestPayload, escrow_secret: &[u8; 32]) -> Result<OpenedRequest, PrivateError> {
+    let envelope = PrivateRequestEnvelope::parse(&payload.prompt)?;
+    let (Some(keyless), Some(release)) = (&envelope.keyless, &envelope.first_release) else {
+        return Err(PrivateError::NotARecipient);
+    };
+    open_request_keyless(payload, &[], release, &first_release_context(&keyless.owner_proof), escrow_secret)
 }
 
 /// Responder side: opens a private request with the escrow secret key (the one that signs V2
@@ -1033,6 +1115,11 @@ fn ephemeral_secret_v2(seed: &[u8; 32]) -> SecretKey {
 
 fn root_key_of(key_point: &[u8; 33]) -> [u8; PRIVATE_ROOT_KEY_LEN] {
     hkdf(KDF_SALT_V2, key_point, &[INFO_ROOT])
+}
+
+/// What the release carried by a request is bound to: its owner proof, itself bound to the request.
+fn first_release_context(owner_proof: &[u8; KEY_PROOF_LEN]) -> ReleaseContext {
+    ReleaseContext { request_txid: Sha256::digest(owner_proof).into(), round: 0 }
 }
 
 fn owner_context(header: &[u8; AI_REQUEST_HEADER_LEN], nonce: &[u8; PRIVATE_NONCE_LEN], response: &[u8; 33], outpoint: &[u8; 36]) -> Vec<u8> {
@@ -1180,6 +1267,62 @@ mod tests {
             let late = ReleaseContext { round: 2, ..context };
             assert!(open_request_keyless(&payload, &sealed, &release, &late, &secrets[0]).is_err());
         }
+    }
+
+    #[test]
+    fn a_named_request_is_read_at_once_by_the_named_miners_only() {
+        let secrets: Vec<[u8; 32]> = (1..=5u8).map(|i| [i; 32]).collect();
+        let escrows: Vec<[u8; 32]> = secrets.iter().map(|s| escrow_pubkey_of(s).unwrap()).collect();
+        let (payload, secret) = seal_request_named(MODEL, 64, 1_000, 300_000, b"hello", 25, &[5; 36], &escrows[..3]).unwrap();
+        let payload = AiRequestPayload::deserialize(&payload.serialize()).unwrap();
+        let envelope = PrivateRequestEnvelope::parse(&payload.prompt).unwrap();
+        assert_eq!(envelope.serialize(), payload.prompt);
+        envelope.verify_owner(&payload, &[5; 36]).unwrap();
+        let mut named = escrows[..3].to_vec();
+        named.sort_unstable();
+        assert_eq!(envelope.named_escrows(), Some(named));
+        for s in &secrets[..3] {
+            let opened = open_request_named(&payload, s).unwrap();
+            assert_eq!(opened.prompt, b"hello");
+            let body = seal_response(&opened.response_key, &[9; 32], b"answer");
+            assert_eq!(open_response(&secret, &[9; 32], &escrow_pubkey_of(s).unwrap(), &body).unwrap(), b"answer");
+        }
+        assert!(open_request_named(&payload, &secrets[3]).is_err());
+
+        // Later rounds still take a release of their own.
+        let context = ReleaseContext { request_txid: [9; 32], round: 2 };
+        let release = secret.release_key(&context, &escrows[3..]).unwrap();
+        assert_eq!(open_request_keyless(&payload, &[], &release, &context, &secrets[3]).unwrap().prompt, b"hello");
+
+        // A release of another request, or of another key, names nobody.
+        let (other, _) = seal_request_named(MODEL, 64, 1_000, 300_000, b"hello", 25, &[5; 36], &escrows[..3]).unwrap();
+        let mut mixed = envelope.clone();
+        mixed.first_release = PrivateRequestEnvelope::parse(&other.prompt).unwrap().first_release;
+        assert_eq!(mixed.named_escrows(), None);
+    }
+
+    #[test]
+    fn a_named_request_fills_the_payload_and_parses_strictly() {
+        let escrows: Vec<[u8; 32]> = (1..=3u8).map(|i| escrow_pubkey_of(&[i; 32]).unwrap()).collect();
+        let room = max_named_prompt_len(3);
+        let seal = |len: usize| seal_request_named(MODEL, 64, 1_000, 300_000, &vec![b'p'; len], 25, &[5; 36], &escrows);
+        let (payload, _) = seal(room).unwrap();
+        assert_eq!(payload.serialize().len(), MAX_AI_REQUEST_PAYLOAD_LEN_H19);
+        assert_eq!(open_request_named(&payload, &[1; 32]).unwrap().prompt.len(), room);
+        assert!(seal(room + 1).is_err());
+        let prompt = seal(5).unwrap().0.prompt;
+        let end = PRIVATE_KEYLESS_HEADER_LEN + KeyRelease::serialized_len(3);
+        for len in [PRIVATE_KEYLESS_HEADER_LEN, end - 1, end, end + 4 + PRIVATE_TAG_LEN - 1] {
+            assert!(PrivateRequestEnvelope::parse(&prompt[..len]).is_err(), "{len}");
+        }
+        for n in [0u8, 129] {
+            let mut bad = prompt.clone();
+            bad[PRIVATE_KEYLESS_HEADER_LEN] = n;
+            assert!(PrivateRequestEnvelope::parse(&bad).is_err());
+        }
+        let mut fewer = prompt;
+        fewer[PRIVATE_KEYLESS_HEADER_LEN] = 2;
+        assert!(PrivateRequestEnvelope::parse(&fewer).map_or(true, |e| e.named_escrows().is_none()));
     }
 
     #[test]
@@ -1479,7 +1622,7 @@ mod tests {
         let good = payload.prompt.clone();
 
         let mut bad = good.clone();
-        bad[4] = 6;
+        bad[4] = 7;
         assert_eq!(PrivateRequestEnvelope::parse(&bad), Err(PrivateError::Malformed("unsupported version")));
 
         let mut bad = good.clone();

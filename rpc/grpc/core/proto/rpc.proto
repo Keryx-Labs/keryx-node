@@ -1208,10 +1208,12 @@ message ServiceProviderMessage {
   string modelId = 2;
   string identity = 3;
   string escrowPubkey = 4;
+  uint64 blocks = 5;
 }
 
 message GetServiceProvidersRequestMessage {
   optional uint64 windowDaa = 1;
+  bool withBlocks = 2;
 }
 
 message GetServiceProvidersResponseMessage {

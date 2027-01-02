@@ -1203,7 +1203,7 @@ mod mockery {
 
     impl Mock for GetServiceProvidersRequest {
         fn mock() -> Self {
-            GetServiceProvidersRequest { window_daa: Some(18_000) }
+            GetServiceProvidersRequest { window_daa: Some(18_000), with_blocks: true }
         }
     }
 
@@ -1213,7 +1213,7 @@ mod mockery {
         fn mock() -> Self {
             GetServiceProvidersResponse {
                 virtual_daa_score: mock(),
-                providers: vec![RpcServiceProvider { tier: 2, model_id: mock(), identity: mock(), escrow_pubkey: mock() }],
+                providers: vec![RpcServiceProvider { tier: 2, model_id: mock(), identity: mock(), escrow_pubkey: mock(), blocks: 7 }],
             }
         }
     }

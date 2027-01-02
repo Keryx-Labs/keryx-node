@@ -477,7 +477,7 @@ pub trait RpcApi: Sync + Send + AnySync {
     /// Service-eligible responders per tier at the current sink: identity and escrow key — the
     /// keys a private-inference request is sealed to. `window_daa` widens the eligibility window.
     async fn get_service_providers(&self, window_daa: Option<u64>) -> RpcResult<GetServiceProvidersResponse> {
-        self.get_service_providers_call(None, GetServiceProvidersRequest { window_daa }).await
+        self.get_service_providers_call(None, GetServiceProvidersRequest { window_daa, with_blocks: false }).await
     }
     async fn get_service_providers_call(
         &self,

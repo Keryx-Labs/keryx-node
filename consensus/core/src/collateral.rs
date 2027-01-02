@@ -364,6 +364,9 @@ pub struct TraceInputs<'a> {
     pub prompt_tokens: &'a [([u8; 32], u32)],
     /// Key commitments of the accepted keyless requests.
     pub key_requests: &'a [([u8; 32], KeyCommitmentBytes)],
+    /// Escrow keys (ascending) the accepted keyless requests already gave their key to, and the
+    /// block that carried each.
+    pub named: &'a [([u8; 32], Vec<Hash>, Hash)],
     /// Key releases accepted by this block.
     pub key_releases: &'a [KeyReleaseEvent],
     /// Whether the release at an index of `key_releases` holds the key a commitment commits to.
@@ -1183,6 +1186,61 @@ pub fn draw_service_miners(
     drawn
 }
 
+/// Identities a requester may name, in order of rank, for the cohort may move before acceptance.
+pub const NAMED_MINERS_SLACK: usize = 2 * SERVICE_DRAW_MINERS;
+/// Domain separator of the rank of the miners a requester names.
+pub const NAMED_MINERS_DOMAIN: &[u8] = b"KeryxNamedMinersV1";
+
+/// The identities of `pool` by rank for a request seeded with `seed`: each takes the lowest of one
+/// hash per block it produced.
+pub fn rank_named_miners(seed: &PrivateCohortSeed, pool: &[(Hash, Hash, u64)]) -> Vec<Hash> {
+    let mut blocks: std::collections::BTreeMap<Hash, u64> = Default::default();
+    for (id, _, n) in pool {
+        *blocks.entry(*id).or_default() += n;
+    }
+    let mut ranked: Vec<([u8; 32], Hash)> = blocks
+        .into_iter()
+        .map(|(id, n)| {
+            let mut prefix = blake2b_simd::Params::new().hash_length(32).to_state();
+            prefix.update(NAMED_MINERS_DOMAIN);
+            prefix.update(seed);
+            prefix.update(&id.as_bytes());
+            let ticket = |i: u64| <[u8; 32]>::try_from(prefix.clone().update(&i.to_le_bytes()).finalize().as_bytes()).unwrap();
+            ((0..n.max(1)).map(ticket).min().unwrap(), id)
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The `(identity, escrow key)` pairs a request seeded with `seed` gives its key to. Sorted.
+pub fn named_miners(seed: &PrivateCohortSeed, pool: &[(Hash, Hash, u64)]) -> Vec<(Hash, Hash)> {
+    let first: Vec<Hash> = rank_named_miners(seed, pool).into_iter().take(SERVICE_DRAW_MINERS).collect();
+    key_holders(pool.iter().filter(|(id, _, _)| first.contains(id)).copied().collect())
+}
+
+/// The miners of `pool` the keys `escrows` (ascending) name for a request seeded with `seed`;
+/// `None` when they are not miners its requester may name.
+fn accepted_named_miners(seed: &PrivateCohortSeed, pool: Vec<(Hash, Hash, u64)>, escrows: &[Hash]) -> Option<Vec<(Hash, Hash)>> {
+    let ranked = rank_named_miners(seed, &pool);
+    let wanted = ranked.len().min(SERVICE_DRAW_MINERS);
+    let named: std::collections::BTreeSet<Hash> =
+        pool.iter().filter(|(_, escrow, _)| escrows.binary_search(escrow).is_ok()).map(|(id, _, _)| *id).collect();
+    if named.len() > SERVICE_DRAW_MINERS || !named.iter().all(|id| ranked.iter().take(NAMED_MINERS_SLACK).any(|r| r == id)) {
+        return None;
+    }
+    let holders = key_holders(pool.into_iter().filter(|(id, _, _)| named.contains(id)).collect());
+    // A miner whose keys are not all named is not bound to answer.
+    let kept: Vec<(Hash, Hash)> = holders
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|keys| keys.iter().all(|(_, escrow)| escrows.binary_search(escrow).is_ok()))
+        .flatten()
+        .copied()
+        .collect();
+    let identities = kept.chunk_by(|a, b| a.0 == b.0).count();
+    (identities > 0 && identities + 1 >= wanted).then_some(kept)
+}
+
 /// Seed of the reward draw of `request_hash` closed by the chain block `chain_hash`.
 pub fn reward_draw_seed(chain_hash: &Hash, request_hash: &[u8; 32]) -> [u8; 32] {
     let mut hasher = blake2b_simd::Params::new().hash_length(32).to_state();
@@ -1334,6 +1392,8 @@ pub struct ServiceProvider {
     pub model_id: [u8; 32],
     pub identity: Hash,
     pub escrow_pubkey: [u8; 32],
+    /// Blocks of the window announcing this key.
+    pub blocks: u64,
 }
 
 /// Display snapshot of the currently eligible responders per tier (`getServiceProviders`).
@@ -1422,6 +1482,11 @@ struct RequestKey {
 }
 
 impl RequestKey {
+    /// Whether the first miners hold the key from the request itself and only wait to be armed.
+    fn is_named(&self) -> bool {
+        self.round == 1 && self.awaited.is_some() && self.block.is_some()
+    }
+
     fn awaited_escrows(&self) -> Vec<Hash> {
         let mut escrows: Vec<Hash> = self.awaited.iter().flat_map(|(_, miners)| miners.iter().map(|(_, escrow)| *escrow)).collect();
         escrows.sort_unstable();
@@ -2107,6 +2172,9 @@ impl ServiceLedger {
 
         let mut released: std::collections::BTreeSet<[u8; 32]> = Default::default();
         if let Some(tr) = traces {
+            for (rh, escrows, block) in tr.named {
+                self.take_named_miners(rh, escrows, *block, tr, daa);
+            }
             for (i, ev) in tr.key_releases.iter().enumerate() {
                 if self.key_release_awaited(&ev.request_hash, ev.round, &ev.escrows) != Some(true) || released.contains(&ev.request_hash) {
                     continue;
@@ -2430,6 +2498,7 @@ impl ServiceLedger {
                     let awaited = req.key.as_ref().and_then(|key| key.awaited.as_ref());
                     if let Some((since, _)) = awaited
                         && !released.contains(&rh)
+                        && !req.key.as_ref().is_some_and(RequestKey::is_named)
                     {
                         if daa > since + KEY_RELEASE_WINDOW_DAA {
                             self.pending.remove(&rh);
@@ -2456,7 +2525,11 @@ impl ServiceLedger {
                     let key = self.pending.get_mut(&rh).unwrap().key.as_mut();
                     let drawn = match key {
                         Some(key) => {
+                            let named = key.is_named() && !released.contains(&rh);
                             if key.awaited.take().is_some() {
+                                if named {
+                                    key.block = None;
+                                }
                                 drawn
                             } else {
                                 // A control request awaits its key for the whole cohort.
@@ -3045,13 +3118,13 @@ impl ServiceLedger {
     /// (ascending); `None` when the request is not pending.
     pub fn key_release_awaited(&self, request_hash: &[u8; 32], round: u8, escrows: &[Hash]) -> Option<bool> {
         let key = self.pending.get(request_hash)?.key.as_ref();
-        Some(key.is_some_and(|key| key.awaited.is_some() && key.round == round && key.awaited_escrows() == escrows))
+        Some(key.is_some_and(|key| key.awaited.is_some() && !key.is_named() && key.round == round && key.awaited_escrows() == escrows))
     }
 
     /// The release a pending keyless request awaits, if any.
     pub fn awaited_key(&self, request_hash: &[u8; 32]) -> Option<AwaitedKey> {
         let key = self.pending.get(request_hash)?.key.as_ref()?;
-        let (since, _) = key.awaited.as_ref()?;
+        let (since, _) = key.awaited.as_ref().filter(|_| !key.is_named())?;
         Some(AwaitedKey { round: key.round, escrows: key.awaited_escrows(), deadline_daa: since + KEY_RELEASE_WINDOW_DAA })
     }
 
@@ -3068,7 +3141,7 @@ impl ServiceLedger {
 
     /// Round and carrying block of the last key release accepted for a pending request.
     pub fn key_release_block(&self, request_hash: &[u8; 32]) -> Option<(u8, Hash)> {
-        let key = self.pending.get(request_hash)?.key.as_ref()?;
+        let key = self.pending.get(request_hash)?.key.as_ref().filter(|key| !key.is_named())?;
         let round = if key.awaited.is_some() { key.round - 1 } else { key.round };
         key.block.map(|block| (round, block))
     }
@@ -3440,6 +3513,29 @@ impl ServiceLedger {
             return Some(key_holders(pool));
         }
         Some(pool.into_iter().map(|(id, escrow, _)| (id, escrow)).collect())
+    }
+
+    /// Makes the miners that hold the key of `rh` from the request itself its first round. A list its
+    /// requester may not name, or of miners that cannot take it, leaves the request to the draw.
+    fn take_named_miners(&mut self, rh: &[u8; 32], escrows: &[Hash], block: Hash, tr: &TraceInputs, daa: u64) {
+        let (Some(pool), Some(req)) = (tr.service_draw, self.pending.get(rh)) else { return };
+        let fresh = req.accepted_daa == daa && req.audit.is_none() && req.parts.is_none();
+        if !fresh || !req.service_draw.as_ref().is_some_and(|d| d.round == 0) || !req.key.as_ref().is_some_and(|k| k.round == 0) {
+            return;
+        }
+        let attention = (tr.tier)(req.tier, req.accepted_daa).is_some_and(|rules| rules.attention);
+        let Some(mut miners) = accepted_named_miners(&req.cohort_seed, pool(req.tier), escrows) else { return };
+        let (busy, full) = (self.busy_miners(), self.audit_bound_miners(rh, daa, attention));
+        miners.retain(|(id, _)| !busy.contains(id) && !full.contains(id));
+        if miners.is_empty() {
+            return;
+        }
+        let mut drawn: Vec<Hash> = miners.iter().map(|(id, _)| *id).collect();
+        drawn.dedup();
+        let req = self.pending.get_mut(rh).unwrap();
+        req.service_draw = Some(ServiceDraw { checked: true, round: 1, drawn });
+        let key = req.key.as_mut().unwrap();
+        (key.round, key.awaited, key.block) = (1, Some((daa, miners)), Some(block));
     }
 
     /// Identities whose open audits and unanswered requests leave no room inside
@@ -6672,6 +6768,7 @@ mod tests {
                     prompt_parts: &[],
                     prompt_tokens: &[],
                     key_requests: &[],
+                    named: &[],
                     key_releases: &[],
                     key_release_valid: &|_, _| false,
                     untraced_silence: false,
@@ -7318,6 +7415,7 @@ mod tests {
                     prompt_parts: &[],
                     prompt_tokens: &[],
                     key_requests: &[],
+                    named: &[],
                     key_releases: &[],
                     key_release_valid: &|_, _| false,
                     untraced_silence: false,
@@ -8245,6 +8343,8 @@ mod tests {
             /// Commitments of the keyless requests; a release is valid when its block starts with
             /// the same byte.
             key_requests: Vec<([u8; 32], KeyCommitmentBytes)>,
+            /// Keys given by the requests themselves.
+            named: Vec<([u8; 32], Vec<Hash>, Hash)>,
             /// Releases accepted by the next folds.
             key_releases: Vec<KeyReleaseEvent>,
             /// Tier of the requests.
@@ -8278,6 +8378,7 @@ mod tests {
                     prompt_parts: Vec::new(),
                     prompt_tokens: Vec::new(),
                     key_requests: Vec::new(),
+                    named: Vec::new(),
                     key_releases: Vec::new(),
                     tier: 0,
                 }
@@ -8347,6 +8448,7 @@ mod tests {
                     prompt_parts: &self.prompt_parts,
                     prompt_tokens: &self.prompt_tokens,
                     key_requests: &self.key_requests,
+                    named: &self.named,
                     key_releases: &self.key_releases,
                     key_release_valid: &|commitment, i| commitment[0] == self.key_releases[i].block.as_bytes()[0],
                     untraced_silence: self.untraced_silence,
@@ -9060,6 +9162,126 @@ mod tests {
                 assert_eq!(net.ledger.key_release_block(&RH), Some((1, good.block)));
                 assert_eq!(net.ledger.key_release_awaited(&RH, 1, &good.escrows), Some(false));
             }
+        }
+
+        fn weighted(n: u8) -> Vec<(Hash, Hash, u64)> {
+            (1..=n).map(|i| (id(i), id(i), 1)).collect()
+        }
+
+        /// Names the miners ranked `at` for the next request of `net`.
+        fn name(net: &mut Net, n: u8, at: &[usize]) -> Vec<Hash> {
+            let ranked = rank_named_miners(&[0; 36], &weighted(n));
+            let mut named: Vec<Hash> = at.iter().map(|i| ranked[*i]).collect();
+            named.sort_unstable();
+            net.recipients = Vec::new();
+            net.named = vec![(RH, named.clone(), Hash::from_bytes([7; 32]))];
+            named
+        }
+
+        #[test]
+        fn a_named_request_is_armed_by_the_next_block_whatever_its_hash() {
+            for hash in [2u8, 3, 4] {
+                let mut net = keyless_net(10);
+                let named = name(&mut net, 10, &[0, 1, 2]);
+                net.fold(100, chain(hash), &[(RH, 256)], &[]);
+                assert_eq!(net.ledger.awaited_key(&RH), None, "nothing to release");
+                assert_eq!(net.ledger.next_key_round(&RH), None);
+                let pending = net.ledger.pending.clone();
+                let snap = ServiceLedgerSnapshot::from_bytes(&net.ledger.snapshot().to_bytes()).unwrap();
+                net.ledger.restore_snapshot(&snap);
+                assert_eq!(net.ledger.pending, pending);
+                net.named.clear();
+                net.fold(101, chain(hash + 10), &[], &[]);
+                assert_eq!(cohort(&net, &RH), named);
+                assert_eq!(net.ledger.key_release_block(&RH), None);
+                // Nobody answers: other miners are drawn, and await their key.
+                let mut daa = net.window_end(&RH) + 1;
+                assert_eq!(Net::struck(&net.fold(daa, chain(hash), &[], &[])), named);
+                while net.ledger.awaited_key(&RH).is_none() {
+                    daa += 1;
+                    net.fold(daa, chain(hash), &[], &[]);
+                }
+                let next = net.ledger.awaited_key(&RH).unwrap();
+                assert_eq!(next.round, 2);
+                assert!(next.escrows.iter().all(|e| !named.contains(e)));
+            }
+        }
+
+        #[test]
+        fn a_list_its_requester_may_not_name_is_left_to_the_draw() {
+            // Two of three, or others of the first ranks, still stand.
+            for (at, stands) in [
+                (&[0usize, 1][..], true),
+                (&[1, 4, 5], true),
+                (&[0], false),
+                (&[0, 1, 9], false),
+                (&[0, 1, 2, 3], false),
+            ] {
+                let mut net = keyless_net(10);
+                let named = name(&mut net, 10, at);
+                net.fold(100, chain(2), &[(RH, 256)], &[]);
+                net.named.clear();
+                net.fold(101, chain(3), &[], &[]);
+                assert_eq!(cohort(&net, &RH), if stands { named } else { Vec::new() }, "{at:?}");
+                (102..=112).for_each(|daa| { net.fold(daa, chain(3), &[], &[]); });
+                assert_eq!(net.ledger.awaited_key(&RH).map(|k| k.round), (!stands).then_some(1), "{at:?}");
+            }
+        }
+
+        #[test]
+        fn a_named_miner_answers_for_every_key_it_was_named_with_only() {
+            let seed = [1; 36];
+            let mut pool = weighted(6);
+            pool.push((id(1), id(101), 9));
+            pool.push((id(2), id(102), 9));
+            let named = named_miners(&seed, &pool);
+            let mut escrows: Vec<Hash> = named.iter().map(|(_, e)| *e).collect();
+            escrows.sort_unstable();
+            assert_eq!(accepted_named_miners(&seed, pool.clone(), &escrows), Some(named.clone()));
+            // A miner with a key left out is not bound; with two left out the list falls.
+            let twofold = vec![(id(1), id(1), 50), (id(1), id(101), 50), (id(2), id(2), 50), (id(3), id(3), 50)];
+            let without = |gone: &[Hash]| {
+                let mut kept: Vec<Hash> = twofold.iter().map(|p| p.1).filter(|e| !gone.contains(e)).collect();
+                kept.sort_unstable();
+                accepted_named_miners(&seed, twofold.clone(), &kept)
+            };
+            assert_eq!(without(&[]).unwrap().len(), 4);
+            assert_eq!(without(&[id(101)]), Some(vec![(id(2), id(2)), (id(3), id(3))]));
+            assert_eq!(without(&[id(101), id(2)]), None);
+        }
+
+        #[test]
+        fn the_rank_follows_the_blocks_produced_and_moves_little() {
+            let pool: Vec<(Hash, Hash, u64)> = vec![(id(1), id(1), 300), (id(2), id(2), 100), (id(3), id(3), 100), (id(4), id(4), 100)];
+            let grown: Vec<(Hash, Hash, u64)> = pool.iter().map(|(a, b, n)| (*a, *b, n + 3)).collect();
+            let split: Vec<(Hash, Hash, u64)> = pool.iter().flat_map(|(a, b, n)| [(*a, *b, n / 2), (*a, id(99), n - n / 2)]).collect();
+            let (mut first, mut moved) = (0, 0);
+            for i in 0..600u32 {
+                let mut seed = [0u8; 36];
+                seed[..4].copy_from_slice(&i.to_le_bytes());
+                let ranked = rank_named_miners(&seed, &pool);
+                first += (ranked[0] == id(1)) as u32;
+                moved += (ranked != rank_named_miners(&seed, &grown)) as u32;
+                assert_eq!(ranked, rank_named_miners(&seed, &split), "keys do not add weight");
+            }
+            assert!((240..360).contains(&first), "{first}");
+            assert!(moved < 60, "{moved}");
+        }
+
+        #[test]
+        fn a_busy_miner_is_not_bound_by_its_name() {
+            let mut net = keyless_net(10);
+            let named = name(&mut net, 10, &[0, 1, 2]);
+            let held: Vec<[u8; 32]> = (1..=SERVICE_DRAW_BUSY_REQUESTS as u8).map(|i| [0xB0 + i; 32]).collect();
+            for rh in &held {
+                let audit = Audit { cohort: vec![named[0]], delegations: vec![(named[0], named[0])], responded: vec![], window_end_daa: 1_000, v3: None };
+                net.fold(99, chain(1), &[(*rh, 256)], &[]);
+                net.ledger.pending.get_mut(rh).unwrap().audit = Some(audit);
+            }
+            net.fold(100, chain(2), &[(RH, 256)], &[]);
+            net.named.clear();
+            net.fold(101, chain(3), &[], &[]);
+            assert_eq!(cohort(&net, &RH), named[1..]);
         }
 
         #[test]

@@ -3261,12 +3261,12 @@ pub const REWARD_GRID: crate::reward_grid::RewardGridParams = crate::reward_grid
     model_lock: 864_000,
 };
 
-/// Testnet notices, in the proportion of its finality depth.
+/// Testnet notices, short enough to try a publication.
 pub const TESTNET_REWARD_GRID: crate::reward_grid::RewardGridParams = crate::reward_grid::RewardGridParams {
-    tier_notice: 24_000,
-    holder_notice: 24_000,
-    model_notice: 24_000,
-    model_lock: 12_000,
+    tier_notice: 3_000,
+    holder_notice: 3_000,
+    model_notice: 3_000,
+    model_lock: 1_500,
     ..REWARD_GRID
 };
 

@@ -1,6 +1,6 @@
 use crate::imports::*;
 use keryx_consensus_core::collateral::{
-    KEY_RELEASE_WINDOW_DAA, PrivateCohortSeed, SERVICE_DRAW_ROUNDS, private_cohort_rank, private_cohort_seed, private_target_cohort,
+    KEY_RELEASE_WINDOW_DAA, PrivateCohortSeed, SERVICE_DRAW_ROUNDS, named_miners, private_cohort_rank, private_cohort_seed, private_target_cohort,
 };
 use keryx_consensus_core::config::params::{
     CERNO_27B_MODEL_ID, GEMMA_4_26B_A4B_SMALL_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
@@ -19,7 +19,7 @@ use keryx_consensus_core::tx::{
 use keryx_inference::key_release::ReleaseContext;
 use keryx_inference::{
     AiKeyRelease, AiRequestPart, AiResponsePayload, INFERENCE_REWARD_TOKEN_STEP, INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
-    PrivateRequestSecret, open_response, seal_request, seal_request_h19, seal_request_keyless, seal_request_v1,
+    PrivateRequestSecret, max_named_prompt_len, open_response, seal_request, seal_request_h19, seal_request_keyless, seal_request_named, seal_request_v1,
 };
 use keryx_rpc_core::{RpcHash, RpcTransaction};
 use keryx_txscript::pay_to_address_script;
@@ -65,7 +65,7 @@ const DEFAULT_MAX_TOKENS: u32 = 256;
 const OPTION_TOKENS: u32 = 8;
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
 /// DAA score a draw is left to settle for before the key is released to it.
-const KEY_RELEASE_DEPTH_DAA: u64 = 100;
+const KEY_RELEASE_DEPTH_DAA: u64 = 20;
 /// Window of the providers a request is sealed to beyond the current cohort (~30 min at 10 BPS),
 /// so miners that return before the request arms can read it too.
 const SEAL_WINDOW_DAA: u64 = 18_000;
@@ -311,11 +311,19 @@ impl Inference {
         let seed = private_cohort_seed(&TransactionOutpoint::from(&selected[0].outpoint));
         let keyless = params.key_release_activation.is_active(daa);
         let recipients = if keyless { Vec::new() } else { cohort_recipients(ctx, &model_id, &seed).await? };
+        // Without miners to name, or with a prompt too long to name them, the key waits for the draw.
+        let mut named = if keyless { miners_to_name(ctx, &model_id, &seed).await? } else { Vec::new() };
+        if plain.len() > max_named_prompt_len(named.len()) {
+            named.clear();
+        }
 
         // Seal the prompt: only the escrow keys it is sealed to, or released to once drawn, can open
         // it, and only this secret opens the answers.
         let seal = if params.verifiable_inference_activation.is_active(daa) { seal_request } else { seal_request_v1 };
-        let (payload, parts, secret) = if keyless {
+        let (payload, parts, secret) = if !named.is_empty() {
+            seal_request_named(model_id, max_tokens, reward, fee, plain, prompt_tokens, &seed, &named)
+                .map(|(payload, secret)| (payload, Vec::new(), secret))
+        } else if keyless {
             seal_request_keyless(model_id, max_tokens, reward, fee, plain, prompt_tokens, &seed)
         } else if h19 {
             seal_request_h19(model_id, max_tokens, reward, fee, plain, prompt_tokens, &recipients)
@@ -368,7 +376,9 @@ impl Inference {
             sompi_to_kaspa_string(reward),
             sompi_to_kaspa_string(fee)
         );
-        if !keyless {
+        if !named.is_empty() {
+            tprintln!(ctx, "  sealed to  : {} escrow keys of the miners named", named.len());
+        } else if !keyless {
             tprintln!(ctx, "  sealed to  : {} escrow keys of the tier cohort", recipients.len());
         }
         tprintln!(ctx, "  since block: {since}");
@@ -391,7 +401,7 @@ impl Inference {
         }
         tprintln!(ctx, "");
         if keyless {
-            tprintln!(ctx, "Keep this command running until the answer: it sends the key to the miners drawn.");
+            tprintln!(ctx, "Keep this command running until the answer: it sends the key to any miners drawn later.");
         }
         tprintln!(ctx, "Fetch the answer later with: inference fetch {request_id} {} --since {since}", secret.to_hex());
 
@@ -835,6 +845,21 @@ fn option_label(kind: QuestionType, option: &DecisionOption) -> String {
         QuestionType::Choice if option.description.is_empty() => option.key.clone(),
         QuestionType::Choice => format!("{}: {}", option.key, option.description),
     }
+}
+
+/// The escrow keys of the miners a request seeded with `seed` names, ascending.
+async fn miners_to_name(ctx: &Arc<KaspaCli>, model_id: &[u8; 32], seed: &PrivateCohortSeed) -> Result<Vec<[u8; 32]>> {
+    let request = keryx_rpc_core::GetServiceProvidersRequest { window_daa: None, with_blocks: true };
+    let resp = ctx.wallet().rpc_api().get_service_providers_call(None, request).await?;
+    let pool: Vec<(RpcHash, RpcHash, u64)> = resp
+        .providers
+        .iter()
+        .filter(|p| p.model_id.as_bytes() == *model_id && p.blocks > 0)
+        .map(|p| (p.identity, p.escrow_pubkey, p.blocks))
+        .collect();
+    let mut escrows: Vec<[u8; 32]> = named_miners(seed, &pool).iter().map(|(_, escrow)| escrow.as_bytes()).collect();
+    escrows.sort_unstable();
+    Ok(escrows)
 }
 
 /// The escrow keys a request for `model_id` seeded with `seed` is sealed to: the target cohort of

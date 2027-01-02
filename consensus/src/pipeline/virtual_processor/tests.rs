@@ -1070,13 +1070,13 @@ async fn a_template_drops_a_request_the_price_outran() {
 #[tokio::test]
 async fn the_key_of_a_request_is_released_to_the_drawn_miners() {
     use keryx_consensus_core::api::args::TransactionValidationArgs;
-    use keryx_consensus_core::collateral::{KeyReleaseUse, private_cohort_seed};
+    use keryx_consensus_core::collateral::{KeyReleaseUse, named_miners, private_cohort_seed};
     use keryx_consensus_core::config::params::{KRX_RATE_INITIAL, POM_TIERS_H19, inference_price_h19};
     use keryx_consensus_core::pom::PomProof;
     use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART};
     use keryx_consensus_core::tx::{MutableTransaction, TransactionInput, TransactionOutput};
     use keryx_inference::key_release::ReleaseContext;
-    use keryx_inference::{AiKeyRelease, open_request_keyless, seal_request_keyless};
+    use keryx_inference::{AiKeyRelease, open_request_keyless, open_request_named, seal_request_keyless, seal_request_named};
 
     const TIER: u8 = 5;
     const MINERS: u8 = 5;
@@ -1186,6 +1186,39 @@ async fn the_key_of_a_request_is_released_to_the_drawn_miners() {
         assert_eq!(tc.awaited_response_deadline(&request_hash, &key).is_some(), drawn);
         let opened = open_request_keyless(&payload, &[], &release.release, &release.context, &[i; 32]);
         assert_eq!(opened.map(|o| o.prompt.clone()).ok(), drawn.then(|| prompt.to_vec()));
+    }
+
+    // A request that names its miners is armed for them by the next block, without a release.
+    let (outpoint, entry) = tc
+        .get_virtual_utxos(None, 1_000, false)
+        .into_iter()
+        .find(|(o, e)| e.script_public_key == spk(1) && *o != outpoint && e.amount > reward + fee)
+        .unwrap();
+    let seed = private_cohort_seed(&outpoint);
+    let pool: Vec<_> = tc
+        .get_service_providers(None)
+        .providers
+        .iter()
+        .filter(|p| p.tier == TIER)
+        .map(|p| (p.identity, Hash::from_bytes(p.escrow_pubkey), p.blocks))
+        .collect();
+    let named: Vec<[u8; 32]> = named_miners(&seed, &pool).iter().map(|(_, escrow)| escrow.as_bytes()).collect();
+    assert_eq!(named.len(), 3);
+    let (payload, _) = seal_request_named(model, 256, reward, fee, &prompt, 1_000, &seed, &named).unwrap();
+    let vault = ScriptPublicKey::new(0, ScriptVec::from_slice(&keryx_inference::INFERENCE_VAULT_SCRIPT[..]));
+    let outputs = vec![TransactionOutput::new(entry.amount - reward - fee, spk(1)), TransactionOutput::new(reward, vault)];
+    let tx = Transaction::new(TX_VERSION, vec![TransactionInput::new(outpoint, vec![], 0, 0)], outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.serialize());
+    let mut mtx = MutableTransaction::from_tx(tx);
+    tc.validate_mempool_transaction(&mut mtx, &TransactionValidationArgs::new(None)).unwrap();
+    let request_hash = mtx.tx.id().as_bytes();
+    mine(vec![mtx.tx.as_ref().clone()]).await;
+    mine(vec![]).await;
+    mine(vec![]).await;
+    assert_eq!(tc.get_awaited_key(&request_hash), None);
+    for i in 1..=MINERS {
+        let key = keryx_inference::escrow_pubkey_of(&[i; 32]).unwrap();
+        assert_eq!(tc.awaited_response_deadline(&request_hash, &key).is_some(), named.contains(&key));
+        assert_eq!(open_request_named(&payload, &[i; 32]).is_ok(), named.contains(&key));
     }
     tc.shutdown(handles);
 }
