@@ -126,6 +126,9 @@ pub fn verify_engram_point(tier: &crate::verify::TierCtx, ctx: &crate::chain::Ch
     };
     let kv = open_entry(tier, &op.kv, e.kv as u64)?;
     let n = hc.n_hc as u64;
+    if !crate::chain::HC_STREAMS.contains(&n) {
+        return Err(Fail::Manifest);
+    }
     let dim = kv.m.checked_div(n + 1).filter(|&x| x > 0 && x * (n + 1) == kv.m).ok_or(Fail::Manifest)?;
     let per = (4 * dim).checked_div(B3_CHUNK as u64).filter(|&p| p > 0 && p * B3_CHUNK as u64 == 4 * dim).ok_or(Fail::Manifest)?;
     if kv.role != manifest::ROLE_PRODUCT || op.x.len() as u64 != per || op.key.len() as u64 != per {

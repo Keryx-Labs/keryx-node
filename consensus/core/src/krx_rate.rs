@@ -105,12 +105,17 @@ impl KrxRates {
     }
 }
 
-/// `(inference_reward, priority_fee)`, in sompi, of `units` prompt tokens at `per_kilotoken`
-/// (1e-8 USD per 1 000 tokens) and `rate`: nine tenths to the responder, one tenth burned.
-pub fn price_at_rate(per_kilotoken: u64, units: u64, rate: u64) -> (u64, u64) {
+/// Price, in sompi, of `units` prompt tokens at `per_kilotoken` (1e-8 USD per 1 000 tokens) and `rate`.
+pub fn full_price_at_rate(per_kilotoken: u64, units: u64, rate: u64) -> u64 {
     const SCALE: u128 = RATE_UNITS_PER_USD as u128 / 1_000;
     let price = (per_kilotoken as u128 * units as u128).saturating_mul(SCALE).div_ceil(rate.max(1) as u128);
-    let price = price.min(u64::MAX as u128) as u64;
+    price.min(u64::MAX as u128) as u64
+}
+
+/// [`full_price_at_rate`] as `(inference_reward, priority_fee)`: nine tenths to the responder, one
+/// tenth burned.
+pub fn price_at_rate(per_kilotoken: u64, units: u64, rate: u64) -> (u64, u64) {
+    let price = full_price_at_rate(per_kilotoken, units, rate);
     let fee = price.div_ceil(10);
     (price - fee, fee)
 }

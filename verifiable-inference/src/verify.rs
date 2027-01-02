@@ -122,7 +122,8 @@ pub(crate) fn open_expert_row(tier: &TierCtx, entry: &Entry, r: &ChunkRange, exp
         return Err(Fail::Shape);
     }
     let rb = entry.row_bytes as u64;
-    open_bytes(tier, entry, r, (exp * entry.m + row) * rb, rb)
+    let at = exp.checked_mul(entry.m).and_then(|r| r.checked_add(row)?.checked_mul(rb)).ok_or(Fail::Shape)?;
+    open_bytes(tier, entry, r, at, rb)
 }
 
 pub(crate) fn open_row(tier: &TierCtx, entry: &Entry, r: &ChunkRange, row: u64) -> Result<Vec<u8>, Fail> {
@@ -130,7 +131,7 @@ pub(crate) fn open_row(tier: &TierCtx, entry: &Entry, r: &ChunkRange, row: u64) 
         return Err(Fail::Shape);
     }
     let rb = entry.row_bytes as u64;
-    open_bytes(tier, entry, r, row * rb, rb)
+    open_bytes(tier, entry, r, row.checked_mul(rb).ok_or(Fail::Shape)?, rb)
 }
 
 /// Batch size the traced run computes position `t` with.

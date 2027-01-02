@@ -65,6 +65,8 @@ pub struct HcTier {
     pub m_t: Hash,
     /// Single-pass mixes: each half reads the `pre` of the mix before it.
     pub lag: bool,
+    /// The FFN product is a pair of routed experts, both active.
+    pub experts: bool,
 }
 
 pub struct Position {
@@ -96,6 +98,12 @@ pub struct Faults {
     pub post_as_pre: bool,
     /// Under single-pass mixes, each half reads the `pre` of its own mix.
     pub own_pre: bool,
+    /// The FFN output is left out of the residual combination.
+    pub dropped_ffn: bool,
+    /// Factor on the residual after the first attention half; 0 = none.
+    pub inflated: f32,
+    /// Every expert commits its own copy of the input.
+    pub own_rows: bool,
 }
 
 impl Default for HcTier {
@@ -111,6 +119,25 @@ impl HcTier {
 
     /// A tier of single-pass mixes when `lag`.
     pub fn with_lag(lag: bool) -> Self {
+        Self::with_embd_scale(lag, 0.02)
+    }
+
+    /// A tier whose embedding rows are quantized at `embd_scale`.
+    pub fn with_embd_scale(lag: bool, embd_scale: f32) -> Self {
+        Self::with_scales(lag, embd_scale, 0.0)
+    }
+
+    /// A tier whose FFN product is routed to two experts.
+    pub fn with_experts() -> Self {
+        Self::build(false, 0.02, 0.0, true)
+    }
+
+    /// [`Self::with_embd_scale`], with `pre_shift` added to the logits of the input mix weights.
+    pub fn with_scales(lag: bool, embd_scale: f32, pre_shift: f32) -> Self {
+        Self::build(lag, embd_scale, pre_shift, false)
+    }
+
+    fn build(lag: bool, embd_scale: f32, pre_shift: f32, experts: bool) -> Self {
         let mut weights: Vec<u8> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
         let push = |weights: &mut Vec<u8>, bytes: Vec<u8>| {
@@ -154,16 +181,18 @@ impl HcTier {
                     _ => ("hc_ffn_fn", K_HC, N_MIX, link(l, manifest::LINK_HC_FFN_IN, manifest::NONE, manifest::NONE)),
                 };
                 let scale = if p >= HC_ATTN_FN { 0.003 } else { 0.004 };
-                let (off, n) = push(&mut weights, q8_0_rows(100 * (l as u64 + 1) + p as u64, m, k, scale));
-                entries.push(base(format!("blk.{l}.{name}.weight"), manifest::ROLE_PRODUCT, quant::Q8_0, k, m, off, n, k / 32 * 34, chain));
+                let (off, n) = push(&mut weights, q8_0_rows(100 * (l as u64 + 1) + p as u64, if experts && p == FFN_X { 2 * m } else { m }, k, scale));
+                let mut e = base(format!("blk.{l}.{name}.weight"), manifest::ROLE_PRODUCT, quant::Q8_0, k, m, off, n, k / 32 * 34, chain);
+                e.n_exp = if experts && p == FFN_X { 2 } else { 1 };
+                entries.push(e);
             }
         }
-        let (off, n) = push(&mut weights, q8_0_rows(3, VOCAB, D, 0.02));
+        let (off, n) = push(&mut weights, q8_0_rows(3, VOCAB, D, embd_scale));
         entries.push(base("token_embd.weight".into(), manifest::ROLE_EMBD, quant::Q8_0, D, VOCAB, off, n, D / 32 * 34, Chain::None));
         for l in 0..N_LAYERS {
             for (i, (name, k)) in [("attn_norm", D), ("ffn_norm", D), ("hc_attn_base", N_MIX), ("hc_ffn_base", N_MIX)].iter().enumerate() {
                 let v: Vec<f32> = match (*name, *k) {
-                    (_, N_MIX) => (0..N_MIX).map(|j| 0.3 * ((j * 7 + l + i) % 5) as f32 - 0.6).collect(),
+                    (_, N_MIX) => (0..N_MIX).map(|j| 0.3 * ((j * 7 + l + i) % 5) as f32 - 0.6 + if j < N_HC { pre_shift } else { 0.0 }).collect(),
                     _ => (0..*k).map(|j| 1.0 + 0.001 * ((j + 3 * i) % 17) as f32).collect(),
                 };
                 let (off, n) = push(&mut weights, v.iter().flat_map(|a| a.to_le_bytes()).collect());
@@ -212,7 +241,7 @@ impl HcTier {
             .collect();
         let entry_leaves: Vec<Hash> = entries.iter().map(|(_, b)| Entry::leaf(b)).collect();
         let m_t = rt_range_proof(&entry_leaves, 0, 1).0;
-        Self { weights, chunk_leaves, entries, entry_leaves, r_t, m_t, lag }
+        Self { weights, chunk_leaves, entries, entry_leaves, r_t, m_t, lag, experts }
     }
 
     pub fn tier(&self) -> TierCtx {
@@ -220,18 +249,22 @@ impl HcTier {
     }
 
     pub fn chain_ctx(&self) -> ChainCtx {
-        ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ChainCtx { resid_rms_min: crate::chain::RESID_RMS_MIN, resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: N_LAYERS as u32,
             layer_base: LAYERS as u32,
             embd_entry: EMBD as u32,
             eps: EPS,
             embd_scale: 1.0,
             trim_last: false,
-            n_used: 0,
+            n_used: 2 * self.experts as u32,
             n_attn: 0,
             n_recur: 0,
             seq_heads: 0,
         }
+    }
+
+    fn n_router(&self) -> u64 {
+        if self.experts { N_LAYERS as u64 } else { 0 }
     }
 
     fn entry(&self, i: usize) -> &Entry {
@@ -266,7 +299,7 @@ impl HcTier {
     /// A stage-2 trace of a pass over `tokens`, one position per token.
     pub fn trace(&self, tokens: &[u32], n_prompt: u32, faults: Faults) -> HcTrace {
         let np = N_PRODUCTS as u64;
-        let n_leaves = chain::n_pos_leaves(np, N_LAYERS as u64, 0) as usize;
+        let n_leaves = chain::n_pos_leaves(np, N_LAYERS as u64, self.n_router()) as usize;
         let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|a| a.to_le_bytes()).collect() };
         let mut positions = Vec::with_capacity(tokens.len());
         for (t, &tok) in tokens.iter().enumerate() {
@@ -288,24 +321,36 @@ impl HcTier {
                     let x: Vec<f32> = (0..D).map(|j| (0..N_HC).map(|s| w_in[s] * r[s * D + j] as f64).sum::<f64>() as f32).collect();
                     let x_q = q8_1_row(&chain::rms_norm(&x, &self.f32_tensor(nrm), EPS));
                     let o = self.matvec(rank(l, x_p), &x_q);
-                    let next: Vec<f32> = (0..N_HC)
+                    let o_in = if faults.dropped_ffn && half == Resid::Out { vec![0f32; D] } else { o.clone() };
+                    let mut next: Vec<f32> = (0..N_HC)
                         .flat_map(|dst| {
-                            let (m, r, o) = (&m, &r, &o);
+                            let (m, r, o) = (&m, &r, &o_in);
                             (0..D).map(move |j| {
                                 let c = |src: usize| if faults.transposed_comb { m.comb[src + N_HC * dst] } else { m.comb[dst + N_HC * src] };
                                 (m.post[dst] * o[j] as f64 + (0..N_HC).map(|src| c(src) * r[src * D + j] as f64).sum::<f64>()) as f32
                             })
                         })
                         .collect();
+                    if faults.inflated != 0.0 && l == 0 && half == Resid::Attn {
+                        next.iter_mut().for_each(|v| *v *= faults.inflated);
+                    }
                     leaves[2 * rank(l, fn_p)] = in_layout(&x_hc, layout);
                     leaves[2 * rank(l, fn_p) + 1] = bytes(&mixes);
                     leaves[2 * rank(l, x_p)] = in_layout(&x_q, layout);
                     leaves[2 * rank(l, x_p) + 1] = bytes(&o);
+                    if self.experts && x_p == FFN_X {
+                        let rows = (D..2 * D).map(|r| dot::canonical_dot(quant::Q8_0, self.row(rank(l, x_p), r), D, &x_q, q8::MMVQ).unwrap().y_hat as f32);
+                        leaves[2 * rank(l, x_p) + 1].extend(bytes(&rows.collect::<Vec<_>>()));
+                        leaves[2 * rank(l, x_p) + 1].extend([0u32, 1].iter().flat_map(|id| id.to_le_bytes()));
+                        if faults.own_rows {
+                            leaves[2 * rank(l, x_p)].extend(in_layout(&x_q, layout));
+                        }
+                    }
                     leaves[chain::resid_leaf(np, l as u64, half) as usize] = bytes(&next);
                     r = next;
                 }
             }
-            leaves[chain::meta_leaf(np, N_LAYERS as u64, 0) as usize] = chain::meta(t as u32, layout_at(t as u64, n_prompt).0, tok).to_vec();
+            leaves[chain::meta_leaf(np, N_LAYERS as u64, self.n_router()) as usize] = chain::meta(t as u32, layout_at(t as u64, n_prompt).0, tok).to_vec();
             let hashes: Vec<Hash> = leaves.iter().map(|b| *blake3::hash(b).as_bytes()).collect();
             positions.push(Position { tok, leaves, hashes });
         }
@@ -367,7 +412,7 @@ impl HcTier {
         let point = Point {
             n_ubatch: layout_at(t, trace.n_prompt).0,
             pos_path: b3_path(&trace.pos_roots, t as usize),
-            meta_path: b3_path(&pos.hashes, chain::meta_leaf(np, N_LAYERS as u64, 0) as usize),
+            meta_path: b3_path(&pos.hashes, chain::meta_leaf(np, N_LAYERS as u64, self.n_router()) as usize),
             entry: self.entry_opening(drawn),
             partner: None,
             bias: None,
@@ -432,7 +477,7 @@ impl HcTier {
             n_ubatch: layout_at(t, trace.n_prompt).0,
             tok: pos.tok,
             pos_path: b3_path(&trace.pos_roots, t as usize),
-            meta_path: b3_path(&pos.hashes, chain::meta_leaf(np, N_LAYERS as u64, 0) as usize),
+            meta_path: b3_path(&pos.hashes, chain::meta_leaf(np, N_LAYERS as u64, self.n_router()) as usize),
             layer: self.entry_opening(LAYERS + layer),
             product: self.entry_opening(product),
             dst: leaf_chunk(pos, dst_leaf, s * per + jc),
@@ -461,7 +506,7 @@ impl HcTier {
         PrefixPoint {
             n_ubatch: layout_at(t, trace.n_prompt).0,
             pos_path: b3_path(&trace.pos_roots, t as usize),
-            meta_path: b3_path(&pos.hashes, chain::meta_leaf(np, N_LAYERS as u64, 0) as usize),
+            meta_path: b3_path(&pos.hashes, chain::meta_leaf(np, N_LAYERS as u64, self.n_router()) as usize),
             entry: self.entry_opening(0),
             x: pos.leaves[0].clone(),
             x_path: b3_path(&pos.hashes, 0),
@@ -519,6 +564,9 @@ mod tests {
         (0..12u32).map(|i| (i * 37 + 5) % VOCAB as u32).collect()
     }
 
+    /// Brings the RMS of some mixed inputs between 1e-4 and `RESID_RMS_MIN`.
+    const PRE_SHIFT: f32 = -11.0;
+
     fn seeds() -> impl Iterator<Item = Hash> {
         (0..64u32).map(|s| *blake3::hash(&s.to_le_bytes()).as_bytes())
     }
@@ -548,6 +596,118 @@ mod tests {
         }
         assert!(kinds.iter().all(|&n| n > 0), "{kinds:?}");
         assert!(sites.iter().any(|s| s.2) && sites.iter().any(|s| !s.2) && sites.iter().any(|s| s.3 % 2 == 1), "{sites:?}");
+    }
+
+    /// Point `i` of `seed` on a tier with experts, with the ids its slot needs.
+    fn open_routed(tier: &HcTier, trace: &HcTrace, seed: &Hash, i: u32) -> (Point, u32, LinkOpening, Option<crate::opening::ExpertIds>, u64) {
+        let (mut p, tok, link) = tier.open_point(trace, seed, i);
+        let d = draw::point(seed, i);
+        let drawn = (d[1] % N_PRODUCTS as u64) as usize;
+        if tier.entry(drawn).n_exp == 1 {
+            return (p, tok, link, None, 0);
+        }
+        let pos = &trace.positions[(d[0] % trace.positions.len() as u64) as usize];
+        let (slot, row, y) = ((d[3] >> 32) % 2, d[2] % D as u64, 2 * drawn as u64 + 1);
+        let yc = leaf_chunk(pos, y, (slot * D as u64 + row) * 4 / B3_CHUNK as u64);
+        p.y_chunk_index = ((slot * D as u64 + row) * 4 / B3_CHUNK as u64) as u32;
+        (p.y_chunk, p.y_chunk_path) = (yc.chunk, yc.chunk_path);
+        p.rows = vec![tier.row_of(drawn, slot * D as u64 + row).1];
+        let ids = leaf_chunk(pos, y, (2 * D * 4 / B3_CHUNK) as u64);
+        (p, tok, link, Some(crate::opening::ExpertIds { chunk: ids.chunk, chunk_path: ids.chunk_path }), slot)
+    }
+
+    #[test]
+    fn every_expert_reads_the_input_of_its_layer() {
+        let tier = HcTier::with_experts();
+        for own_rows in [false, true] {
+            let trace = tier.trace(&tokens(), 7, Faults { own_rows, ..Default::default() });
+            for slot_links in [false, true] {
+                let ctx = ChainCtx { slot_links, ..tier.chain_ctx() };
+                let mut seconds = 0;
+                for seed in seeds() {
+                    for i in 0..draw::POINTS {
+                        let (p, tok, link, ids, slot) = open_routed(&tier, &trace, &seed, i);
+                        chain::verify_chain_point(&tier.tier(), &ctx, &response(&trace), &seed, i, &p, tok, &link, ids.as_ref()).unwrap();
+                        seconds += slot;
+                    }
+                }
+                assert!(seconds > 10, "{seconds}");
+            }
+        }
+    }
+
+    /// Openings of `trace` that pass and that are refused over every seed, within the bounds `min` and `max`.
+    fn verdicts(tier: &HcTier, trace: &HcTrace, min: f64, max: f64) -> (usize, usize) {
+        let (tc, cc, rc) = (tier.tier(), ChainCtx { resid_rms_min: min, resid_rms_max: max, ..tier.chain_ctx() }, response(trace));
+        let (mut passed, mut refused) = (0, 0);
+        let mut count = |ok: Result<(), Fail>| match ok {
+            Ok(()) => passed += 1,
+            Err(Fail::Mismatch) => refused += 1,
+            Err(e) => panic!("{e:?}"),
+        };
+        for seed in seeds() {
+            for i in 0..draw::POINTS {
+                let (p, tok, link) = tier.open_point(trace, &seed, i);
+                count(verify_chain_point(&tc, &cc, &rc, &seed, i, &p, tok, &link, None).map(|_| ()));
+            }
+            count(verify_resid_point(&tc, &cc, &rc, &seed, &tier.open_resid(trace, &seed)));
+        }
+        (passed, refused)
+    }
+
+    #[test]
+    fn a_large_residual_passes_only_under_the_bound_of_its_tier() {
+        for lag in [false, true] {
+            let tier = HcTier::with_embd_scale(lag, 100.0);
+            let trace = tier.trace(&tokens(), 12, Faults::default());
+            let (np, nl) = (N_PRODUCTS as u64, N_LAYERS as u64);
+            let last = &trace.positions[0].leaves[chain::resid_leaf(np, nl - 1, Resid::Out) as usize];
+            let v: Vec<f32> = last.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            let rms = chain::rms(&v);
+            assert!((2.0 * chain::RESID_RMS_MAX..32_768.0).contains(&rms), "{rms}");
+            assert!(verdicts(&tier, &trace, chain::RESID_RMS_MIN, chain::RESID_RMS_MAX).1 > 0);
+            assert_eq!(verdicts(&tier, &trace, chain::RESID_RMS_MIN, 32_768.0).1, 0);
+        }
+    }
+
+    #[test]
+    fn a_small_mixed_input_passes_only_under_the_bound_of_its_tier() {
+        for (lag, pre_shift) in [(false, PRE_SHIFT), (true, -8.0)] {
+            let tier = HcTier::with_scales(lag, 0.02, pre_shift);
+            let trace = tier.trace(&tokens(), 12, Faults::default());
+            assert!(verdicts(&tier, &trace, chain::RESID_RMS_MIN, chain::RESID_RMS_MAX).1 > 0);
+            assert_eq!(verdicts(&tier, &trace, 1e-4, chain::RESID_RMS_MAX).1, 0);
+        }
+    }
+
+    #[test]
+    fn a_forged_small_mixed_input_is_refused_whatever_the_bound() {
+        for faults in [
+            Faults { inflated: 1.001, ..Default::default() },
+            Faults { dropped_ffn: true, ..Default::default() },
+            Faults { post_as_pre: true, ..Default::default() },
+        ] {
+            let tier = HcTier::with_scales(false, 0.02, PRE_SHIFT);
+            let trace = tier.trace(&tokens(), 12, faults);
+            assert!(verdicts(&tier, &trace, 1e-4, chain::RESID_RMS_MAX).1 > 0);
+        }
+    }
+
+    #[test]
+    fn a_forged_residual_is_refused_whatever_the_bound() {
+        for (embd_scale, faults) in [
+            (0.02, Faults { inflated: 1_000.0, ..Default::default() }),
+            (0.02, Faults { inflated: 1.001, ..Default::default() }),
+            (0.02, Faults { dropped_ffn: true, ..Default::default() }),
+            (100.0, Faults { inflated: 1.001, ..Default::default() }),
+            (100.0, Faults { dropped_ffn: true, ..Default::default() }),
+        ] {
+            let tier = HcTier::with_embd_scale(false, embd_scale);
+            let trace = tier.trace(&tokens(), 12, faults);
+            let (passed, refused) = verdicts(&tier, &trace, chain::RESID_RMS_MIN, 32_768.0);
+            eprintln!("embedding {embd_scale}, inflated {}, dropped {}: {passed} passed, {refused} refused", faults.inflated, faults.dropped_ffn);
+            assert!(refused > 0);
+        }
     }
 
     #[test]
@@ -835,7 +995,7 @@ mod moe_tests {
             n_entries: entries.len() as u64,
             n_products: np,
         };
-        let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 9, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: U as u32, n_attn: 0, n_recur: 0, seq_heads: 0 };
+        let ctx = ChainCtx { resid_rms_min: crate::chain::RESID_RMS_MIN, resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 9, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: U as u32, n_attn: 0, n_recur: 0, seq_heads: 0 };
 
         // FFN half of the layer: streams after attention, their mix, then the routed FFN.
         let r: Vec<f32> = vecf(3, N_HC * D, 2.0);

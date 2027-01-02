@@ -1020,6 +1020,92 @@ mod tests {
         request(84, &keys[..1]).unwrap();
     }
 
+    /// A keyless request, the release of its key and the answers of the miners drawn go through the
+    /// mempool; the release leads the templates, once and up to date.
+    #[test]
+    fn test_keyless_request_goes_through_the_mempool() {
+        use keryx_consensus_core::collateral::{private_cohort_seed, responder_signature_message};
+        use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART, SUBNETWORK_ID_AI_RESPONSE};
+        use keryx_inference::key_release::ReleaseContext;
+        use keryx_inference::{AiKeyRelease, AiRequestPart, AiResponder, AiResponsePayload, escrow_pubkey_of, seal_request_keyless};
+        use secp256k1::{Keypair, Message, SECP256K1};
+
+        let consensus = Arc::new(ConsensusMock::new());
+        let mining_manager = new_mining_manager(Arc::new(MiningCounters::default()));
+        let insert_mutable = |mtx: MutableTransaction| {
+            into_mempool_result(mining_manager.validate_and_insert_mutable_transaction(
+                consensus.as_ref(),
+                mtx,
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            ))
+        };
+        let insert = |tx: &Transaction| insert_mutable(MutableTransaction::from_tx(tx.clone())).map(|_| ());
+        let mut keys: Vec<[u8; 32]> = (1u8..=5).map(|i| escrow_pubkey_of(&[i; 32]).unwrap()).collect();
+        keys.sort_unstable();
+
+        let funded = create_transaction_with_utxo_entry(91, 0);
+        let seed = private_cohort_seed(&funded.tx.inputs[0].previous_outpoint);
+        let (payload, _, secret) = seal_request_keyless([0xAA; 32], 64, 1, 1, b"prompt", 1, &seed).unwrap();
+        let mut tx = funded.tx.as_ref().clone();
+        tx.subnetwork_id = SUBNETWORK_ID_AI_REQUEST;
+        tx.payload = payload.serialize();
+        tx.outputs[0].value = SOMPI_PER_KASPA - keryx_inference::MIN_AI_REQUEST_PRIORITY_FEE;
+        tx.finalize();
+        let hash = tx.id().as_bytes();
+        let mut mtx = MutableTransaction::from_tx(tx);
+        mtx.entries = funded.entries.clone();
+        consensus.set_private_cohort(Some(vec![]));
+        assert_eq!(insert_mutable(mtx.clone()).map(|_| ()), Err(RuleError::RejectPrivateRequestEmptyCohort));
+        consensus.set_private_cohort(Some(keys.clone()));
+        insert_mutable(mtx).unwrap();
+
+        let release = |round: u8, escrows: &[[u8; 32]]| {
+            let context = ReleaseContext { request_txid: hash, round };
+            let payload = AiKeyRelease { context, release: secret.release_key(&context, escrows).unwrap() }.serialize();
+            Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, payload)
+        };
+        let refused = |tx: &Transaction| Err(RuleError::RejectAiRequestPartNotAwaited(tx.id()));
+        let (first, second) = (release(1, &keys[..3]), release(1, &keys[1..4]));
+        assert_eq!(insert(&first), refused(&first), "not drawn");
+        // The node is a block behind the draw, then sees another one.
+        consensus.await_key(hash, 1, &[]);
+        insert(&first).unwrap();
+        assert_eq!(insert(&second), refused(&second), "one release a round");
+        assert!(mining_manager.awaited_request_parts(consensus.as_ref(), 10).is_empty());
+        consensus.await_key(hash, 1, &keys[1..4]);
+        insert(&second).unwrap();
+        assert_eq!(insert(&first), refused(&first));
+        mining_manager.expire_low_priority_transactions(consensus.as_ref());
+        assert_eq!(mining_manager.awaited_request_parts(consensus.as_ref(), 10), vec![second.id()]);
+
+        let part_payload = AiRequestPart { request_txid: [9; 32], index: 0, data: vec![1; 100] }.serialize();
+        let part = Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, part_payload);
+        consensus.set_missing_parts([9; 32], vec![0]);
+        insert(&part).unwrap();
+        for _ in 0..20 {
+            assert_eq!(mining_manager.mempool_leads(consensus.as_ref()).0[0].id(), second.id());
+        }
+
+        let answer = |i: u8| {
+            let miner = Keypair::from_seckey_slice(SECP256K1, &[i; 32]).unwrap();
+            let mut resp = AiResponsePayload::new(hash, 1, [0x12u8; 34], 1).with_private_body(vec![7u8; 500]);
+            let sig = miner.sign_schnorr(Message::from_digest(responder_signature_message(&resp.signed_bytes())));
+            let key = miner.x_only_public_key().0.serialize();
+            resp.responder = Some(AiResponder { escrow_pubkey: key, signature: *sig.as_ref() });
+            (key, Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_AI_RESPONSE, 0, resp.serialize()))
+        };
+        consensus.set_response_rule(true);
+        consensus.set_drawn_request(hash);
+        let body_refused = Err(RuleError::RejectAiResponseBody(hex::encode(hash)));
+        assert!((1..=5).all(|i| insert(&answer(i).1) == body_refused), "nobody holds the key yet");
+        keys[1..4].iter().for_each(|key| consensus.await_response(hash, *key, 900));
+        for (key, response) in (1..=5).map(answer) {
+            assert_eq!(insert(&response), if keys[1..4].contains(&key) { Ok(()) } else { body_refused.clone() });
+        }
+    }
+
     /// Private inference above the recipient cap: a request must cover the target cohort drawn
     /// from its first input, and covering 128 other members of the tier is not enough.
     #[test]

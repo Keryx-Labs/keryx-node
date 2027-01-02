@@ -31,6 +31,7 @@ pub mod merkle;
 pub mod opening;
 pub mod ple;
 pub mod prefix;
+pub mod published;
 pub mod q8;
 pub mod qsa;
 pub mod quant;

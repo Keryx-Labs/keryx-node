@@ -1,7 +1,7 @@
 //! Gated hyper-connections: `n` residual streams, each half reading the mean of the normed streams
 //! under per-channel gates and adding its output to each stream with one weight.
 
-use crate::chain::{self, ChainCtx, EPS_HC, RESID_CHUNK_RMS_MIN, RESID_RMS_MAX, RESID_RMS_MIN, Resid};
+use crate::chain::{self, ChainCtx, EPS_HC, RESID_CHUNK_RMS_MIN, Resid};
 use crate::manifest::{self, Chain, HcgLinks, LayerLinks, ProductLink};
 use crate::merkle::{B3_CHUNK, Hash, b3_fold, b3_verify};
 use crate::opening::{EntryOpening, LinkOpening, ResidAdd, ResidPoint, ResidSrc};
@@ -103,7 +103,7 @@ pub(crate) fn verify_link(
         return Err(Fail::Manifest);
     }
     let r = chain::hc_streams(tier, ctx, pos_root, shape, src, leaf, nh, dim, tok)?;
-    let bounded = |s: &[f32]| leaf.is_none() || (RESID_RMS_MIN..=RESID_RMS_MAX).contains(&chain::rms(s));
+    let bounded = |s: &[f32]| leaf.is_none() || (ctx.resid_rms_min..=ctx.resid_rms_max).contains(&chain::rms(s));
     match link {
         LinkOpening::HcgIn { norm: w, .. } => {
             // a fragment stays within one stream
@@ -195,7 +195,7 @@ pub(crate) fn verify_resid(
         return Err(Fail::Trace);
     }
     let dst = chain::finite_f32s(&p.dst.chunk)?;
-    if !(RESID_CHUNK_RMS_MIN..=RESID_RMS_MAX).contains(&chain::rms(&dst)) {
+    if !(RESID_CHUNK_RMS_MIN..=ctx.resid_rms_max).contains(&chain::rms(&dst)) {
         return Err(Fail::Mismatch);
     }
     let len = dst.len();

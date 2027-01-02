@@ -9,7 +9,7 @@ use crate::{
     block::{Block, BlockTemplate, TemplateBuildMode, TemplateTransactionSelector, VirtualStateApproxId},
     blockstatus::BlockStatus,
     coinbase::MinerData,
-    collateral::{ServiceProvidersSnapshot, ServiceStrikesSnapshot},
+    collateral::{AwaitedKey, KeyReleaseUse, ServiceProvidersSnapshot, ServiceStrikesSnapshot},
     daa_score_timestamp::DaaScoreTimestamp,
     errors::{
         block::{BlockProcessResult, RuleError},
@@ -269,10 +269,29 @@ pub trait ConsensusApi: Send + Sync {
         false
     }
 
+    /// What the key release `payload` of a request part transaction is worth; `None` when it is
+    /// not one the ledger may take.
+    fn key_release_use(&self, payload: &[u8]) -> Option<KeyReleaseUse> {
+        let _ = payload;
+        None
+    }
+
+    /// The key release the request `request_hash` awaits, if any.
+    fn get_awaited_key(&self, request_hash: &[u8; 32]) -> Option<AwaitedKey> {
+        let _ = request_hash;
+        None
+    }
+
     /// Whether the ledger still misses the part `index` of `request_hash`, committed to as
     /// `part_hash`; `None` when it does not hold the request.
     fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
         let _ = (request_hash, index, part_hash);
+        None
+    }
+
+    /// The key of a pending keyless request, as far as it was released.
+    fn request_key(&self, request_hash: &[u8; 32]) -> Option<crate::collateral::RequestKeyInfo> {
+        let _ = request_hash;
         None
     }
 
@@ -322,6 +341,24 @@ pub trait ConsensusApi: Send + Sync {
     fn krx_rate(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<(u64, u64)>)> {
         let _ = hash;
         Err(crate::errors::consensus::ConsensusError::General("the KRX rate is not available"))
+    }
+
+    /// Models published on the chain this consensus follows.
+    fn published_models(&self) -> Option<&'static crate::model_schedule::ModelSchedule> {
+        None
+    }
+
+    /// Reward grids published up to chain block `hash` (the sink when `None`), its hash and DAA score;
+    /// `None` before Ignition.
+    fn reward_grids(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<crate::reward_grid::RewardGrids>)> {
+        let _ = hash;
+        Err(crate::errors::consensus::ConsensusError::General("the reward grids are not available"))
+    }
+
+    /// The finalized reward wins of `request_hashes`; a request without one is absent.
+    fn inference_rewards(&self, request_hashes: &[[u8; 32]]) -> Vec<([u8; 32], crate::collateral::RewardEntry)> {
+        let _ = request_hashes;
+        Vec::new()
     }
 
     /// The tier reserve state after chain block `hash` (the sink when `None`): the block, its DAA

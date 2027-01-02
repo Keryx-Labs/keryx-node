@@ -446,7 +446,7 @@ from!(item: RpcResult<&keryx_rpc_core::GetServiceStrikesResponse>, protowire::Ge
     }
 });
 
-from!(item: &keryx_rpc_core::GetServiceProvidersRequest, protowire::GetServiceProvidersRequestMessage, { Self { window_daa: item.window_daa } });
+from!(item: &keryx_rpc_core::GetServiceProvidersRequest, protowire::GetServiceProvidersRequestMessage, { Self { window_daa: item.window_daa, with_blocks: item.with_blocks } });
 from!(item: RpcResult<&keryx_rpc_core::GetServiceProvidersResponse>, protowire::GetServiceProvidersResponseMessage, {
     Self {
         virtual_daa_score: item.virtual_daa_score,
@@ -458,6 +458,7 @@ from!(item: RpcResult<&keryx_rpc_core::GetServiceProvidersResponse>, protowire::
                 model_id: p.model_id.to_string(),
                 identity: p.identity.to_string(),
                 escrow_pubkey: p.escrow_pubkey.to_string(),
+                blocks: p.blocks,
             })
             .collect(),
         error: None,
@@ -499,6 +500,57 @@ from!(item: RpcResult<&keryx_rpc_core::GetAwaitedOpeningsResponse>, protowire::G
     }
 });
 
+from!(item: &keryx_rpc_core::GetRewardGridsRequest, protowire::GetRewardGridsRequestMessage, {
+    Self { block_hash: item.block_hash.map_or(Default::default(), |x| x.to_string()) }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetRewardGridsResponse>, protowire::GetRewardGridsResponseMessage, {
+    Self {
+        block_hash: item.block_hash.to_string(),
+        daa_score: item.daa_score,
+        active: item.active,
+        tier_bps: item.tier_bps.clone(),
+        holder_days: item.holder_days.clone(),
+        holder_bps: item.holder_bps.clone(),
+        next_tiers_daa: item.next_tiers_daa,
+        next_tier_bps: item.next_tier_bps.clone(),
+        next_holder_daa: item.next_holder_daa,
+        next_holder_days: item.next_holder_days.clone(),
+        next_holder_bps: item.next_holder_bps.clone(),
+        models: item
+            .models
+            .iter()
+            .map(|m| protowire::PublishedModelMessage {
+                tier: m.tier,
+                from_daa: m.from_daa,
+                name: m.name.clone(),
+                model_id: m.model_id.to_string(),
+                payload: m.payload.clone(),
+            })
+            .collect(),
+        error: None,
+    }
+});
+from!(item: &keryx_rpc_core::GetInferenceRewardsRequest, protowire::GetInferenceRewardsRequestMessage, {
+    Self { request_hashes: item.request_hashes.iter().map(|h| h.to_string()).collect() }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetInferenceRewardsResponse>, protowire::GetInferenceRewardsResponseMessage, {
+    Self {
+        virtual_daa_score: item.virtual_daa_score,
+        rewards: item
+            .rewards
+            .iter()
+            .map(|r| protowire::InferenceRewardMessage {
+                request_hash: r.request_hash.to_string(),
+                winner: r.winner.to_string(),
+                amount: r.amount,
+                won_daa: r.won_daa,
+                burned: r.burned,
+            })
+            .collect(),
+        error: None,
+    }
+});
+
 from!(item: &keryx_rpc_core::GetTierReserveRequest, protowire::GetTierReserveRequestMessage, {
     Self { block_hash: item.block_hash.map(|h| h.to_string()).unwrap_or_default() }
 });
@@ -522,6 +574,21 @@ from!(item: RpcResult<&keryx_rpc_core::GetKrxRateResponse>, protowire::GetKrxRat
         active: item.active,
         rate: item.rate,
         accepted_rate: item.accepted_rate,
+        error: None,
+    }
+});
+
+from!(item: &keryx_rpc_core::GetRequestKeyRequest, protowire::GetRequestKeyRequestMessage, {
+    Self { request_hash: item.request_hash.to_string() }
+});
+from!(item: RpcResult<&keryx_rpc_core::GetRequestKeyResponse>, protowire::GetRequestKeyResponseMessage, {
+    Self {
+        pending: item.pending,
+        awaited_round: item.awaited_round,
+        awaited_escrows: item.awaited_escrows.iter().map(|e| e.to_string()).collect(),
+        deadline_daa: item.deadline_daa,
+        released_round: item.released_round,
+        release: item.release.clone(),
         error: None,
     }
 });
@@ -1153,7 +1220,7 @@ try_from!(item: &protowire::GetServiceStrikesResponseMessage, RpcResult<keryx_rp
     }
 });
 
-try_from!(item: &protowire::GetServiceProvidersRequestMessage, keryx_rpc_core::GetServiceProvidersRequest, { Self { window_daa: item.window_daa } });
+try_from!(item: &protowire::GetServiceProvidersRequestMessage, keryx_rpc_core::GetServiceProvidersRequest, { Self { window_daa: item.window_daa, with_blocks: item.with_blocks } });
 try_from!(item: &protowire::GetServiceProvidersResponseMessage, RpcResult<keryx_rpc_core::GetServiceProvidersResponse>, {
     Self {
         virtual_daa_score: item.virtual_daa_score,
@@ -1166,6 +1233,7 @@ try_from!(item: &protowire::GetServiceProvidersResponseMessage, RpcResult<keryx_
                     model_id: RpcHash::from_str(&p.model_id)?,
                     identity: RpcHash::from_str(&p.identity)?,
                     escrow_pubkey: RpcHash::from_str(&p.escrow_pubkey)?,
+                    blocks: p.blocks,
                 })
             })
             .collect::<RpcResult<Vec<_>>>()?,
@@ -1210,6 +1278,59 @@ try_from!(item: &protowire::GetAwaitedOpeningsResponseMessage, RpcResult<keryx_r
     }
 });
 
+try_from!(item: &protowire::GetRewardGridsRequestMessage, keryx_rpc_core::GetRewardGridsRequest, {
+    Self { block_hash: if item.block_hash.is_empty() { None } else { Some(RpcHash::from_str(&item.block_hash)?) } }
+});
+try_from!(item: &protowire::GetRewardGridsResponseMessage, RpcResult<keryx_rpc_core::GetRewardGridsResponse>, {
+    Self {
+        block_hash: RpcHash::from_str(&item.block_hash)?,
+        daa_score: item.daa_score,
+        active: item.active,
+        tier_bps: item.tier_bps.clone(),
+        holder_days: item.holder_days.clone(),
+        holder_bps: item.holder_bps.clone(),
+        next_tiers_daa: item.next_tiers_daa,
+        next_tier_bps: item.next_tier_bps.clone(),
+        next_holder_daa: item.next_holder_daa,
+        next_holder_days: item.next_holder_days.clone(),
+        next_holder_bps: item.next_holder_bps.clone(),
+        models: item
+            .models
+            .iter()
+            .map(|m| {
+                Ok(keryx_rpc_core::RpcPublishedModel {
+                    tier: m.tier,
+                    from_daa: m.from_daa,
+                    name: m.name.clone(),
+                    model_id: RpcHash::from_str(&m.model_id)?,
+                    payload: m.payload.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, RpcError>>()?,
+    }
+});
+try_from!(item: &protowire::GetInferenceRewardsRequestMessage, keryx_rpc_core::GetInferenceRewardsRequest, {
+    Self { request_hashes: item.request_hashes.iter().map(|h| RpcHash::from_str(h)).collect::<Result<Vec<_>, _>>()? }
+});
+try_from!(item: &protowire::GetInferenceRewardsResponseMessage, RpcResult<keryx_rpc_core::GetInferenceRewardsResponse>, {
+    Self {
+        virtual_daa_score: item.virtual_daa_score,
+        rewards: item
+            .rewards
+            .iter()
+            .map(|r| {
+                Ok(keryx_rpc_core::RpcInferenceReward {
+                    request_hash: RpcHash::from_str(&r.request_hash)?,
+                    winner: RpcHash::from_str(&r.winner)?,
+                    amount: r.amount,
+                    won_daa: r.won_daa,
+                    burned: r.burned,
+                })
+            })
+            .collect::<RpcResult<Vec<_>>>()?,
+    }
+});
+
 try_from!(item: &protowire::GetTierReserveRequestMessage, keryx_rpc_core::GetTierReserveRequest, {
     Self { block_hash: if item.block_hash.is_empty() { None } else { Some(RpcHash::from_str(&item.block_hash)?) } }
 });
@@ -1232,6 +1353,20 @@ try_from!(item: &protowire::GetKrxRateResponseMessage, RpcResult<keryx_rpc_core:
         active: item.active,
         rate: item.rate,
         accepted_rate: item.accepted_rate,
+    }
+});
+
+try_from!(item: &protowire::GetRequestKeyRequestMessage, keryx_rpc_core::GetRequestKeyRequest, {
+    Self { request_hash: RpcHash::from_str(&item.request_hash)? }
+});
+try_from!(item: &protowire::GetRequestKeyResponseMessage, RpcResult<keryx_rpc_core::GetRequestKeyResponse>, {
+    Self {
+        pending: item.pending,
+        awaited_round: item.awaited_round,
+        awaited_escrows: item.awaited_escrows.iter().map(|e| RpcHash::from_str(e)).collect::<Result<Vec<_>, _>>()?,
+        deadline_daa: item.deadline_daa,
+        released_round: item.released_round,
+        release: item.release.clone(),
     }
 });
 

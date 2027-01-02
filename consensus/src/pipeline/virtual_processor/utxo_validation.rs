@@ -1,5 +1,6 @@
 use super::{VirtualStateProcessor, bounds::SeqCommitBounds};
 use crate::model::stores::krx_rates::KrxRatesStoreReader;
+use crate::model::stores::reward_grids::RewardGridsStoreReader;
 use crate::model::stores::tier_reserve::TierReserveStoreReader;
 use crate::processes::coinbase::tier_reserve_bounds;
 use keryx_consensus_core::coinbase::TierReserve;
@@ -39,7 +40,9 @@ use crate::model::stores::selected_chain::{DbSelectedChainStore, SelectedChainSt
 use crate::model::stores::windowed_production_prefix::WindowedProductionPrefixStoreReader;
 use keryx_consensus_core::coin_age::eff_balance_from_buckets;
 use keryx_consensus_core::krx_rate::{KrxRates, decode_publication};
-use keryx_consensus_core::config::params::{INFERENCE_REWARD_MINIMUMS_H18, inference_price_h19, KRX_RATE_INITIAL, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_reward_bps_h19, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
+use keryx_consensus_core::reward_grid::{Publication, RewardGrids};
+use keryx_consensus_core::model_schedule::{ModelSchedule, PublishedModel};
+use keryx_consensus_core::config::params::{Lineup, INFERENCE_REWARD_MINIMUMS_H18, inference_price_h19, inference_price_ignition, KRX_RATE_INITIAL, INFERENCE_REWARD_MINIMUMS_V2_H4, INFERENCE_REWARD_MINIMUMS_V2_H6, INFERENCE_REWARD_MINIMUMS_FLAT, TIER_REWARD_BPS_DIVISOR, ratio_reward_bps, ratio_reward_bps_v2, ratio_reward_bps_v3, ratio_reward_bps_h19, RATIO_REWARD_BPS_V3, ratio_on_probation, ratio_probation_production, RATIO_PROBATION_FLOOR_BLOCKS, RATIO_PROBATION_SLICES, tier_reward_bps};
 use keryx_database::prelude::StoreResultExt;
 use keryx_consensus_core::{
     BlockHashMap, BlockHashSet, ChainPath, HashMapCustomHasher,
@@ -171,6 +174,8 @@ pub(super) struct UtxoProcessingContext<'a> {
     pub tier_reserve_after: Option<TierReserve>,
     /// KRX rates published up to this block, from H19.
     pub krx_rates_after: Option<KrxRates>,
+    /// Reward grids published up to this block, from Ignition.
+    pub reward_grids_after: Option<RewardGrids>,
 }
 
 impl<'a> UtxoProcessingContext<'a> {
@@ -188,12 +193,20 @@ impl<'a> UtxoProcessingContext<'a> {
             pruning_sample_from_pov: Default::default(),
             tier_reserve_after: None,
             krx_rates_after: None,
+            reward_grids_after: None,
         }
     }
 
     pub fn selected_parent(&self) -> Hash {
         self.ghostdag_data.selected_parent
     }
+}
+
+/// Whether `entries` hold an output of the address of `key`.
+pub(super) fn is_paid_by_key(entries: &[keryx_consensus_core::tx::UtxoEntry], key: &Hash) -> bool {
+    use keryx_addresses::{Address, Prefix, Version};
+    let script = keryx_txscript::pay_to_address_script(&Address::new(Prefix::Mainnet, Version::PubKey, key.as_bytes().as_slice()));
+    entries.iter().any(|e| e.script_public_key == script)
 }
 
 impl VirtualStateProcessor {
@@ -219,6 +232,7 @@ impl VirtualStateProcessor {
 
         let mut krx_rates = self.krx_rates_before(ctx.selected_parent(), pov_daa_score);
         let price = self.ai_request_price_at(pov_daa_score, krx_rates.as_ref());
+        let mut reward_grids = self.reward_grids_before(ctx.selected_parent(), pov_daa_score);
 
         for (i, (merged_block, txs)) in once((ctx.selected_parent(), selected_parent_transactions))
             .chain(
@@ -267,9 +281,25 @@ impl VirtualStateProcessor {
                 if let Some(rates) = krx_rates.as_mut()
                     && validated_tx.tx.is_krx_rate()
                     && let Some(rate) = decode_publication(&validated_tx.tx.payload)
-                    && self.is_paid_by_rate_key(&validated_tx.entries)
+                    && is_paid_by_key(&validated_tx.entries, &self.krx_rate_key)
                 {
                     rates.record(pov_daa_score, rate);
+                }
+                if let Some(grids) = reward_grids.as_mut()
+                    && validated_tx.tx.is_reward_grid()
+                    && let Some(publication) = Publication::decode(&validated_tx.tx.payload)
+                    && is_paid_by_key(&validated_tx.entries, &self.reward_grid.key)
+                {
+                    grids.record(pov_daa_score, &self.reward_grid, publication);
+                }
+                if let Some(grids) = reward_grids.as_mut()
+                    && validated_tx.tx.is_reward_grid()
+                    && is_paid_by_key(&validated_tx.entries, &self.reward_grid.key)
+                    && let Some(model) = PublishedModel::decode(&validated_tx.tx.payload)
+                    && let Some(next) = ModelSchedule::record(self.model_schedule(grids.models), pov_daa_score, &self.reward_grid, &model)
+                {
+                    self.model_schedules_store.set(next).unwrap();
+                    grids.models = next.hash();
                 }
             }
 
@@ -307,13 +337,7 @@ impl VirtualStateProcessor {
             self.process_ai_txs_for_slash(&txs, pov_daa_score, coinbase_tx_id);
         }
         ctx.krx_rates_after = krx_rates;
-    }
-
-    /// Whether `entries` hold an output of the address that publishes the KRX rate.
-    pub(super) fn is_paid_by_rate_key(&self, entries: &[keryx_consensus_core::tx::UtxoEntry]) -> bool {
-        use keryx_addresses::{Address, Prefix, Version};
-        let script = keryx_txscript::pay_to_address_script(&Address::new(Prefix::Mainnet, Version::PubKey, self.krx_rate_key.as_bytes().as_slice()));
-        entries.iter().any(|e| e.script_public_key == script)
+        ctx.reward_grids_after = reward_grids;
     }
 
     /// Whether a transaction of a merged block meets the rules a chain block checks on its own
@@ -323,7 +347,7 @@ impl VirtualStateProcessor {
             return true;
         }
         let Some(req) = AiRequestPayload::deserialize(&tx.tx.payload) else { return false };
-        let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, pov_daa_score);
+        let lineup = self.lineup_at(pov_daa_score);
         let decision = keryx_consensus_core::config::params::is_decision_model(&req.model_id, lineup);
         req.max_tokens <= model_max_tokens_cap(&req.model_id, lineup)
             && (req.max_tokens == 0 || !decision)
@@ -345,6 +369,23 @@ impl VirtualStateProcessor {
         match self.krx_rates_store.get(selected_parent) {
             Ok(rates) => Some(rates),
             Err(e) => panic!("KRX rates of chain block {selected_parent} are missing ({e}): resync this node from scratch"),
+        }
+    }
+
+    /// Reward grids a block at `daa_score` starts from: its selected parent's, `None` before
+    /// Ignition. A selected parent below the gate starts them empty.
+    pub(super) fn reward_grids_before(&self, selected_parent: Hash, daa_score: u64) -> Option<RewardGrids> {
+        if !self.ignition_activation.is_active(daa_score) {
+            return None;
+        }
+        if selected_parent == self.genesis.hash
+            || !self.ignition_activation.is_active(self.headers_store.get_daa_score(selected_parent).unwrap())
+        {
+            return Some(RewardGrids::default());
+        }
+        match self.reward_grids_store.get(selected_parent) {
+            Ok(grids) => Some(grids),
+            Err(e) => panic!("reward grids of chain block {selected_parent} are missing ({e}): resync this node from scratch"),
         }
     }
 
@@ -410,10 +451,14 @@ impl VirtualStateProcessor {
         // The reserve after every chain block, trusted or not, is read off its actual coinbase: a
         // verified coinbase equals the expected one, so this is the rule's own fold, and a trusted one
         // carries the chain's value within the range the rule allows for any holder ratio.
-        let reward_mints = self.service_reward_mints_for(ctx.selected_parent());
         let tier_reserve = self.tier_reserve_before(ctx.selected_parent(), header.daa_score);
+        let reward_grids = self.reward_grids_before(ctx.selected_parent(), header.daa_score);
+        let (reward_mints, minted) = self.service_reward_mints_for(ctx.selected_parent(), reward_grids.as_ref());
+        if let Some(grids) = ctx.reward_grids_after.as_mut() {
+            grids.minted = minted;
+        }
         if let Some(before) = tier_reserve {
-            let tier_bps_by_block = self.tier_bps_by_block(&ctx.ghostdag_data, &mergeset_non_daa, header.daa_score);
+            let tier_bps_by_block = self.tier_bps_by_block(&ctx.ghostdag_data, &mergeset_non_daa, header.daa_score, reward_grids.as_ref());
             let suspended_blues = self.suspended_blues(&ctx.ghostdag_data, &mergeset_non_daa, header.daa_score);
             let rewarded = self.coinbase_manager.tier_reserve_entries(
                 &ctx.ghostdag_data,
@@ -422,7 +467,9 @@ impl VirtualStateProcessor {
                 &tier_bps_by_block,
                 &suspended_blues,
             );
-            let bounds = tier_reserve_bounds(before, &rewarded);
+            let rule = self.coinbase_manager.tier_reserve_rule(header.daa_score);
+            let lowest_ratio = reward_grids.as_ref().map_or(RATIO_REWARD_BPS_V3[0], |g| g.holder(header.daa_score).bps[0]);
+            let bounds = tier_reserve_bounds(rule, before, &rewarded, lowest_ratio);
             let implied = self.coinbase_manager.tier_reserve_implied(
                 before.reserve,
                 &txs[0],
@@ -437,6 +484,19 @@ impl VirtualStateProcessor {
                 }
                 _ => return Err(BadCoinbaseTransaction),
             }
+            if rule.keeps_ratio_shortfall {
+                let overflow = self.coinbase_manager.tier_reserve_overflow(
+                    &txs[0],
+                    &ctx.ghostdag_data,
+                    &ctx.mergeset_rewards,
+                    &mergeset_non_daa,
+                    &suspended_blues,
+                    &reward_mints,
+                );
+                if !overflow.is_some_and(|burned| burned == 0 || rule.cap.is_some_and(|cap| implied == Some(cap))) {
+                    return Err(BadCoinbaseTransaction);
+                }
+            }
         }
         if enforce || std::env::var("KERYX_RATIO_DEBUG").is_ok() {
             self.verify_coinbase_transaction(
@@ -447,6 +507,7 @@ impl VirtualStateProcessor {
                 &mergeset_non_daa,
                 &[sp_diff, &ctx.mergeset_diff],
                 tier_reserve,
+                reward_grids.as_ref(),
                 &reward_mints,
                 enforce,
             )?;
@@ -750,7 +811,7 @@ impl VirtualStateProcessor {
                 }
             }
         } else {
-            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score);
+            let lineup = self.lineup_at(header.daa_score);
             for tx in txs.iter().skip(1) {
                 if tx.is_ai_request()
                     && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
@@ -763,7 +824,7 @@ impl VirtualStateProcessor {
             }
         }
         if self.h18_activation.is_active(header.daa_score) {
-            let lineup = keryx_consensus_core::config::params::Lineup::at(self.h18_activation, self.h19_activation, header.daa_score);
+            let lineup = self.lineup_at(header.daa_score);
             for tx in txs.iter().skip(1) {
                 if tx.is_ai_request()
                     && let Some(req) = AiRequestPayload::deserialize(&tx.payload)
@@ -884,7 +945,8 @@ impl VirtualStateProcessor {
 
     fn ai_request_price_at(&self, daa_score: u64, rates: Option<&KrxRates>) -> RequestPrice {
         if let Some(rates) = rates {
-            RequestPrice::AtRate(rates.accepted(daa_score, KRX_RATE_INITIAL))
+            let rate = rates.accepted(daa_score, KRX_RATE_INITIAL);
+            if self.ignition_activation.is_active(daa_score) { RequestPrice::InFull(rate, self.lineup_at(daa_score)) } else { RequestPrice::AtRate(rate) }
         } else if self.private_inference_activation.is_active(daa_score) {
             RequestPrice::PerStep(0)
         } else {
@@ -915,6 +977,8 @@ impl VirtualStateProcessor {
         view_diffs: &[&UtxoDiff],
         // Tier reserve before this block, under the reserve rule.
         tier_reserve: Option<TierReserve>,
+        // Reward grids before this block, from Ignition.
+        reward_grids: Option<&RewardGrids>,
         reward_mints: &[(ScriptPublicKey, u64)],
         // When false (observe-only): compute the expected coinbase and LOG any mismatch, but do NOT
         // reject the block. Lets the network run while we confirm the producer and validators compute
@@ -923,8 +987,8 @@ impl VirtualStateProcessor {
     ) -> BlockProcessResult<()> {
         // Extract only miner data from the provided coinbase
         let miner_data = self.coinbase_manager.deserialize_coinbase_payload(&coinbase.payload).unwrap().miner_data;
-        let tier_bps_by_block = self.tier_bps_by_block(ghostdag_data, mergeset_non_daa, daa_score);
-        let ratio_bps_by_block = self.ratio_bps_by_block(ghostdag_data, mergeset_non_daa, mergeset_rewards, daa_score, view_diffs);
+        let tier_bps_by_block = self.tier_bps_by_block(ghostdag_data, mergeset_non_daa, daa_score, reward_grids);
+        let ratio_bps_by_block = self.ratio_bps_by_block(ghostdag_data, mergeset_non_daa, mergeset_rewards, daa_score, view_diffs, reward_grids);
         let suspended_blues = self.suspended_blues(ghostdag_data, mergeset_non_daa, daa_score);
         let expected_coinbase = self
             .coinbase_manager
@@ -1058,6 +1122,7 @@ impl VirtualStateProcessor {
         ghostdag_data: &GhostdagData,
         mergeset_non_daa: &BlockHashSet,
         pov_daa_score: u64,
+        reward_grids: Option<&RewardGrids>,
     ) -> BlockHashMap<u64> {
         let mut map = BlockHashMap::new();
         if !self.pom_activation.is_active(pov_daa_score) {
@@ -1066,7 +1131,12 @@ impl VirtualStateProcessor {
         // Reward schedule gated per block by daa_score (5-tier H6 once pom_v3 is live, else 5-tier H2,
         // else legacy 4-tier), keyed on this block's own daa_score to match `pom_tiers` under IBD.
         // A blue from before the H19 gate keeps the H18 schedule its tier number belongs to.
+        // From Ignition the published grid in force at this block replaces the H19 schedule.
+        let published = reward_grids.map(|g| g.tiers(pov_daa_score).0);
         let schedule_of = |blue_daa_score: u64| {
+            if let Some(grid) = published.as_ref().filter(|_| self.h19_activation.is_active(blue_daa_score)) {
+                return grid.as_slice();
+            }
             tier_reward_bps(
                 self.very_light_activation.is_active(pov_daa_score),
                 self.pom_v3_activation.is_active(pov_daa_score),
@@ -1095,7 +1165,7 @@ impl VirtualStateProcessor {
                 let coinbase = self.coinbase_manager.deserialize_coinbase_payload(&txs[0].payload).unwrap();
                 let identity = keryx_consensus_core::collateral::miner_key(&coinbase.miner_data.script_public_key);
                 if !self.service_standing_at(&identity, pov_daa_score) {
-                    bps = schedule[0];
+                    bps = if published.is_some() { bps.min(schedule[0]) } else { schedule[0] };
                 }
             }
             map.insert(*blue, bps);
@@ -1128,6 +1198,7 @@ impl VirtualStateProcessor {
         mergeset_rewards: &BlockHashMap<BlockRewardData>,
         pov_daa_score: u64,
         view_diffs: &[&UtxoDiff],
+        reward_grids: Option<&RewardGrids>,
     ) -> BlockHashMap<u64> {
         let mut map = BlockHashMap::new();
         if !self.ratio_reward_activation.is_active(pov_daa_score) {
@@ -1151,6 +1222,7 @@ impl VirtualStateProcessor {
         let (window_ctx, probation_ctx) = self.production_window_ctxs(ghostdag_data.selected_parent, w, probation_active);
         let production_floor =
             if probation_active { prod_floor.saturating_mul(RATIO_PROBATION_FLOOR_BLOCKS) } else { prod_floor };
+        let holder_grid = reward_grids.map(|g| g.holder(pov_daa_score));
         let ratio_debug = std::env::var("KERYX_RATIO_DEBUG").is_ok();
         let mut debug_prod: BlockHashMap<(u64, bool)> = BlockHashMap::new();
         for blue in ghostdag_data.mergeset_blues.iter().filter(|h| !mergeset_non_daa.contains(h)) {
@@ -1177,7 +1249,9 @@ impl VirtualStateProcessor {
                     debug_prod.insert(*blue, (production, on_probation));
                 }
                 // Recalibrated bracket table ships bundled with H4 (one hardfork, one gate).
-                let bps = if self.h19_activation.is_active(pov_daa_score) {
+                let bps = if let Some(grid) = &holder_grid {
+                    grid.bps_of(balance, production)
+                } else if self.h19_activation.is_active(pov_daa_score) {
                     ratio_reward_bps_h19(balance, production)
                 } else if self.ratio_reward_v3_activation.is_active(pov_daa_score) {
                     ratio_reward_bps_v3(balance, production)
@@ -2490,6 +2564,8 @@ pub(super) enum RequestPrice {
     /// By its model, the tokens and size of its sealed prompt and the answer it asks for, at this
     /// KRX rate, from `h19_activation`.
     AtRate(u64),
+    /// Like `AtRate`, the whole price going to the responder, from `ignition_activation`.
+    InFull(u64, Lineup),
 }
 
 /// Bytes of the sealed prompt, the envelope around it not counted, and the tokens it announces
@@ -2511,9 +2587,14 @@ fn check_ai_request_payload_rules(
     price: RequestPrice,
 ) -> BlockProcessResult<()> {
     let sized = match price {
-        RequestPrice::AtRate(rate) => {
+        RequestPrice::AtRate(rate) | RequestPrice::InFull(rate, _) => {
             let (sealed_len, prompt_tokens) = sealed_prompt_size(&req.prompt);
-            inference_price_h19(&req.model_id, sealed_len, prompt_tokens, req.max_tokens, rate)
+            match price {
+                RequestPrice::InFull(_, lineup) => {
+                    inference_price_ignition(&req.model_id, sealed_len, prompt_tokens, req.max_tokens, rate, lineup)
+                }
+                _ => inference_price_h19(&req.model_id, sealed_len, prompt_tokens, req.max_tokens, rate),
+            }
         }
         RequestPrice::PerStep(_) => None,
     };
@@ -2524,6 +2605,7 @@ fn check_ai_request_payload_rules(
             .find(|(id, _)| *id == req.model_id)
             .map(|(_, base)| base + (req.max_tokens as u64).div_ceil(64) * step),
         // A known model without a price left the lineup.
+        (None, RequestPrice::InFull(..)) => Some(u64::MAX),
         (None, RequestPrice::AtRate(_)) => minimums.iter().any(|(id, _)| *id == req.model_id).then_some(u64::MAX),
     };
     if let Some(effective_min) = reward_min {
@@ -3026,6 +3108,14 @@ mod tests {
         assert!(matches!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward - 1, fee, 50_000, 1, by_size), Err(AiRequestInferenceRewardBelowMinimum(..))));
         assert!(matches!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward, fee - 1, 50_000, 1, by_size), Err(AiRequestPriorityFeeBelowMinimum(..))));
         assert!(check(INKLING_2_MINI_MODEL_ID, reward, fee, 50_000, 1, RequestPrice::PerStep(0)).is_err(), "before the gate");
+        // The whole price is the reward from Ignition, with the flat network fee.
+        let in_full = RequestPrice::InFull(RATE, Lineup::H19);
+        let ignition = |reward, fee| check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, reward, fee, 50_000, 1, in_full);
+        assert!(ignition(5_000_000, 300_000).is_ok());
+        assert!(matches!(ignition(4_999_999, 500_001), Err(AiRequestInferenceRewardBelowMinimum(..))));
+        assert!(matches!(ignition(5_000_000, 299_999), Err(AiRequestPriorityFeeBelowMinimum(..))));
+        assert!(check(GEMMA_4_26B_A4B_SMALL_MODEL_ID, 5_000_000, 300_000, 50_000, 1, by_size).is_err(), "the fee of the previous rule");
+        assert!(check(INKLING_2_MINI_MODEL_ID, 1 << 50, 1 << 30, 10, 1, in_full).is_err(), "a retired model is refused");
         for retired in [QWEN3_8_27B_MODEL_ID, INKLING_2_MINI_MODEL_ID] {
             assert!(check(retired, 1 << 50, 1 << 30, 10, 1, by_size).is_err(), "a retired model is refused");
         }

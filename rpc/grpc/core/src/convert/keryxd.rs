@@ -53,6 +53,9 @@ pub mod kaspad_request_convert {
     impl_into_kaspad_request!(GetTierReserve);
     impl_into_kaspad_request!(GetKrxRate);
     impl_into_kaspad_request!(GetRequestPrompt);
+    impl_into_kaspad_request!(GetRequestKey);
+    impl_into_kaspad_request!(GetInferenceRewards);
+    impl_into_kaspad_request!(GetRewardGrids);
     impl_into_kaspad_request!(GetBalanceByAddress);
     impl_into_kaspad_request!(GetBalancesByAddresses);
     impl_into_kaspad_request!(GetSinkBlueScore);
@@ -202,6 +205,9 @@ pub mod kaspad_response_convert {
     impl_into_kaspad_response!(GetTierReserve);
     impl_into_kaspad_response!(GetKrxRate);
     impl_into_kaspad_response!(GetRequestPrompt);
+    impl_into_kaspad_response!(GetRequestKey);
+    impl_into_kaspad_response!(GetInferenceRewards);
+    impl_into_kaspad_response!(GetRewardGrids);
     impl_into_kaspad_response!(GetBalanceByAddress);
     impl_into_kaspad_response!(GetBalancesByAddresses);
     impl_into_kaspad_response!(GetSinkBlueScore);

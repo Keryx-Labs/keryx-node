@@ -1208,10 +1208,12 @@ message ServiceProviderMessage {
   string modelId = 2;
   string identity = 3;
   string escrowPubkey = 4;
+  uint64 blocks = 5;
 }
 
 message GetServiceProvidersRequestMessage {
   optional uint64 windowDaa = 1;
+  bool withBlocks = 2;
 }
 
 message GetServiceProvidersResponseMessage {
@@ -1253,6 +1255,59 @@ message GetAwaitedOpeningsResponseMessage {
   RPCError error = 1000;
 }
 
+message GetRewardGridsRequestMessage {
+  // the sink when empty
+  string blockHash = 1;
+}
+
+message PublishedModelMessage {
+  uint32 tier = 1;
+  uint64 fromDaa = 2;
+  string name = 3;
+  string modelId = 4;
+  // payload of the publication, in hex
+  string payload = 5;
+}
+
+message GetRewardGridsResponseMessage {
+  string blockHash = 1;
+  uint64 daaScore = 2;
+  bool active = 3;
+  repeated uint64 tierBps = 4;
+  repeated uint64 holderDays = 5;
+  repeated uint64 holderBps = 6;
+  uint64 nextTiersDaa = 7;
+  repeated uint64 nextTierBps = 8;
+  uint64 nextHolderDaa = 9;
+  repeated uint64 nextHolderDays = 10;
+  repeated uint64 nextHolderBps = 11;
+  // models published on the chain of the sink, oldest first
+  repeated PublishedModelMessage models = 12;
+
+  RPCError error = 1000;
+}
+
+message InferenceRewardMessage {
+  string requestHash = 1;
+  string winner = 2;
+  uint64 amount = 3;
+  uint64 wonDaa = 4;
+  // no known payout script: the reward stays burned
+  bool burned = 5;
+}
+
+message GetInferenceRewardsRequestMessage {
+  repeated string requestHashes = 1;
+}
+
+message GetInferenceRewardsResponseMessage {
+  uint64 virtualDaaScore = 1;
+  // only the requests with a finalized win
+  repeated InferenceRewardMessage rewards = 2;
+
+  RPCError error = 1000;
+}
+
 message GetTierReserveRequestMessage {
   // empty = the sink
   string blockHash = 1;
@@ -1280,6 +1335,24 @@ message GetKrxRateResponseMessage {
   // 1e-10 USD per KRX: the reference rate of the hour, then the highest a request may be priced at
   uint64 rate = 4;
   uint64 acceptedRate = 5;
+
+  RPCError error = 1000;
+}
+
+message GetRequestKeyRequestMessage {
+  string requestHash = 1;
+}
+
+message GetRequestKeyResponseMessage {
+  // false when the node holds no such pending request sealed without recipients
+  bool pending = 1;
+  // round and escrow keys the key is awaited for; zero and empty when it is not
+  uint32 awaitedRound = 2;
+  repeated string awaitedEscrows = 3;
+  uint64 deadlineDaa = 4;
+  // round and payload of the last accepted release; zero and empty before
+  uint32 releasedRound = 5;
+  bytes release = 6;
 
   RPCError error = 1000;
 }

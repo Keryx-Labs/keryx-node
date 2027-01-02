@@ -1203,7 +1203,7 @@ mod mockery {
 
     impl Mock for GetServiceProvidersRequest {
         fn mock() -> Self {
-            GetServiceProvidersRequest { window_daa: Some(18_000) }
+            GetServiceProvidersRequest { window_daa: Some(18_000), with_blocks: true }
         }
     }
 
@@ -1213,7 +1213,7 @@ mod mockery {
         fn mock() -> Self {
             GetServiceProvidersResponse {
                 virtual_daa_score: mock(),
-                providers: vec![RpcServiceProvider { tier: 2, model_id: mock(), identity: mock(), escrow_pubkey: mock() }],
+                providers: vec![RpcServiceProvider { tier: 2, model_id: mock(), identity: mock(), escrow_pubkey: mock(), blocks: 7 }],
             }
         }
     }
@@ -1255,6 +1255,60 @@ mod mockery {
 
     test!(GetAwaitedOpeningsResponse);
 
+    impl Mock for GetRewardGridsRequest {
+        fn mock() -> Self {
+            GetRewardGridsRequest { block_hash: Some(mock()) }
+        }
+    }
+
+    test!(GetRewardGridsRequest);
+
+    impl Mock for GetRewardGridsResponse {
+        fn mock() -> Self {
+            GetRewardGridsResponse {
+                block_hash: mock(),
+                daa_score: mock(),
+                active: true,
+                tier_bps: vec![mock(), mock()],
+                holder_days: vec![mock(), mock()],
+                holder_bps: vec![mock(), mock()],
+                next_tiers_daa: mock(),
+                next_tier_bps: vec![mock(), mock()],
+                next_holder_daa: mock(),
+                next_holder_days: vec![mock(), mock()],
+                next_holder_bps: vec![mock(), mock()],
+                models: vec![RpcPublishedModel { tier: mock(), from_daa: mock(), name: "model".to_string(), model_id: mock(), payload: "0102".to_string() }],
+            }
+        }
+    }
+
+    test!(GetRewardGridsResponse);
+
+    impl Mock for GetInferenceRewardsRequest {
+        fn mock() -> Self {
+            GetInferenceRewardsRequest { request_hashes: vec![mock(), mock()] }
+        }
+    }
+
+    test!(GetInferenceRewardsRequest);
+
+    impl Mock for GetInferenceRewardsResponse {
+        fn mock() -> Self {
+            GetInferenceRewardsResponse {
+                virtual_daa_score: mock(),
+                rewards: vec![RpcInferenceReward {
+                    request_hash: mock(),
+                    winner: mock(),
+                    amount: mock(),
+                    won_daa: mock(),
+                    burned: true,
+                }],
+            }
+        }
+    }
+
+    test!(GetInferenceRewardsResponse);
+
     impl Mock for GetTierReserveRequest {
         fn mock() -> Self {
             GetTierReserveRequest { block_hash: Some(mock()) }
@@ -1286,6 +1340,29 @@ mod mockery {
     }
 
     test!(GetKrxRateResponse);
+
+    impl Mock for GetRequestKeyRequest {
+        fn mock() -> Self {
+            GetRequestKeyRequest { request_hash: mock() }
+        }
+    }
+
+    test!(GetRequestKeyRequest);
+
+    impl Mock for GetRequestKeyResponse {
+        fn mock() -> Self {
+            GetRequestKeyResponse {
+                pending: true,
+                awaited_round: 2,
+                awaited_escrows: vec![mock(), mock()],
+                deadline_daa: mock(),
+                released_round: 1,
+                release: vec![1, 2, 3],
+            }
+        }
+    }
+
+    test!(GetRequestKeyResponse);
 
     impl Mock for GetRequestPromptRequest {
         fn mock() -> Self {

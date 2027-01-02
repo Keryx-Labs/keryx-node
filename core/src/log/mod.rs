@@ -15,7 +15,6 @@ cfg_if::cfg_if! {
         mod consts;
         mod logger;
 
-        pub use appender::FORK_KEYWORD;
     }
 }
 

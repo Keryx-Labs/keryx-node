@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 /// Interval between mempool scanning tasks (in seconds)
 const SCANNING_TASK_INTERVAL: u64 = 10;
 const REBROADCAST_FREQUENCY: u64 = 3;
+/// Interval between two announcements of the awaited request parts.
+const REQUEST_PARTS_INTERVAL: Duration = Duration::from_secs(2);
+/// Request parts announced again at a time.
+pub(crate) const MAX_REQUEST_PARTS_REBROADCAST: usize = 64;
 const BROADCAST_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const MAX_INV_PER_TX_INV_MSG: usize = 131_072;
 
@@ -21,6 +25,7 @@ pub struct TransactionsSpread {
     scanning_job_count: u64,
     transaction_ids: ProcessQueue<TransactionId>,
     last_broadcast_time: Instant,
+    last_request_parts_time: Instant,
 }
 
 impl TransactionsSpread {
@@ -32,6 +37,7 @@ impl TransactionsSpread {
             scanning_job_count: 0,
             transaction_ids: ProcessQueue::new(),
             last_broadcast_time: Instant::now(),
+            last_request_parts_time: Instant::now(),
         }
     }
 
@@ -66,6 +72,15 @@ impl TransactionsSpread {
     /// Returns true if the time for a rebroadcast of the mempool high priority transactions has come.
     pub fn should_rebroadcast(&self) -> bool {
         self.scanning_job_count.is_multiple_of(REBROADCAST_FREQUENCY)
+    }
+
+    /// Returns true if the time has come to announce the awaited request parts again, and marks it done.
+    pub fn should_rebroadcast_request_parts(&mut self) -> bool {
+        let due = self.last_request_parts_time.elapsed() >= REQUEST_PARTS_INTERVAL;
+        if due {
+            self.last_request_parts_time = Instant::now();
+        }
+        due
     }
 
     pub fn mempool_scanning_job_count(&self) -> u64 {

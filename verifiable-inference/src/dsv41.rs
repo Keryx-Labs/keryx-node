@@ -436,6 +436,9 @@ pub fn verify_comp_sel_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx,
     }
     let scale = 1.0 / ((dk * n_ih) as f64).sqrt();
     let w: Vec<f64> = f32s(&op.iw.bytes).iter().map(|&x| x as f64 * scale).collect();
+    if ctx.slot_links && !q.iter().chain(&w).all(|x| x.is_finite()) {
+        return Err(Fail::Mismatch);
+    }
     let tol = |mag: f64| (1e-5 + 4e-8 * t as f64) * mag + 1e-30;
     let crb = c.row_len as u64 / 32 * 34;
     let layout = seq_layout(ctx);
@@ -446,6 +449,7 @@ pub fn verify_comp_sel_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx,
         let b = crate::seq::open_span(&op.seq_root, &layout, comp_leaf, n_rows * crb, j0 * crb, j1 * crb, span).ok_or(Fail::Trace)?;
         b.chunks_exact(crb as usize)
             .map(|r| crate::quant::dequant_row(crate::quant::Q8_0, r, c.row_len as usize).map(|v| index_score(&q, &w, &v[lat as usize..])).ok_or(Fail::Shape))
+            .map(|s| s.and_then(|(x, mag)| if ctx.slot_links && !(x.is_finite() && mag.is_finite()) { Err(Fail::Mismatch) } else { Ok((x, mag)) }))
             .collect()
     };
     if picks {

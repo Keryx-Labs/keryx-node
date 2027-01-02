@@ -56,6 +56,8 @@ pub struct HcgTier {
     chunk_leaves: Vec<Hash>,
     entries: Vec<(Entry, Vec<u8>)>,
     entry_leaves: Vec<Hash>,
+    /// The FFN product is a pair of routed experts, both active.
+    experts: bool,
 }
 
 pub struct Position {
@@ -100,11 +102,21 @@ impl Default for HcgTier {
 
 impl HcgTier {
     pub fn new() -> Self {
+        Self::build(false)
+    }
+
+    /// A tier whose FFN product is routed to two experts.
+    pub fn with_experts() -> Self {
+        Self::build(true)
+    }
+
+    fn build(experts: bool) -> Self {
         let mut weights: Vec<u8> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
         let mut add = |name: String, role: u8, wtype: u32, k: usize, m: usize, b: Vec<u8>, chain: Chain| {
             let off = weights.len();
             let n_bytes = b.len();
+            let name_is_routed = name.ends_with(".3.x");
             weights.extend_from_slice(&b);
             weights.resize(weights.len().next_multiple_of(32), 0);
             entries.push(Entry {
@@ -112,10 +124,10 @@ impl HcgTier {
                 wtype,
                 k: k as u64,
                 m: m as u64,
-                n_exp: 1,
+                n_exp: if experts && name_is_routed { 2 } else { 1 },
                 chunk_base: (off / 32) as u64,
                 n_bytes: n_bytes as u64,
-                row_bytes: n_bytes.checked_div(m).unwrap_or(0) as u32,
+                row_bytes: n_bytes.checked_div(if experts && name_is_routed { 2 * m } else { m }).unwrap_or(0) as u32,
                 role,
                 glu_op: 0,
                 glu_form: manifest::FORM_NONE,
@@ -136,7 +148,7 @@ impl HcgTier {
                 let (down, up, norm) = (half_rank(l, half, DOWN) as u32, half_rank(l, half, UP) as u32, norm_of(l, half) as u32);
                 add(format!("blk.{l}.{half}.down_inject"), product, quant::Q8_0, WIDE, RANK + N_HC, rows(RANK + N_HC, WIDE, 0.002), link(l, li, norm, manifest::NONE));
                 add(format!("blk.{l}.{half}.up"), product, quant::Q8_0, RANK, WIDE, rows(WIDE, RANK, 0.004), link(l, manifest::LINK_HCG_UP, N_HC as u32, down));
-                add(format!("blk.{l}.{half}.x"), product, quant::Q8_0, D, D, rows(D, D, 0.004), link(l, lp, norm, up));
+                add(format!("blk.{l}.{half}.x"), product, quant::Q8_0, D, D, rows(if experts && half == FFN { 2 * D } else { D }, D, 0.004), link(l, lp, norm, up));
             }
         }
         let (last, norm) = (N_LAYERS - 1, (NORMS + 2 * N_LAYERS) as u32);
@@ -188,7 +200,7 @@ impl HcgTier {
             })
             .collect();
         let entry_leaves: Vec<Hash> = entries.iter().map(|(_, b)| Entry::leaf(b)).collect();
-        Self { weights, chunk_leaves, entries, entry_leaves }
+        Self { weights, chunk_leaves, entries, entry_leaves, experts }
     }
 
     /// The serialized manifest of the tier.
@@ -219,7 +231,7 @@ impl HcgTier {
 
     pub fn chain_ctx(&self) -> ChainCtx {
         ChainCtx {
-            output_role_feed: false,
+            resid_rms_min: crate::chain::RESID_RMS_MIN, resid_rms_max: crate::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false,
             recur_out_f16: false,
             n_sel: 0,
             n_comp: 0,
@@ -231,7 +243,7 @@ impl HcgTier {
             eps: EPS,
             embd_scale: 1.0,
             trim_last: false,
-            n_used: 0,
+            n_used: 2 * self.experts as u32,
             n_attn: 0,
             n_recur: 0,
             seq_heads: 0,
@@ -240,6 +252,10 @@ impl HcgTier {
 
     pub fn prefix_ctx(&self, offset: u32) -> PrefixCtx {
         PrefixCtx { table: std::array::from_fn(|b| b as u32), offset, embd_entry: EMBD as u32, norm_entry: NORMS as u32, eps: EPS, embd_scale: 1.0, pre_norm: manifest::NONE }
+    }
+
+    fn n_router(&self) -> u64 {
+        if self.experts { N_LAYERS as u64 } else { 0 }
     }
 
     fn entry(&self, i: usize) -> &Entry {
@@ -295,7 +311,7 @@ impl HcgTier {
         let mut positions = Vec::with_capacity(tokens.len());
         for (t, &tok) in tokens.iter().enumerate() {
             let (n_ubatch, layout) = layout_at(t as u64, n_prompt);
-            let mut leaves = vec![Vec::new(); chain::n_pos_leaves(np, N_LAYERS as u64, 0) as usize];
+            let mut leaves = vec![Vec::new(); chain::n_pos_leaves(np, N_LAYERS as u64, self.n_router()) as usize];
             let mut put = |rank: usize, x: &[u8], y: &[f32]| {
                 leaves[2 * rank] = in_layout(x, layout);
                 leaves[2 * rank + 1] = bytes(y);
@@ -303,6 +319,7 @@ impl HcgTier {
             let e = quant::dequant_row(quant::Q8_0, self.row(EMBD, tok as usize), D).unwrap();
             let mut r: Vec<f32> = e.iter().copied().cycle().take(WIDE).collect();
             let mut resid = Vec::new();
+            let mut experts: Vec<(usize, Vec<u8>)> = Vec::new();
             for l in 0..N_LAYERS {
                 for (half, kind) in [(ATTN, Resid::Attn), (FFN, Resid::Out)] {
                     let down = half_rank(l, half, DOWN);
@@ -318,6 +335,11 @@ impl HcgTier {
                     put(down, &x[0], &y[0]);
                     put(down + 1, &x[1], &y[1]);
                     put(half_rank(l, half, X), &x_q, &o);
+                    if self.experts && half == FFN {
+                        let i = half_rank(l, half, X);
+                        let y: Vec<f32> = (D..2 * D).map(|r| dot::canonical_dot(quant::Q8_0, self.row(i, r), D, &x_q, q8::MMVQ).unwrap().y_hat as f32).collect();
+                        experts.push((2 * i + 1, [bytes(&y), [0u32, 1].iter().flat_map(|id| id.to_le_bytes()).collect()].concat()));
+                    }
                     resid.push((chain::resid_leaf(np, l as u64, kind) as usize, bytes(&r)));
                 }
             }
@@ -332,7 +354,10 @@ impl HcgTier {
             for (i, b) in resid {
                 leaves[i] = b;
             }
-            leaves[chain::meta_leaf(np, N_LAYERS as u64, 0) as usize] = chain::meta(t as u32, n_ubatch, tok).to_vec();
+            for (i, b) in experts {
+                leaves[i].extend(b);
+            }
+            leaves[chain::meta_leaf(np, N_LAYERS as u64, self.n_router()) as usize] = chain::meta(t as u32, n_ubatch, tok).to_vec();
             let hashes = leaves.iter().map(|b| *blake3::hash(b).as_bytes()).collect();
             positions.push(Position { tok, leaves, hashes });
         }
@@ -386,7 +411,7 @@ impl HcgTier {
         let point = Point {
             n_ubatch: layout_at(t, trace.n_prompt).0,
             pos_path: b3_path(&trace.pos_roots, t as usize),
-            meta_path: b3_path(&pos.hashes, chain::meta_leaf(np, N_LAYERS as u64, 0) as usize),
+            meta_path: b3_path(&pos.hashes, chain::meta_leaf(np, N_LAYERS as u64, self.n_router()) as usize),
             entry: self.entry_opening(drawn),
             partner: None,
             bias: None,
@@ -448,7 +473,7 @@ impl HcgTier {
             n_ubatch: layout_at(t, trace.n_prompt).0,
             tok: pos.tok,
             pos_path: b3_path(&trace.pos_roots, t as usize),
-            meta_path: b3_path(&pos.hashes, chain::meta_leaf(np, N_LAYERS as u64, 0) as usize),
+            meta_path: b3_path(&pos.hashes, chain::meta_leaf(np, N_LAYERS as u64, self.n_router()) as usize),
             layer: self.entry_opening(LAYERS + layer),
             product: self.entry_opening(product),
             dst: leaf_chunk(pos, chain::resid_leaf(np, layer as u64, kind), c),
@@ -571,6 +596,39 @@ mod tests {
             streams.insert(op.resid.dst.index as usize / (4 * D / B3_CHUNK));
         }
         assert_eq!((sites.len(), streams.len()), (2 * N_LAYERS, N_HC));
+    }
+
+    #[test]
+    fn every_expert_reads_the_input_of_its_layer() {
+        let tier = HcgTier::with_experts();
+        for slot_links in [false, true] {
+            let trace = tier.trace(&tokens(), 8, Fault::None);
+            let ctx = ChainCtx { slot_links, ..tier.chain_ctx() };
+            let mut seconds = 0;
+            for seed in seeds() {
+                for i in 0..draw::POINTS {
+                    let (mut p, tok, link) = tier.open_point(&trace, &seed, i);
+                    let d = draw::point(&seed, i);
+                    let drawn = p.entry.index as usize;
+                    let (mut ids, mut slot) = (None, 0);
+                    if tier.entry(drawn).n_exp > 1 {
+                        slot = (d[3] >> 32) % 2;
+                        let pos = &trace.positions[(d[0] % trace.positions.len() as u64) as usize];
+                        let (row, y) = (slot * D as u64 + d[2] % D as u64, 2 * drawn as u64 + 1);
+                        let yc = leaf_chunk(pos, y, row * 4 / B3_CHUNK as u64);
+                        p.y_chunk_index = yc.index;
+                        (p.y_chunk, p.y_chunk_path) = (yc.chunk, yc.chunk_path);
+                        p.rows = vec![tier.row_range(drawn, row as usize)];
+                        let c = leaf_chunk(pos, y, (2 * D * 4 / B3_CHUNK) as u64);
+                        ids = Some(crate::opening::ExpertIds { chunk: c.chunk, chunk_path: c.chunk_path });
+                    }
+                    let r = verify_chain_point(&tier.tier(), &ctx, &response(&trace), &seed, i, &p, tok, &link, ids.as_ref()).map(|_| ());
+                    seconds += slot as usize;
+                    assert_eq!(r, Ok(()));
+                }
+            }
+            assert!(seconds > 5, "{seconds}");
+        }
     }
 
     #[test]

@@ -57,7 +57,7 @@ use keryx_consensus_core::{
     blockhash::BlockHashExtensions,
     blockstatus::BlockStatus,
     coinbase::MinerData,
-    collateral::{ServiceProvidersSnapshot, ServiceStrikesSnapshot},
+    collateral::{AwaitedKey, KeyReleaseUse, ServiceProvidersSnapshot, ServiceStrikesSnapshot},
     daa_score_timestamp::DaaScoreTimestamp,
     errors::{
         coinbase::CoinbaseResult,
@@ -821,8 +821,20 @@ impl ConsensusApi for Consensus {
         self.virtual_processor.ai_request_is_drawn(request_hash)
     }
 
+    fn key_release_use(&self, payload: &[u8]) -> Option<KeyReleaseUse> {
+        self.virtual_processor.key_release_use(payload)
+    }
+
+    fn get_awaited_key(&self, request_hash: &[u8; 32]) -> Option<AwaitedKey> {
+        self.virtual_processor.awaited_key(request_hash)
+    }
+
     fn prompt_part_awaited(&self, request_hash: &[u8; 32], index: u8, part_hash: &[u8; 32]) -> Option<bool> {
         self.virtual_processor.prompt_part_awaited(request_hash, index, part_hash)
+    }
+
+    fn request_key(&self, request_hash: &[u8; 32]) -> Option<keryx_consensus_core::collateral::RequestKeyInfo> {
+        self.virtual_processor.request_key(request_hash)
     }
 
     fn request_prompt(&self, request_hash: &[u8; 32]) -> Option<keryx_consensus_core::collateral::RequestPrompt> {
@@ -866,6 +878,25 @@ impl ConsensusApi for Consensus {
         };
         let rates = self.storage.krx_rates_store.get(hash).optional().unwrap();
         Ok((hash, daa, rates.map(|r| (r.reference(daa, KRX_RATE_INITIAL), r.accepted(daa, KRX_RATE_INITIAL)))))
+    }
+
+    fn published_models(&self) -> Option<&'static keryx_consensus_core::model_schedule::ModelSchedule> {
+        self.storage.live_models.get()
+    }
+
+    fn reward_grids(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::reward_grid::RewardGrids>)> {
+        use crate::model::stores::reward_grids::RewardGridsStoreReader;
+        let hash = hash.unwrap_or_else(|| self.get_sink());
+        let Some(daa) = self.headers_store.get_daa_score(hash).optional().unwrap() else {
+            return Err(ConsensusError::HeaderNotFound(hash));
+        };
+        Ok((hash, daa, self.storage.reward_grids_store.get(hash).optional().unwrap()))
+    }
+
+    fn inference_rewards(&self, request_hashes: &[[u8; 32]]) -> Vec<([u8; 32], keryx_consensus_core::collateral::RewardEntry)> {
+        use crate::model::stores::service_reward::RewardKey;
+        let store = &self.storage.service_reward_store;
+        request_hashes.iter().filter_map(|h| Some((*h, store.get(RewardKey(*h)).optional().unwrap()?))).collect()
     }
 
     fn tier_reserve(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::coinbase::TierReserve>)> {

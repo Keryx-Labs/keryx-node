@@ -216,7 +216,13 @@ pub const TESTNET_H18_ACTIVATION_DAA: u64 = 1;
 pub const H19_ACTIVATION_DAA: u64 = 189_350_000;
 
 /// Testnet H19 gate. Node and miner.
-pub const TESTNET_H19_ACTIVATION_DAA: u64 = 3_000;
+pub const TESTNET_H19_ACTIVATION_DAA: u64 = 1;
+
+/// Mainnet Ignition gate. Node and miner.
+pub const IGNITION_ACTIVATION_DAA: u64 = 201_450_000;
+
+/// Testnet Ignition gate.
+pub const TESTNET_IGNITION_ACTIVATION_DAA: u64 = 3_000;
 
 /// Number of tiers of the H18 lineup.
 pub const H18_TIER_COUNT: usize = 8;
@@ -560,9 +566,40 @@ fn priced_prompt_tokens_h19(tier: u8, sealed_len: usize, prompt_tokens: u32) -> 
 /// `(inference_reward, priority_fee)`, in sompi, a request to `model_id` must pay at `rate`: its
 /// prompt takes `sealed_len` bytes, it announces `prompt_tokens` (0 = none) and asks for `max_tokens`.
 pub fn inference_price_h19(model_id: &[u8; 32], sealed_len: usize, prompt_tokens: u32, max_tokens: u32, rate: u64) -> Option<(u64, u64)> {
+    let (per_kilotoken, units) = inference_units_h19(model_id, sealed_len, prompt_tokens, max_tokens)?;
+    Some(crate::krx_rate::price_at_rate(per_kilotoken, units, rate))
+}
+
+/// Minimum `priority_fee` from `ignition_activation`, in sompi: the flat minimum transaction fee.
+pub const INFERENCE_FEE_MIN_IGNITION: u64 = 300_000;
+
+/// [`inference_price_h19`] from `ignition_activation`: the whole price is the `inference_reward`,
+/// the `priority_fee` is the flat network fee.
+pub fn inference_price_ignition(
+    model_id: &[u8; 32],
+    sealed_len: usize,
+    prompt_tokens: u32,
+    max_tokens: u32,
+    rate: u64,
+    lineup: Lineup,
+) -> Option<(u64, u64)> {
+    let tier = lineup.tiers().iter().position(|t| t.model_id == *model_id)? as u8;
+    let (per_kilotoken, units) = match lineup.published_model(tier) {
+        Some(m) => (m.price, inference_units(tier, sealed_len, prompt_tokens, max_tokens)),
+        None => inference_units_h19(model_id, sealed_len, prompt_tokens, max_tokens)?,
+    };
+    Some((crate::krx_rate::full_price_at_rate(per_kilotoken, units, rate), INFERENCE_FEE_MIN_IGNITION))
+}
+
+/// Price per 1 000 tokens of `model_id` and the prompt tokens a request to it pays for.
+fn inference_units_h19(model_id: &[u8; 32], sealed_len: usize, prompt_tokens: u32, max_tokens: u32) -> Option<(u64, u64)> {
     let tier = INFERENCE_PRICES_H19.iter().position(|(id, _)| id == model_id)?;
-    let units = priced_prompt_tokens_h19(tier as u8, sealed_len, prompt_tokens) + max_tokens as u64 * INFERENCE_ANSWER_PRICE_FACTOR_H19;
-    Some(crate::krx_rate::price_at_rate(INFERENCE_PRICES_H19[tier].1, units, rate))
+    Some((INFERENCE_PRICES_H19[tier].1, inference_units(tier as u8, sealed_len, prompt_tokens, max_tokens)))
+}
+
+/// Prompt tokens a request to `tier` pays for, its answer included.
+fn inference_units(tier: u8, sealed_len: usize, prompt_tokens: u32, max_tokens: u32) -> u64 {
+    priced_prompt_tokens_h19(tier, sealed_len, prompt_tokens) + max_tokens as u64 * INFERENCE_ANSWER_PRICE_FACTOR_H19
 }
 
 // --- Proof-of-Model possession (post-PoW). See POM_CONSENSUS_SPEC.md. ---
@@ -978,6 +1015,8 @@ pub enum Lineup {
     H18,
     /// `POM_TIERS_H19`, from `h19_activation`.
     H19,
+    /// The H19 lineup with the models published on chain.
+    Published(&'static crate::model_schedule::PublishedLineup),
 }
 
 impl Lineup {
@@ -992,27 +1031,55 @@ impl Lineup {
         }
     }
 
+    /// [`Self::at`] with the models of `schedule`.
+    pub fn with_models(h18: ForkActivation, h19: ForkActivation, schedule: Option<&crate::model_schedule::ModelSchedule>, daa_score: u64) -> Lineup {
+        Self::at(h18, h19, daa_score).published(schedule, daa_score)
+    }
+
+    /// This lineup with the models `schedule` has in force at `daa_score`.
+    pub fn published(self, schedule: Option<&crate::model_schedule::ModelSchedule>, daa_score: u64) -> Lineup {
+        if self == Lineup::H19 { schedule.and_then(|s| s.at(daa_score)).unwrap_or(self) } else { self }
+    }
+
+    /// Whether the lineup is the H19 one or follows it.
+    pub fn from_h19(self) -> bool {
+        matches!(self, Lineup::H19 | Lineup::Published(_))
+    }
+
+    /// The published model `tier` serves, if any.
+    pub fn published_model(self, tier: u8) -> Option<&'static crate::model_schedule::PublishedModel> {
+        match self {
+            Lineup::Published(l) => l.model(tier),
+            _ => None,
+        }
+    }
+
     /// Possession anchors of the lineup.
     pub fn tiers(self) -> &'static [crate::pom::PomTier] {
         match self {
             Lineup::H14 => POM_TIERS_H14,
             Lineup::H18 => POM_TIERS_H18,
             Lineup::H19 => POM_TIERS_H19,
+            Lineup::Published(l) => l.tiers(),
         }
     }
 }
 
-/// Whether `tier` serves another model under `to` than under `from`.
+/// Whether `tier` serves another model file under `to` than under `from`.
 pub fn lineup_tier_replaced(tier: u8, from: Lineup, to: Lineup) -> bool {
-    let model = |l: Lineup| l.tiers().get(tier as usize).map(|t| t.model_id);
+    let published = [from, to].iter().any(|l| matches!(l, Lineup::Published(_)));
+    let model = |l: Lineup| l.tiers().get(tier as usize).map(|t| (t.model_id, published.then_some(t.root)));
     model(from) != model(to)
 }
 
 /// Context pad tiles of `tier`; 0 = no pad.
 pub fn pom_v5_pad_tiles(tier: u8, pad_margin: bool, lineup: Lineup) -> u64 {
+    if let Some(m) = lineup.published_model(tier) {
+        return m.pad_tiles;
+    }
     let table: &[u64] = match lineup {
         Lineup::H18 => POM_V5_PAD_TILES_H18,
-        Lineup::H19 => POM_V5_PAD_TILES_H19,
+        Lineup::H19 | Lineup::Published(_) => POM_V5_PAD_TILES_H19,
         Lineup::H14 if pad_margin => &POM_V5_PAD_TILES_H16,
         Lineup::H14 => &POM_V5_PAD_TILES_H14,
     };
@@ -1232,7 +1299,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 347,
             n_products: 249,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 32,
             layer_base: 315,
             embd_entry: 249,
@@ -1278,7 +1345,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 563,
             n_products: 241,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 40,
             layer_base: 523,
             embd_entry: 361,
@@ -1324,7 +1391,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 571,
             n_products: 329,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 48,
             layer_base: 523,
             embd_entry: 329,
@@ -1370,7 +1437,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 691,
             n_products: 497,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 64,
             layer_base: 627,
             embd_entry: 497,
@@ -1416,7 +1483,7 @@ pub const TRACE_CHAINS_H15: [Option<TraceChain>; 5] = [
             n_entries: 530,
             n_products: 375,
         },
-        ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 27,
             layer_base: 503,
             embd_entry: 395,
@@ -1572,6 +1639,9 @@ pub const DECISION_MODELS_H19: &[[u8; 32]] = &[KEV_4B_MODEL_ID, GLIDE_9B_MODEL_I
 
 /// Whether `model_id` is a decision model under `lineup`.
 pub fn is_decision_model(model_id: &[u8; 32], lineup: Lineup) -> bool {
+    if let Lineup::Published(l) = lineup {
+        return l.is_decision(model_id);
+    }
     let models = if lineup == Lineup::H19 { DECISION_MODELS_H19 } else { DECISION_MODELS_H18 };
     models.contains(model_id)
 }
@@ -1658,7 +1728,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 348,
                 n_products: 249,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 32,
                 layer_base: 316,
                 embd_entry: 250,
@@ -1708,7 +1778,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 347,
                 n_products: 249,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 32,
                 layer_base: 315,
                 embd_entry: 249,
@@ -1763,7 +1833,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 598,
                 n_products: 266,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30,
                 n_layers: 30,
                 layer_base: 568,
                 embd_entry: 266,
@@ -1813,7 +1883,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 1120,
                 n_products: 737,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48,
                 n_layers: 48,
                 layer_base: 1072,
                 embd_entry: 737,
@@ -1863,7 +1933,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 690,
                 n_products: 496,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 64,
                 layer_base: 626,
                 embd_entry: 496,
@@ -1913,7 +1983,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_entries: 777,
                 n_products: 534,
             },
-            ctx: keryx_verifiable_inference::chain::ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+            ctx: keryx_verifiable_inference::chain::ChainCtx { resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
                 n_layers: 42,
                 layer_base: 735,
                 embd_entry: 569,
@@ -1964,7 +2034,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_products: 768,
             },
             ctx: keryx_verifiable_inference::chain::ChainCtx {
-                output_role_feed: false, recur_out_f16: true,
+                resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true,
                 n_layers: 45,
                 layer_base: 1079,
                 embd_entry: 802,
@@ -2020,7 +2090,7 @@ pub const TRACE_TIERS_H18: [Option<TraceTierH18>; H18_TIER_COUNT] = [
                 n_products: 546,
             },
             ctx: keryx_verifiable_inference::chain::ChainCtx {
-                output_role_feed: false, recur_out_f16: true,
+                resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true,
                 n_layers: 40,
                 layer_base: 832,
                 embd_entry: 546,
@@ -2082,6 +2152,25 @@ impl TraceRules {
         }
         self
     }
+
+    /// The rules with the links of the drawn slot, for a request accepted at/after `trace_slot_activation`.
+    pub fn with_slot_links(mut self, active: bool) -> Self {
+        if let Some(chain) = &mut self.chain {
+            chain.slot_links |= active;
+        }
+        self
+    }
+
+    /// The rules of `tier` in `lineup` with their Ignition changes, for a request accepted
+    /// at/after `ignition_activation`.
+    pub fn with_ignition(mut self, tier: u8, lineup: Lineup, active: bool) -> Self {
+        if let (true, Some(chain), Some(t)) = (active, &mut self.chain, lineup.tiers().get(tier as usize)) {
+            if lineup.published_model(tier).is_none() {
+                (chain.resid_rms_min, chain.resid_rms_max) = resid_rms_ignition(&t.model_id);
+            }
+        }
+        self
+    }
 }
 
 /// Trace data of the models H19 adds to the lineup.
@@ -2107,7 +2196,7 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                     n_products: 266,
                 },
                 ctx: keryx_verifiable_inference::chain::ChainCtx {
-                    output_role_feed: false,
+                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false,
                     recur_out_f16: true,
                     n_sel: 0,
                     n_comp: 0,
@@ -2166,7 +2255,7 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                     n_products: 497,
                 },
                 ctx: keryx_verifiable_inference::chain::ChainCtx {
-                    output_role_feed: false,
+                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false,
                     recur_out_f16: true,
                     n_sel: 0,
                     n_comp: 0,
@@ -2230,7 +2319,7 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                     n_products: 737,
                 },
                 ctx: keryx_verifiable_inference::chain::ChainCtx {
-                    output_role_feed: false,
+                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false,
                     recur_out_f16: true,
                     n_sel: 0,
                     n_comp: 0,
@@ -2289,7 +2378,7 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                     n_products: 555,
                 },
                 ctx: keryx_verifiable_inference::chain::ChainCtx {
-                    output_role_feed: false,
+                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false,
                     recur_out_f16: true,
                     n_sel: 0,
                     n_comp: 0,
@@ -2349,7 +2438,7 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
                     n_products: 546,
                 },
                 ctx: keryx_verifiable_inference::chain::ChainCtx {
-                    output_role_feed: false, recur_out_f16: true,
+                    resid_rms_min: keryx_verifiable_inference::chain::RESID_RMS_MIN, resid_rms_max: keryx_verifiable_inference::chain::RESID_RMS_MAX, output_role_feed: false, slot_links: false, recur_out_f16: true,
                     n_layers: 40,
                     layer_base: 832,
                     embd_entry: 546,
@@ -2388,6 +2477,16 @@ static TRACE_MODELS_H19: &[([u8; 32], TraceTierH18)] = &[
     ),
 ];
 
+/// Lower and upper RMS bounds of the residuals of `model_id` from `ignition_activation`.
+fn resid_rms_ignition(model_id: &[u8; 32]) -> (f64, f64) {
+    use keryx_verifiable_inference::chain::{RESID_RMS_MAX, RESID_RMS_MIN};
+    match *model_id {
+        GLM_5_3_FLASH_MODEL_ID => (1e-4, RESID_RMS_MAX),
+        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID => (RESID_RMS_MIN, 32_768.0),
+        _ => (RESID_RMS_MIN, RESID_RMS_MAX),
+    }
+}
+
 /// Trace data of `tier` from H18: it follows the model, whatever tier the model serves.
 fn trace_tier(tier: u8, lineup: Lineup) -> Option<TraceTierH18> {
     let model = lineup.tiers().get(tier as usize)?.model_id;
@@ -2401,8 +2500,19 @@ fn trace_tier(tier: u8, lineup: Lineup) -> Option<TraceTierH18> {
 /// Audit rules of `tier` in `lineup`; `prefix` selects the prefix rule and its manifests,
 /// `chain` stage 2 and its manifests, `attention` the attention manifests of the tiers that have one.
 pub fn trace_rules(tier: u8, prefix: bool, audit_all: bool, chain: bool, attention: bool, lineup: Lineup) -> Option<TraceRules> {
+    if let Some(m) = lineup.published_model(tier) {
+        return (chain && attention).then(|| TraceRules {
+            ctx: m.tier_ctx(),
+            prefix: Some(m.prefix.clone()),
+            chain: Some(m.chain.clone()),
+            audit_all,
+            attention: true,
+            decision: m.decision,
+            chain_parts: true,
+        });
+    }
     let h18 = match lineup {
-        Lineup::H18 | Lineup::H19 => Some(trace_tier(tier, lineup)?),
+        Lineup::H18 | Lineup::H19 | Lineup::Published(_) => Some(trace_tier(tier, lineup)?),
         Lineup::H14 => None,
     };
     let t = lineup.tiers().get(tier as usize)?;
@@ -2463,6 +2573,9 @@ const _: () = assert!(CONTEXT_FLOORS_H18.len() == POM_TIERS_H18.len());
 /// Context floor of each tier from `h19_activation`, in tokens.
 pub const CONTEXT_FLOORS_H19: &[u32] = &[65_536; H19_TIER_COUNT];
 
+/// Largest sealed prompt sent in parts from `ignition_activation`, whatever its model, in bytes.
+pub const MAX_SPLIT_PROMPT_LEN_IGNITION: usize = 2 * 65_536;
+
 const _: () = assert!(CONTEXT_FLOORS_H19.len() == H19_TIER_COUNT);
 
 /// Positions the chat template and the request prefix add to a prompt, at most.
@@ -2473,7 +2586,7 @@ pub fn context_floor(tier: u8, lineup: Lineup) -> Option<u32> {
     let floors: &[u32] = match lineup {
         Lineup::H14 => &CONTEXT_FLOORS_H14,
         Lineup::H18 => CONTEXT_FLOORS_H18,
-        Lineup::H19 => CONTEXT_FLOORS_H19,
+        Lineup::H19 | Lineup::Published(_) => CONTEXT_FLOORS_H19,
     };
     floors.get(tier as usize).copied()
 }
@@ -2486,8 +2599,8 @@ pub fn safe_prompt_len(tier: u8, max_tokens: u32, lineup: Lineup) -> Option<u32>
 
 /// Largest sealed prompt a request to `model_id` may send in parts: two bytes per token of the
 /// tier context floor.
-pub fn max_split_prompt_len_h19(model_id: &[u8; 32]) -> Option<usize> {
-    let tier = POM_TIERS_H19.iter().position(|t| t.model_id == *model_id)?;
+pub fn max_split_prompt_len_h19(model_id: &[u8; 32], lineup: Lineup) -> Option<usize> {
+    let tier = lineup.tiers().iter().position(|t| t.model_id == *model_id)?;
     Some(2 * context_floor(tier as u8, Lineup::H19)? as usize)
 }
 
@@ -2589,8 +2702,25 @@ pub const TIER_REWARD_BPS_H18: [u64; H18_TIER_COUNT] = [4_500, 6_000, 7_500, 8_5
 /// H19 (9-tier) tier-reward schedule, gated by `h19_activation`.
 pub const TIER_REWARD_BPS_H19: [u64; H19_TIER_COUNT] = [2_500, 4_000, 5_500, 6_000, 9_500, 20_000, 35_000, 40_000, 120_000];
 
-/// Ceiling of the tier reserve, in sompi (about six hours of inflow); inflow above it is burned.
+/// Tier-reward schedule from `ignition_activation` until the first one published on chain.
+pub const TIER_REWARD_BPS_IGNITION: [u64; H19_TIER_COUNT] = [2_500, 4_000, 5_500, 6_000, 7_000, 8_500, 35_000, 36_000, 90_000];
+
+/// Ceiling of the tier reserve before `ignition_activation`, in sompi; inflow above it is burned.
 pub const TIER_RESERVE_CAP_SOMPI: u64 = 360_000 * crate::constants::SOMPI_PER_KASPA;
+
+/// Rules of the tier reserve for a block, chosen from its own DAA score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TierReserveRule {
+    /// Ceiling above which inflow is burned, if any.
+    pub cap: Option<u64>,
+    /// The part of a miner cut its holder ratio withholds feeds the reserve instead of the burn.
+    pub keeps_ratio_shortfall: bool,
+}
+
+pub const TIER_RESERVE_RULE_H18: TierReserveRule =
+    TierReserveRule { cap: Some(TIER_RESERVE_CAP_SOMPI), keeps_ratio_shortfall: false };
+
+pub const TIER_RESERVE_RULE_IGNITION: TierReserveRule = TierReserveRule { cap: None, keeps_ratio_shortfall: true };
 
 /// Chain blocks over which the tier excess average of the reserve is taken.
 pub const TIER_RESERVE_AVERAGE_BLOCKS: u64 = 3_000;
@@ -3058,6 +3188,7 @@ pub struct OverrideParams {
     pub zk_precompiles_activation: Option<ForkActivation>,
     pub service_control_key: Option<keryx_hashes::Hash>,
     pub krx_rate_key: Option<keryx_hashes::Hash>,
+    pub reward_grid: Option<crate::reward_grid::RewardGridParams>,
 }
 
 impl From<Params> for OverrideParams {
@@ -3101,6 +3232,7 @@ impl From<Params> for OverrideParams {
             zk_precompiles_activation: Some(p.zk_precompiles_activation),
             service_control_key: Some(p.service_control_key),
             krx_rate_key: Some(p.krx_rate_key),
+            reward_grid: Some(p.reward_grid),
         }
     }
 }
@@ -3116,6 +3248,30 @@ pub const KRX_RATE_KEY: [u8; 32] = [
     0xb9, 0x29, 0x81, 0xb6, 0x26, 0x3b, 0x3b, 0xde, 0x1f, 0xb4, 0x9b, 0xa7, 0x29, 0x99, 0x93, 0x91,
     0x2d, 0xc4, 0xac, 0x87, 0xab, 0x24, 0x1a, 0x9d, 0xd7, 0x06, 0xd5, 0x61, 0x97, 0x47, 0xe9, 0x36,
 ];
+
+/// Key of the address that publishes the reward grids.
+pub const REWARD_GRID_KEY: [u8; 32] = [
+    0x06, 0xe9, 0x76, 0x59, 0xe4, 0xb2, 0xaf, 0x96, 0xab, 0xef, 0x76, 0xf6, 0x96, 0x61, 0x55, 0xb7,
+    0x80, 0x68, 0x4a, 0x58, 0x57, 0x3c, 0x77, 0x59, 0x7c, 0x54, 0xbe, 0x7d, 0xcf, 0xde, 0xbd, 0xcd,
+];
+
+/// Publisher and notices of the reward grids.
+pub const REWARD_GRID: crate::reward_grid::RewardGridParams = crate::reward_grid::RewardGridParams {
+    key: keryx_hashes::Hash::from_bytes(REWARD_GRID_KEY),
+    tier_notice: 2 * 864_000,
+    holder_notice: 2 * 864_000,
+    model_notice: 2 * 864_000,
+    model_lock: 864_000,
+};
+
+/// Testnet notices, short enough to try a publication.
+pub const TESTNET_REWARD_GRID: crate::reward_grid::RewardGridParams = crate::reward_grid::RewardGridParams {
+    tier_notice: 3_000,
+    holder_notice: 3_000,
+    model_notice: 3_000,
+    model_lock: 1_500,
+    ..REWARD_GRID
+};
 
 /// Consensus parameters. Contains settings and configurations which are consensus-sensitive.
 /// Changing one of these on a network node would exclude and prevent it from reaching consensus
@@ -3460,10 +3616,22 @@ pub struct Params {
     pub h18_activation: ForkActivation,
     /// H19 rules. On mainnet and testnet `toccata_activation` carries the same score.
     pub h19_activation: ForkActivation,
+    /// Ignition: tier reserve under `TIER_RESERVE_RULE_IGNITION`, requests priced by
+    /// `inference_price_ignition`, residual bounds per model.
+    pub ignition_activation: ForkActivation,
+
+    /// Slot rule of the audited input links.
+    pub trace_slot_activation: ForkActivation,
+
+    /// Requests are sealed without recipients, their key released to the drawn miners. Not before
+    /// `h19_activation`.
+    pub key_release_activation: ForkActivation,
     /// Key of the address that pays for control requests.
     pub service_control_key: keryx_hashes::Hash,
     /// Key of the address whose KRX rate publications count.
     pub krx_rate_key: keryx_hashes::Hash,
+    /// Publisher and notices of the reward grids, from `ignition_activation`.
+    pub reward_grid: crate::reward_grid::RewardGridParams,
     /// DAA window during which an escrow claim stays burnable (`collateral::SERVICE_BURNABLE_WINDOW_DAA`
     /// on mainnet; shrunk on test networks together with the depths).
     pub service_burnable_window_daa: u64,
@@ -3836,8 +4004,12 @@ impl Params {
             ratio_probation_activation: self.ratio_probation_activation,
             h18_activation: self.h18_activation,
             h19_activation: self.h19_activation,
+            ignition_activation: self.ignition_activation,
+            trace_slot_activation: self.trace_slot_activation,
+            key_release_activation: self.key_release_activation,
             service_control_key: overrides.service_control_key.unwrap_or(self.service_control_key),
             krx_rate_key: overrides.krx_rate_key.unwrap_or(self.krx_rate_key),
+            reward_grid: overrides.reward_grid.unwrap_or(self.reward_grid),
             service_burnable_window_daa: overrides.service_burnable_window_daa.unwrap_or(self.service_burnable_window_daa),
             service_strike_interval_daa: overrides.service_strike_interval_daa.unwrap_or(self.service_strike_interval_daa),
             service_suspension_daa: overrides.service_suspension_daa.unwrap_or(self.service_suspension_daa),
@@ -4083,8 +4255,12 @@ pub const MAINNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::new(H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(H19_ACTIVATION_DAA),
+    ignition_activation: ForkActivation::new(IGNITION_ACTIVATION_DAA),
+    trace_slot_activation: ForkActivation::new(IGNITION_ACTIVATION_DAA),
+    key_release_activation: ForkActivation::new(IGNITION_ACTIVATION_DAA),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
+    reward_grid: REWARD_GRID,
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
     service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
@@ -4158,8 +4334,8 @@ pub const TESTNET_PARAMS: Params = Params {
     inference_reward_minimums: INFERENCE_REWARD_MINIMUMS,
 
     // Testnet mirrors the current mainnet state from genesis: every fork shipped on mainnet
-    // (up to H14) is active from the first blocks, so the only transition exercised on this
-    // testnet is the H15 crossing at `TESTNET_H15_ACTIVATION_DAA`.
+    // is active from the first blocks, so the only transition exercised on this testnet is
+    // Ignition at `TESTNET_IGNITION_ACTIVATION_DAA`.
     opoi_v2_activation: ForkActivation::new(0),
     inference_reward_minimums_v2: INFERENCE_REWARD_MINIMUMS_V2,
 
@@ -4250,8 +4426,12 @@ pub const TESTNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::new(TESTNET_H17_ACTIVATION_DAA),
     h18_activation: ForkActivation::new(TESTNET_H18_ACTIVATION_DAA),
     h19_activation: ForkActivation::new(TESTNET_H19_ACTIVATION_DAA),
+    ignition_activation: ForkActivation::new(TESTNET_IGNITION_ACTIVATION_DAA),
+    trace_slot_activation: ForkActivation::new(TESTNET_IGNITION_ACTIVATION_DAA),
+    key_release_activation: ForkActivation::new(TESTNET_IGNITION_ACTIVATION_DAA),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
+    reward_grid: TESTNET_REWARD_GRID,
     service_burnable_window_daa: 6_000,
     service_strike_interval_daa: 3_000,
     service_suspension_daa: 6_000,
@@ -4381,8 +4561,12 @@ pub const SIMNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::never(),
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
+    ignition_activation: ForkActivation::never(),
+    trace_slot_activation: ForkActivation::never(),
+    key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
+    reward_grid: REWARD_GRID,
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
     service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
@@ -4506,8 +4690,12 @@ pub const DEVNET_PARAMS: Params = Params {
     ratio_probation_activation: ForkActivation::never(),
     h18_activation: ForkActivation::never(),
     h19_activation: ForkActivation::never(),
+    ignition_activation: ForkActivation::never(),
+    trace_slot_activation: ForkActivation::never(),
+    key_release_activation: ForkActivation::never(),
     service_control_key: keryx_hashes::Hash::from_bytes(SERVICE_CONTROL_KEY),
     krx_rate_key: keryx_hashes::Hash::from_bytes(KRX_RATE_KEY),
+    reward_grid: REWARD_GRID,
     service_burnable_window_daa: crate::collateral::SERVICE_BURNABLE_WINDOW_DAA,
     service_strike_interval_daa: crate::collateral::SERVICE_STRIKE_INTERVAL_DAA,
     service_suspension_daa: crate::collateral::SERVICE_SUSPENSION_DAA,
@@ -4926,6 +5114,13 @@ mod pad_table_tests {
     }
 
     #[test]
+    fn the_reward_grid_key_is_the_publishing_address() {
+        let address = keryx_addresses::Address::new(keryx_addresses::Prefix::Mainnet, keryx_addresses::Version::PubKey, &REWARD_GRID_KEY);
+        assert_eq!(address.to_string(), "keryx:qqrwjajeuje2l94taam0d9np2kmcq6z2tptnca6e032tulw0m67u67ugn2xwf");
+        assert_ne!(REWARD_GRID_KEY, KRX_RATE_KEY);
+    }
+
+    #[test]
     fn the_krx_rate_key_is_the_publishing_address() {
         let address = |prefix| keryx_addresses::Address::new(prefix, keryx_addresses::Version::PubKey, &KRX_RATE_KEY).to_string();
         assert_eq!(address(keryx_addresses::Prefix::Mainnet), "keryx:qzujnqdkycanhhslkjd6w2vejwgjm39vs74jgx5a6urd2cvhgl5nvlnkyge00");
@@ -4965,6 +5160,19 @@ mod pad_table_tests {
     }
 
     #[test]
+    fn ignition_pays_the_whole_price_to_the_responder() {
+        for (model, _) in INFERENCE_PRICES_H19 {
+            for (sealed, tokens, answer) in [(0, 0, 0), (0, 1_001, 256), (23_606, 62_500, 4_096), (250_000, 62_500, 0)] {
+                for rate in [crate::krx_rate::MIN_RATE, KRX_RATE_INITIAL, crate::krx_rate::MAX_RATE] {
+                    let (reward, fee) = inference_price_h19(model, sealed, tokens, answer, rate).unwrap();
+                    assert_eq!(inference_price_ignition(model, sealed, tokens, answer, rate, Lineup::H19), Some((reward + fee, 300_000)));
+                }
+            }
+        }
+        assert_eq!(inference_price_ignition(&QWEN3_8_27B_MODEL_ID, 0, 1_000, 0, KRX_RATE_INITIAL, Lineup::H19), None);
+    }
+
+    #[test]
     fn h19_lineup_rules() {
         let (h18, h19) = (ForkActivation::new(1_000), ForkActivation::new(2_000));
         assert_eq!(Lineup::at(h18, h19, 1_999), Lineup::H18);
@@ -4991,8 +5199,8 @@ mod pad_table_tests {
         }
         assert_eq!(context_floor(H19_TIER_COUNT as u8, Lineup::H19), None);
         assert!(is_decision_model(&CERNO_27B_MODEL_ID, Lineup::H19) && !is_decision_model(&CERNO_27B_MODEL_ID, Lineup::H18));
-        assert_eq!(max_split_prompt_len_h19(&QWEN4_35B_A3B_MODEL_ID), Some(2 * 65_536));
-        assert_eq!(max_split_prompt_len_h19(&QWEN3_8_27B_TURBO_MODEL_ID), None);
+        assert_eq!(max_split_prompt_len_h19(&QWEN4_35B_A3B_MODEL_ID, Lineup::H19), Some(2 * 65_536));
+        assert_eq!(max_split_prompt_len_h19(&QWEN3_8_27B_TURBO_MODEL_ID, Lineup::H19), None);
         let bps = tier_reward_bps(true, true, true, true);
         assert_eq!(bps, &TIER_REWARD_BPS_H19);
         assert!(bps.windows(2).all(|w| w[0] < w[1]));
@@ -5040,10 +5248,50 @@ mod pad_table_tests {
     }
 
     #[test]
+    fn ignition_only_widens_the_residual_bounds_of_glm_and_deepseek_1214() {
+        use keryx_verifiable_inference::chain::{ChainCtx, RESID_RMS_MAX, RESID_RMS_MIN};
+        let mut widened = 0;
+        for (tier, t) in POM_TIERS_H19.iter().enumerate() {
+            let rules = trace_rules(tier as u8, true, true, true, true, Lineup::H19).unwrap().with_h19(true);
+            let before = rules.clone().with_ignition(tier as u8, Lineup::H19, false).chain;
+            let after = rules.clone().with_ignition(tier as u8, Lineup::H19, true).chain.unwrap();
+            assert_eq!(before, rules.chain);
+            let before = before.unwrap();
+            assert_eq!((before.resid_rms_min, before.resid_rms_max), (RESID_RMS_MIN, RESID_RMS_MAX));
+            let (min, max) = match t.model_id {
+                GLM_5_3_FLASH_MODEL_ID => (1e-4, RESID_RMS_MAX),
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID => (RESID_RMS_MIN, 32_768.0),
+                _ => (RESID_RMS_MIN, RESID_RMS_MAX),
+            };
+            assert_eq!(after, ChainCtx { resid_rms_min: min, resid_rms_max: max, ..before });
+            widened += (after != before) as u32;
+        }
+        assert_eq!(widened, 2);
+    }
+
+    #[test]
     fn h19_and_toccata_share_one_score() {
         for p in [&MAINNET_PARAMS, &TESTNET_PARAMS] {
             assert_eq!(p.h19_activation, p.toccata_activation);
-            assert!(p.h19_activation == ForkActivation::never() || p.h19_activation.daa_score() > p.h18_activation.daa_score());
+            assert!(p.h19_activation == ForkActivation::never() || p.h19_activation.daa_score() >= p.h18_activation.daa_score());
+        }
+    }
+
+    #[test]
+    fn ignition_gates_share_one_score() {
+        assert_eq!(MAINNET_PARAMS.ignition_activation.daa_score(), IGNITION_ACTIVATION_DAA);
+        assert_eq!(TESTNET_PARAMS.ignition_activation.daa_score(), TESTNET_IGNITION_ACTIVATION_DAA);
+        for p in [&MAINNET_PARAMS, &TESTNET_PARAMS, &SIMNET_PARAMS, &DEVNET_PARAMS] {
+            assert_eq!(p.trace_slot_activation, p.ignition_activation);
+            assert_eq!(p.key_release_activation, p.ignition_activation);
+        }
+    }
+
+    #[test]
+    fn ignition_follows_h19() {
+        for p in [&MAINNET_PARAMS, &TESTNET_PARAMS, &SIMNET_PARAMS, &DEVNET_PARAMS] {
+            assert!(p.key_release_activation == ForkActivation::never() || p.key_release_activation.daa_score() > p.h19_activation.daa_score());
+            assert!(p.ignition_activation == ForkActivation::never() || p.ignition_activation.daa_score() > p.h19_activation.daa_score());
         }
     }
 

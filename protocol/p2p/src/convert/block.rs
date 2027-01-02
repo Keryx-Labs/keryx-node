@@ -75,9 +75,12 @@ pub fn decode_pom_proof(
     block_task: Option<Vec<u8>>,
 ) -> Result<Option<PomProof>, ConversionError> {
     if let Some(bytes) = pom_proof_deduped {
-        let tier = pom_v4_wire::deduped_tier(&bytes).ok_or(ConversionError::PomProofDecode)?;
-        let (seed, n_chunks) = pom_v4_wire::v4_wire_context(header, tier).map_err(|_| ConversionError::PomProofDecode)?;
-        let mut proof = pom_v4_wire::decode_v4_deduped(&bytes, seed, n_chunks).map_err(|_| ConversionError::PomProofDecode)?;
+        let decoded = pom_v4_wire::deduped_tier(&bytes)
+            .and_then(|tier| pom_v4_wire::v4_wire_context(header, tier).ok())
+            .and_then(|(seed, n_chunks)| pom_v4_wire::decode_v4_deduped(&bytes, seed, n_chunks).ok());
+        // The shape of the tree follows the published models, which a node behind may not know yet:
+        // the block comes as one without its proof.
+        let Some(mut proof) = decoded else { return Ok(None) };
         proof.task = block_task;
         proof.sanitize_task(header.daa_score);
         return Ok(Some(proof));
@@ -279,6 +282,15 @@ mod tests {
         wire.transactions[0].outputs[0].covenant = Some((&binding).into());
         let decoded = BlockBody::try_from(wire).unwrap();
         assert!(decoded[0].outputs[0].covenant.is_none());
+    }
+
+    #[test]
+    fn a_compact_proof_that_does_not_decode_is_absent() {
+        let header = Header::from_precomputed_hash(Hash::from(7u64), vec![]);
+        for bytes in [vec![], vec![0u8; 40], vec![200u8; 40]] {
+            assert!(matches!(decode_pom_proof(&header, None, Some(bytes), None), Ok(None)));
+        }
+        assert!(decode_pom_proof(&header, Some(vec![1]), None, None).is_err());
     }
 
     #[test]

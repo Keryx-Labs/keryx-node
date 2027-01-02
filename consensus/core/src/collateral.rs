@@ -178,7 +178,7 @@ const PHASE_GENERATIONS: u64 = 2;
 /// generated position at the generation floor of its tier.
 pub fn attn_phase_window_daa(tier: u8, max_tokens: u32, n_prompt: u32, n_pos: u32, lineup: Lineup) -> u64 {
     let generated = n_pos.saturating_sub(n_prompt).min(max_tokens);
-    let replay = if lineup == Lineup::H19 {
+    let replay = if lineup.from_h19() {
         PHASE_GENERATIONS * generation_daa(tier, generated, lineup)
     } else {
         let per_token: u64 = match tier {
@@ -193,7 +193,7 @@ pub fn attn_phase_window_daa(tier: u8, max_tokens: u32, n_prompt: u32, n_pos: u3
 
 /// Window of the first opening of a response, its prompt not counted.
 fn first_opening_window_daa(tier: u8, max_tokens: u32, generated: u32, v2: bool, lineup: Lineup) -> u64 {
-    if lineup == Lineup::H19 {
+    if lineup.from_h19() {
         SERVICE_WINDOW_BASE_DAA_V2 + FIRST_OPENING_GENERATIONS * generation_daa(tier, generated.min(max_tokens), lineup)
     } else {
         service_window_daa_at(tier, max_tokens, v2)
@@ -250,6 +250,48 @@ pub struct PromptPartEvent {
     pub part_hash: [u8; 32],
     /// Block that carries the part.
     pub block: Hash,
+}
+
+/// Key point commitment of a keyless request: its ephemeral key and commitment, compressed.
+pub type KeyCommitmentBytes = [u8; 66];
+
+/// A well-formed key release accepted in a chain block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyReleaseEvent {
+    pub request_hash: [u8; 32],
+    pub round: u8,
+    /// Escrow keys it is sealed to, ascending.
+    pub escrows: Vec<Hash>,
+    /// Block that carries the release.
+    pub block: Hash,
+}
+
+/// What a valid key release is worth to a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyReleaseUse {
+    /// The ledger awaits it.
+    Awaited,
+    /// The ledger may await it once the next round of its request is drawn.
+    Early,
+}
+
+/// The miners a keyless request awaits its key for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AwaitedKey {
+    pub round: u8,
+    /// Escrow keys to seal the key to, ascending.
+    pub escrows: Vec<Hash>,
+    pub deadline_daa: u64,
+}
+
+/// The key of a pending keyless request, as far as it was released.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestKeyInfo {
+    pub awaited: Option<AwaitedKey>,
+    /// Round of the last accepted release; zero before.
+    pub released_round: u8,
+    /// Payload of that release.
+    pub release: Vec<u8>,
 }
 
 /// The sealed prompt of a pending request sent in parts, as far as it was accepted.
@@ -320,6 +362,15 @@ pub struct TraceInputs<'a> {
     pub prompt_parts: &'a [PromptPartEvent],
     /// Most tokens a responder reads of the prompt of the accepted requests that announce it.
     pub prompt_tokens: &'a [([u8; 32], u32)],
+    /// Key commitments of the accepted keyless requests.
+    pub key_requests: &'a [([u8; 32], KeyCommitmentBytes)],
+    /// Escrow keys (ascending) the accepted keyless requests already gave their key to, and the
+    /// block that carried each.
+    pub named: &'a [([u8; 32], Vec<Hash>, Hash)],
+    /// Key releases accepted by this block.
+    pub key_releases: &'a [KeyReleaseEvent],
+    /// Whether the release at an index of `key_releases` holds the key a commitment commits to.
+    pub key_release_valid: &'a dyn Fn(&KeyCommitmentBytes, usize) -> bool,
 }
 
 const TRACE_TIER_UNKNOWN: u8 = u8::MAX;
@@ -351,7 +402,7 @@ fn trace_shape_ok(req: &PendingRequest, shape: &TraceShape, rules: Option<&crate
         Some(_) => keryx_verifiable_inference::decision::shape_ok_within,
         None => keryx_verifiable_inference::shape::shape_ok_within,
     };
-    let max_positions = if lineup == Lineup::H19 { MAX_TRACE_POSITIONS_H19 } else { MAX_TRACE_POSITIONS };
+    let max_positions = if lineup.from_h19() { MAX_TRACE_POSITIONS_H19 } else { MAX_TRACE_POSITIONS };
     let (prompt_len, sized_ok) = match req.prompt_tokens {
         0 => (req.prompt_len, true),
         t => (
@@ -955,7 +1006,7 @@ pub const AI_REQUEST_MAX_TOKENS_CAPS_H19: &[u32] = &[AI_REQUEST_MAX_TOKENS_CAP; 
 
 /// Most tokens a request to `tier` may ask for.
 pub fn max_tokens_cap(tier: u8, lineup: Lineup) -> u32 {
-    let caps: &[u32] = if lineup == Lineup::H19 { AI_REQUEST_MAX_TOKENS_CAPS_H19 } else { &[] };
+    let caps: &[u32] = if lineup.from_h19() { AI_REQUEST_MAX_TOKENS_CAPS_H19 } else { &[] };
     caps.get(tier as usize).copied().unwrap_or(AI_REQUEST_MAX_TOKENS_CAP)
 }
 
@@ -1010,7 +1061,7 @@ const SEALED_BYTE_TOKENS_H19: u32 = 10;
 
 /// Most prompt tokens the window of a request of `tier` counts for `prompt_len` sealed bytes.
 pub(crate) fn prompt_tokens_bound(tier: u8, prompt_len: u32, lineup: Lineup) -> u32 {
-    if lineup != Lineup::H19 {
+    if !lineup.from_h19() {
         return prompt_len;
     }
     let floor = crate::config::params::context_floor(tier, lineup).unwrap_or(u32::MAX);
@@ -1024,7 +1075,7 @@ pub const SERVICE_QUEUE_CAP: usize = 64;
 /// Serving work of one request under the v3 window, in DAA: `n_prompt` prompt tokens (or
 /// sealed bytes, which bound them) and `generated` generated tokens.
 pub fn service_work_daa(tier: u8, n_prompt: u32, generated: u32, lineup: Lineup) -> u64 {
-    let prompt_rate = if lineup == Lineup::H19 { SERVICE_PROMPT_RATE_H19 } else { SERVICE_PROMPT_RATE };
+    let prompt_rate = if lineup.from_h19() { SERVICE_PROMPT_RATE_H19 } else { SERVICE_PROMPT_RATE };
     prompt_rate * (n_prompt as u64).div_ceil(100) + generation_daa(tier, generated, lineup)
 }
 
@@ -1033,9 +1084,9 @@ fn generation_daa(tier: u8, generated: u32, lineup: Lineup) -> u64 {
     let rates: &[u64] = match lineup {
         Lineup::H14 => &SERVICE_WINDOW_RATE_V3,
         Lineup::H18 => SERVICE_WINDOW_RATE_H18,
-        Lineup::H19 => SERVICE_WINDOW_RATE_H19,
+        Lineup::H19 | Lineup::Published(_) => SERVICE_WINDOW_RATE_H19,
     };
-    let rate = rates[(tier as usize).min(rates.len() - 1)];
+    let rate = lineup.published_model(tier).map_or(rates[(tier as usize).min(rates.len() - 1)], |m| m.window_rate);
     (rate * generated.min(max_tokens_cap(tier, lineup)) as u64).div_ceil(100)
 }
 
@@ -1054,13 +1105,15 @@ pub fn reward_draw_window_daa(tier: u8, prompt_len: u32, max_tokens: u32, lineup
 struct LineupGates {
     h18: Option<u64>,
     h19: Option<u64>,
+    /// Models published on chain.
+    models: Option<&'static crate::model_schedule::ModelSchedule>,
 }
 
 /// Lineup of a request accepted at `accepted_daa`.
 fn lineup_from(gates: LineupGates, accepted_daa: u64) -> Lineup {
     let active = |gate: Option<u64>| gate.is_some_and(|a| accepted_daa >= a);
     if active(gates.h19) {
-        Lineup::H19
+        Lineup::H19.published(gates.models, accepted_daa)
     } else if active(gates.h18) {
         Lineup::H18
     } else {
@@ -1077,6 +1130,10 @@ pub const SERVICE_DRAW_MINERS: usize = 3;
 pub const SERVICE_DRAW_ROUNDS: u8 = 3;
 /// DAA after the acceptance of a request sent in parts by which they must all be accepted.
 pub const PROMPT_PARTS_WINDOW_DAA: u64 = 600;
+/// DAA after a draw by which the key of a keyless request must be released to the drawn miners.
+pub const KEY_RELEASE_WINDOW_DAA: u64 = 600;
+/// Escrow keys a release is sealed to, at most.
+pub const KEY_RELEASE_MAX_ESCROWS: usize = 128;
 /// Delay between a request's acceptance, or that of its last part, and the chain block that seeds
 /// its first round.
 pub const SERVICE_DRAW_DELAY_DAA: u64 = 10;
@@ -1127,6 +1184,63 @@ pub fn draw_service_miners(
     }
     drawn.sort_unstable();
     drawn
+}
+
+/// Identities a requester may name, in order of rank, for the cohort may move before acceptance.
+pub const NAMED_MINERS_SLACK: usize = 2 * SERVICE_DRAW_MINERS;
+/// Domain separator of the rank of the miners a requester names.
+pub const NAMED_MINERS_DOMAIN: &[u8] = b"KeryxNamedMinersV1";
+/// Domain separator of the rank of the miners given the key of a control request.
+const CONTROL_KEY_HOLDERS_DOMAIN: &[u8] = b"KeryxControlKeyHoldersV1";
+
+/// The identities of `pool` by rank for a request seeded with `seed`: each takes the lowest of one
+/// hash per block it produced.
+pub fn rank_named_miners(seed: &PrivateCohortSeed, pool: &[(Hash, Hash, u64)]) -> Vec<Hash> {
+    let mut blocks: std::collections::BTreeMap<Hash, u64> = Default::default();
+    for (id, _, n) in pool {
+        *blocks.entry(*id).or_default() += n;
+    }
+    let mut ranked: Vec<([u8; 32], Hash)> = blocks
+        .into_iter()
+        .map(|(id, n)| {
+            let mut prefix = blake2b_simd::Params::new().hash_length(32).to_state();
+            prefix.update(NAMED_MINERS_DOMAIN);
+            prefix.update(seed);
+            prefix.update(&id.as_bytes());
+            let ticket = |i: u64| <[u8; 32]>::try_from(prefix.clone().update(&i.to_le_bytes()).finalize().as_bytes()).unwrap();
+            ((0..n.max(1)).map(ticket).min().unwrap(), id)
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The `(identity, escrow key)` pairs a request seeded with `seed` gives its key to. Sorted.
+pub fn named_miners(seed: &PrivateCohortSeed, pool: &[(Hash, Hash, u64)]) -> Vec<(Hash, Hash)> {
+    let first: Vec<Hash> = rank_named_miners(seed, pool).into_iter().take(SERVICE_DRAW_MINERS).collect();
+    key_holders(pool.iter().filter(|(id, _, _)| first.contains(id)).copied().collect())
+}
+
+/// The miners of `pool` the keys `escrows` (ascending) name for a request seeded with `seed`;
+/// `None` when they are not miners its requester may name.
+fn accepted_named_miners(seed: &PrivateCohortSeed, pool: Vec<(Hash, Hash, u64)>, escrows: &[Hash]) -> Option<Vec<(Hash, Hash)>> {
+    let ranked = rank_named_miners(seed, &pool);
+    let wanted = ranked.len().min(SERVICE_DRAW_MINERS);
+    let named: std::collections::BTreeSet<Hash> =
+        pool.iter().filter(|(_, escrow, _)| escrows.binary_search(escrow).is_ok()).map(|(id, _, _)| *id).collect();
+    if named.len() > SERVICE_DRAW_MINERS || !named.iter().all(|id| ranked.iter().take(NAMED_MINERS_SLACK).any(|r| r == id)) {
+        return None;
+    }
+    let holders = key_holders(pool.into_iter().filter(|(id, _, _)| named.contains(id)).collect());
+    // A miner whose keys are not all named is not bound to answer.
+    let kept: Vec<(Hash, Hash)> = holders
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|keys| keys.iter().all(|(_, escrow)| escrows.binary_search(escrow).is_ok()))
+        .flatten()
+        .copied()
+        .collect();
+    let identities = kept.chunk_by(|a, b| a.0 == b.0).count();
+    (identities > 0 && identities + 1 >= wanted).then_some(kept)
 }
 
 /// Seed of the reward draw of `request_hash` closed by the chain block `chain_hash`.
@@ -1280,6 +1394,8 @@ pub struct ServiceProvider {
     pub model_id: [u8; 32],
     pub identity: Hash,
     pub escrow_pubkey: [u8; 32],
+    /// Blocks of the window announcing this key.
+    pub blocks: u64,
 }
 
 /// Display snapshot of the currently eligible responders per tier (`getServiceProviders`).
@@ -1351,6 +1467,71 @@ struct PendingRequest {
     parts: Option<PromptParts>,
     /// Most tokens a responder reads of the prompt; zero when the request does not announce it.
     prompt_tokens: u32,
+    /// Present for a keyless request.
+    key: Option<RequestKey>,
+}
+
+/// Progress of the key of a keyless request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequestKey {
+    commitment: KeyCommitmentBytes,
+    /// Draws made so far.
+    round: u8,
+    /// The draw waiting for its release: its DAA score and `(identity, escrow key)` pairs, sorted.
+    awaited: Option<(u64, Vec<(Hash, Hash)>)>,
+    /// Block that carried the last accepted release.
+    block: Option<Hash>,
+}
+
+impl RequestKey {
+    /// Whether the first miners hold the key from the request itself and only wait to be armed.
+    fn is_named(&self) -> bool {
+        self.round == 1 && self.awaited.is_some() && self.block.is_some()
+    }
+
+    fn awaited_escrows(&self) -> Vec<Hash> {
+        let mut escrows: Vec<Hash> = self.awaited.iter().flat_map(|(_, miners)| miners.iter().map(|(_, escrow)| *escrow)).collect();
+        escrows.sort_unstable();
+        escrows.dedup();
+        escrows
+    }
+
+    fn awaits(&self, escrow: &Hash) -> bool {
+        self.awaited.iter().any(|(_, miners)| miners.iter().any(|(_, e)| e == escrow))
+    }
+}
+
+/// The escrow keys of `pool` a key is released to: those that produced most, the same number for
+/// every identity, [`KEY_RELEASE_MAX_ESCROWS`] in all at most. Sorted.
+fn key_holders(mut pool: Vec<(Hash, Hash, u64)>) -> Vec<(Hash, Hash)> {
+    pool.sort_unstable_by_key(|(id, escrow, n)| (*id, std::cmp::Reverse(*n), *escrow));
+    let identities = pool.chunk_by(|a, b| a.0 == b.0).count().max(1);
+    let share = (KEY_RELEASE_MAX_ESCROWS / identities).max(1);
+    let mut kept: Vec<(Hash, Hash)> = pool
+        .chunk_by(|a, b| a.0 == b.0)
+        .take(KEY_RELEASE_MAX_ESCROWS)
+        .flat_map(|keys| keys.iter().take(share).map(|(id, escrow, _)| (*id, *escrow)))
+        .collect();
+    kept.sort_unstable();
+    kept
+}
+
+/// The escrow keys of `pool` the key of control request `rh` is released to. Above
+/// [`KEY_RELEASE_MAX_ESCROWS`] identities, each request ranks them anew.
+fn control_key_holders(rh: &[u8; 32], mut pool: Vec<(Hash, Hash, u64)>) -> Vec<(Hash, Hash)> {
+    let identities: std::collections::BTreeSet<Hash> = pool.iter().map(|(id, _, _)| *id).collect();
+    if identities.len() > KEY_RELEASE_MAX_ESCROWS {
+        let rank = |id: &Hash| {
+            let mut state = blake2b_simd::Params::new().hash_length(32).to_state();
+            state.update(CONTROL_KEY_HOLDERS_DOMAIN).update(rh).update(&id.as_bytes());
+            <[u8; 32]>::try_from(state.finalize().as_bytes()).unwrap()
+        };
+        let mut ranked: Vec<([u8; 32], Hash)> = identities.iter().map(|id| (rank(id), *id)).collect();
+        ranked.sort_unstable();
+        let kept: std::collections::BTreeSet<Hash> = ranked.into_iter().take(KEY_RELEASE_MAX_ESCROWS).map(|(_, id)| id).collect();
+        pool.retain(|(id, _, _)| kept.contains(id));
+    }
+    key_holders(pool)
 }
 
 /// The accepted parts of a long prompt.
@@ -1412,7 +1593,7 @@ pub enum RequestAwait {
 impl PendingRequest {
     /// Most prompt tokens the windows of the request count.
     fn prompt_bound(&self, lineup: Lineup) -> u32 {
-        if lineup != Lineup::H19 {
+        if !lineup.from_h19() {
             return prompt_tokens_bound(self.tier, self.prompt_len, lineup);
         }
         let tokens = match self.prompt_tokens {
@@ -1492,6 +1673,29 @@ fn backlog_daa(backlog: u64) -> u64 {
 /// Whether a candidate of the draw of `rh` is in `awaiting`.
 fn draw_awaits_audit(awaiting: &std::collections::BTreeSet<([u8; 32], Hash)>, rh: &[u8; 32], draw: &RewardDraw) -> bool {
     draw.candidates.iter().any(|(id, _)| awaiting.contains(&(*rh, *id)))
+}
+
+/// The members of the cohort of `req` that answered past their own window.
+fn late_answers(req: &PendingRequest, audit: &Audit, lineup: Lineup, own_shape: bool) -> Vec<Hash> {
+    let Some(w) = &audit.v3 else { return Vec::new() };
+    let (p, g) = req.reference_shape(lineup);
+    let bound = req.prompt_bound(lineup);
+    let reference = service_window_daa_v3(req.tier, p, g, lineup);
+    w.answers
+        .iter()
+        .filter(|(id, at, shape)| {
+            let window = match shape.filter(|_| own_shape) {
+                Some((sp, sg)) => {
+                    let sp = if bound > 0 { sp.min(bound) } else { sp };
+                    reference.max(service_window_daa_v3(req.tier, sp, sg.min(req.max_tokens), lineup))
+                }
+                None => reference,
+            };
+            let allowed = w.arm_daa + window;
+            audit.cohort.binary_search(id).ok().and_then(|i| w.queue.get(i)).is_some_and(|(queued, capped)| !capped && *at > allowed + queued)
+        })
+        .map(|(id, _, _)| *id)
+        .collect()
 }
 
 /// A reward draw: opened by the first credited response, closed `W` DAA later.
@@ -1928,6 +2132,9 @@ impl ServiceLedger {
                     .and_then(|tr| tr.split_prompts.iter().find(|(h, _)| h == rh))
                     .map(|(_, hashes)| PromptParts::new(hashes.clone())),
                 prompt_tokens: traces.and_then(|tr| tr.prompt_tokens.iter().find(|(h, _)| h == rh)).map(|(_, t)| *t).unwrap_or(0),
+                key: traces
+                    .and_then(|tr| tr.key_requests.iter().find(|(h, _)| h == rh))
+                    .map(|(_, commitment)| RequestKey { commitment: *commitment, round: 0, awaited: None, block: None }),
             });
             if let Some(tr) = traces.filter(|tr| tr.shape) {
                 let rules = (tr.tier)(entry.tier, daa);
@@ -1983,6 +2190,23 @@ impl ServiceLedger {
             }
         }
 
+        let mut released: std::collections::BTreeSet<[u8; 32]> = Default::default();
+        if let Some(tr) = traces {
+            for (rh, escrows, block) in tr.named {
+                self.take_named_miners(rh, escrows, *block, tr, daa);
+            }
+            for (i, ev) in tr.key_releases.iter().enumerate() {
+                if self.key_release_awaited(&ev.request_hash, ev.round, &ev.escrows) != Some(true) || released.contains(&ev.request_hash) {
+                    continue;
+                }
+                let key = self.pending.get_mut(&ev.request_hash).and_then(|req| req.key.as_mut()).unwrap();
+                if (tr.key_release_valid)(&key.commitment, i) {
+                    key.block = Some(ev.block);
+                    released.insert(ev.request_hash);
+                }
+            }
+        }
+
         // A traced response whose commitment does not fit the sealed sizes of its request and
         // answer is not an answer: neither credited nor audited.
         let mut misshaped: Vec<([u8; 32], Hash)> = Vec::new();
@@ -1996,7 +2220,7 @@ impl ServiceLedger {
             for ev in trace_responses.iter() {
                 let answer_len = if ev.tokens {
                     let accepted_daa = self.pending.get(&ev.request_hash).map_or(daa, |req| req.accepted_daa);
-                    let unsized_len = if self.lineup_at(accepted_daa) == Lineup::H19 { 0 } else { u32::MAX };
+                    let unsized_len = if self.lineup_at(accepted_daa).from_h19() { 0 } else { u32::MAX };
                     keryx_verifiable_inference::answer::text_len(ev.answer_len, ev.n_pos.saturating_sub(ev.n_prompt)).unwrap_or(unsized_len)
                 } else {
                     ev.answer_len
@@ -2008,7 +2232,10 @@ impl ServiceLedger {
                         let stage_ok = rules.as_ref().is_none_or(|r| r.chain.is_none() || (ev.stage == keryx_verifiable_inference::chain::STAGE_CHAIN && ev.tokens));
                         if !stage_ok || !trace_shape_ok(req, &shape, rules.as_ref(), lineup_from(self.lineup_gates, req.accepted_daa)) {
                             misshaped.push((ev.request_hash, ev.responder));
-                        } else if (tr.context || tr.window_v3) && req.audit.is_none() {
+                        } else if (tr.context || tr.window_v3)
+                            && req.audit.is_none()
+                            && req.key.as_ref().is_none_or(|key| key.awaits(&ev.responder))
+                        {
                             self.early_shapes.insert((ev.request_hash, ev.responder), shape);
                         }
                     }
@@ -2070,6 +2297,9 @@ impl ServiceLedger {
                 let req_max_tokens = req.max_tokens;
                 req_accepted = req.accepted_daa;
                 let Some(audit) = req.audit.as_mut() else {
+                    if req.key.as_ref().is_some_and(|key| !key.awaits(r)) {
+                        continue;
+                    }
                     if !req.early_responders.contains(r) {
                         req.early_responders.push(*r);
                     }
@@ -2161,11 +2391,15 @@ impl ServiceLedger {
             for rh in closing {
                 self.close_draw(&rh, &tr.chain_hash, warmup, &mut outcome);
             }
+            let held_lineup = self.lineup_at(daa);
             let held_horizon = if tr.sanction { SERVICE_LEDGER_HORIZON_DAA + AUDIT_SPAN_DAA } else { HELD_DRAW_HORIZON_DAA };
             let released: Vec<[u8; 32]> = self
                 .held_draws
                 .iter()
-                .filter(|(rh, h)| daa >= h.draw.open_daa + held_horizon || !draw_awaits_audit(&awaiting, rh, &h.draw))
+                .filter(|(rh, h)| {
+                    daa >= h.draw.open_daa + held_horizon
+                        || (!draw_awaits_audit(&awaiting, rh, &h.draw) && (daa >= h.draw.close_daa || !matches!(held_lineup, crate::config::params::Lineup::Published(_))))
+                })
                 .map(|(rh, _)| *rh)
                 .collect();
             for rh in released {
@@ -2187,7 +2421,18 @@ impl ServiceLedger {
             if daa > req.accepted_daa
                 && crate::config::params::lineup_tier_replaced(req.tier, self.lineup_at(req.accepted_daa), self.lineup_at(daa))
             {
-                self.pending.remove(&rh);
+                let dropped = self.pending.remove(&rh).unwrap();
+                // Its answers stay paid once a published model takes over.
+                if matches!(self.lineup_at(daa), crate::config::params::Lineup::Published(_))
+                    && let Some(mut draw) = dropped.draw.clone()
+                {
+                    if let Some(audit) = &dropped.audit {
+                        let lineup = lineup_from(self.lineup_gates, dropped.accepted_daa);
+                        let late = late_answers(&dropped, audit, lineup, traces.is_some_and(|tr| tr.own_shape));
+                        draw.candidates.retain(|(id, _)| !late.contains(id));
+                    }
+                    self.held_draws.insert(rh, HeldDraw { draw, reward: dropped.reward });
+                }
                 self.early_shapes.retain(|(h, _), _| *h != rh);
                 continue;
             }
@@ -2201,36 +2446,7 @@ impl ServiceLedger {
             match &req.audit {
                 Some(a) if daa > a.window_end_daa => {
                     let audit = a.clone();
-                    let late: Vec<Hash> = match &audit.v3 {
-                        Some(w) => {
-                            let lineup = lineup_from(self.lineup_gates, req.accepted_daa);
-                            let (p, g) = req.reference_shape(lineup);
-                            let bound = req.prompt_bound(lineup);
-                            let reference = service_window_daa_v3(req.tier, p, g, lineup);
-                            let own_shape = traces.is_some_and(|tr| tr.own_shape);
-                            w.answers
-                                .iter()
-                                .filter(|(id, at, shape)| {
-                                    let window = match shape.filter(|_| own_shape) {
-                                        Some((sp, sg)) => {
-                                            let sp = if bound > 0 { sp.min(bound) } else { sp };
-                                            reference.max(service_window_daa_v3(req.tier, sp, sg.min(req.max_tokens), lineup))
-                                        }
-                                        None => reference,
-                                    };
-                                    let allowed = w.arm_daa + window;
-                                    audit
-                                        .cohort
-                                        .binary_search(id)
-                                        .ok()
-                                        .and_then(|i| w.queue.get(i))
-                                        .is_some_and(|(queued, capped)| !capped && *at > allowed + queued)
-                                })
-                                .map(|(id, _, _)| *id)
-                                .collect()
-                        }
-                        None => Vec::new(),
-                    };
+                    let late = late_answers(req, &audit, lineup_from(self.lineup_gates, req.accepted_daa), traces.is_some_and(|tr| tr.own_shape));
                     let excused = traces.is_some_and(|tr| tr.context)
                         && !req.fit_proven
                         && req.may_exceed_context(lineup_from(self.lineup_gates, req.accepted_daa));
@@ -2299,7 +2515,19 @@ impl ServiceLedger {
                 }
                 Some(_) => {}
                 None if daa > ready_daa => {
-                    let drawn = match traces.and_then(|tr| tr.service_draw.filter(|_| req.service_draw.is_some()).map(|pool| (tr, pool))) {
+                    let awaited = req.key.as_ref().and_then(|key| key.awaited.as_ref());
+                    if let Some((since, _)) = awaited
+                        && !released.contains(&rh)
+                        && !req.key.as_ref().is_some_and(RequestKey::is_named)
+                    {
+                        if daa > since + KEY_RELEASE_WINDOW_DAA {
+                            self.pending.remove(&rh);
+                            self.early_shapes.retain(|(h, _), _| *h != rh);
+                        }
+                        continue;
+                    }
+                    let keyed = awaited.map(|(_, miners)| miners.clone());
+                    let drawn = if keyed.is_some() { keyed } else { match traces.and_then(|tr| tr.service_draw.filter(|_| req.service_draw.is_some()).map(|pool| (tr, pool))) {
                         Some((tr, pool)) => {
                             let waits = req.service_draw.as_ref().is_some_and(|d| d.checked && d.round == 0);
                             if waits && daa < ready_daa + SERVICE_DRAW_DELAY_DAA {
@@ -2313,6 +2541,30 @@ impl ServiceLedger {
                             }
                         }
                         None => None,
+                    }};
+                    let key = self.pending.get_mut(&rh).unwrap().key.as_mut();
+                    let drawn = match key {
+                        Some(key) => {
+                            let named = key.is_named() && !released.contains(&rh);
+                            if key.awaited.take().is_some() {
+                                if named {
+                                    key.block = None;
+                                }
+                                drawn
+                            } else {
+                                // A control request awaits its key for the whole cohort.
+                                let set = drawn.unwrap_or_else(|| {
+                                    control_key_holders(&rh, traces.and_then(|tr| tr.service_draw).map(|pool| pool(miss_tier)).unwrap_or_default())
+                                });
+                                if !set.is_empty() {
+                                    key.round += 1;
+                                    key.awaited = Some((daa, set));
+                                    continue;
+                                }
+                                Some(set)
+                            }
+                        }
+                        None => drawn,
                     };
                     let req = self.pending.get(&rh).unwrap();
                     let is_drawn = drawn.is_some();
@@ -2428,7 +2680,7 @@ impl ServiceLedger {
     /// Key of the strike record of `identity` for a judgement on `tier` at `daa`: per tier from
     /// the H19 gate, the identity alone before.
     pub fn strike_id(&self, identity: &Hash, tier: u8, daa: u64) -> Hash {
-        if lineup_from(self.lineup_gates, daa) == Lineup::H19 {
+        if lineup_from(self.lineup_gates, daa).from_h19() {
             strike_key(identity, tier)
         } else {
             *identity
@@ -2782,7 +3034,7 @@ impl ServiceLedger {
     /// Penalty of the `count`-th consecutive miss of `miner` at `daa`.
     fn strike_penalty_of(&self, miner: &Hash, count: u32, established: bool, daa: u64) -> ServicePenalty {
         match strike_penalty_at(count, established, self.v2_at(daa)) {
-            ServicePenalty::BurnClaims(_) if lineup_from(self.lineup_gates, daa) == Lineup::H19 => {
+            ServicePenalty::BurnClaims(_) if lineup_from(self.lineup_gates, daa).from_h19() => {
                 ServicePenalty::BurnClaims(first_strike_claims_h19(self.vault.get(miner).map_or(0, |c| c.len())))
             }
             penalty => penalty,
@@ -2880,6 +3132,38 @@ impl ServiceLedger {
     /// pending or does not send its prompt in parts.
     pub fn prompt_part_blocks(&self, request_hash: &[u8; 32]) -> Option<Vec<Option<Hash>>> {
         Some(self.pending.get(request_hash)?.parts.as_ref()?.blocks.clone())
+    }
+
+    /// Whether `request_hash` awaits the release of its key in `round` to exactly `escrows`
+    /// (ascending); `None` when the request is not pending.
+    pub fn key_release_awaited(&self, request_hash: &[u8; 32], round: u8, escrows: &[Hash]) -> Option<bool> {
+        let key = self.pending.get(request_hash)?.key.as_ref();
+        Some(key.is_some_and(|key| key.awaited.is_some() && !key.is_named() && key.round == round && key.awaited_escrows() == escrows))
+    }
+
+    /// The release a pending keyless request awaits, if any.
+    pub fn awaited_key(&self, request_hash: &[u8; 32]) -> Option<AwaitedKey> {
+        let key = self.pending.get(request_hash)?.key.as_ref()?;
+        let (since, _) = key.awaited.as_ref().filter(|_| !key.is_named())?;
+        Some(AwaitedKey { round: key.round, escrows: key.awaited_escrows(), deadline_daa: since + KEY_RELEASE_WINDOW_DAA })
+    }
+
+    /// The round a pending keyless request draws next, while it awaits no release and may draw.
+    pub fn next_key_round(&self, request_hash: &[u8; 32]) -> Option<u8> {
+        let key = self.pending.get(request_hash)?.key.as_ref()?;
+        (key.awaited.is_none() && key.round < SERVICE_DRAW_ROUNDS).then_some(key.round + 1)
+    }
+
+    /// Key commitment of a pending keyless request.
+    pub fn key_commitment(&self, request_hash: &[u8; 32]) -> Option<KeyCommitmentBytes> {
+        Some(self.pending.get(request_hash)?.key.as_ref()?.commitment)
+    }
+
+    /// Round and carrying block of the last key release accepted for a pending request.
+    pub fn key_release_block(&self, request_hash: &[u8; 32]) -> Option<(u8, Hash)> {
+        let key = self.pending.get(request_hash)?.key.as_ref().filter(|key| !key.is_named())?;
+        let round = if key.awaited.is_some() { key.round - 1 } else { key.round };
+        key.block.map(|block| (round, block))
     }
 
     /// Whether `request_hash` is pending under the service draw rule.
@@ -3005,6 +3289,11 @@ impl ServiceLedger {
     /// Installs the H19 activation daa.
     pub fn set_h19_activation(&mut self, daa: u64) {
         self.lineup_gates.h19 = Some(daa);
+    }
+
+    /// Installs the models published on chain.
+    pub fn set_models(&mut self, models: Option<&'static crate::model_schedule::ModelSchedule>) {
+        self.lineup_gates.models = models;
     }
 
     /// Lineup of a request accepted at `accepted_daa`.
@@ -3239,7 +3528,34 @@ impl ServiceLedger {
         state.round = round;
         state.drawn.extend(drawn.iter().copied());
         state.drawn.sort_unstable();
-        Some(pool.into_iter().filter(|(id, _, _)| drawn.binary_search(id).is_ok()).map(|(id, escrow, _)| (id, escrow)).collect())
+        pool.retain(|(id, _, _)| drawn.binary_search(id).is_ok());
+        if self.pending.get(rh)?.key.is_some() {
+            return Some(key_holders(pool));
+        }
+        Some(pool.into_iter().map(|(id, escrow, _)| (id, escrow)).collect())
+    }
+
+    /// Makes the miners that hold the key of `rh` from the request itself its first round. A list its
+    /// requester may not name, or of miners that cannot take it, leaves the request to the draw.
+    fn take_named_miners(&mut self, rh: &[u8; 32], escrows: &[Hash], block: Hash, tr: &TraceInputs, daa: u64) {
+        let (Some(pool), Some(req)) = (tr.service_draw, self.pending.get(rh)) else { return };
+        let fresh = req.accepted_daa == daa && req.audit.is_none() && req.parts.is_none();
+        if !fresh || !req.service_draw.as_ref().is_some_and(|d| d.round == 0) || !req.key.as_ref().is_some_and(|k| k.round == 0) {
+            return;
+        }
+        let attention = (tr.tier)(req.tier, req.accepted_daa).is_some_and(|rules| rules.attention);
+        let Some(mut miners) = accepted_named_miners(&req.cohort_seed, pool(req.tier), escrows) else { return };
+        let (busy, full) = (self.busy_miners(), self.audit_bound_miners(rh, daa, attention));
+        miners.retain(|(id, _)| !busy.contains(id) && !full.contains(id));
+        if miners.is_empty() {
+            return;
+        }
+        let mut drawn: Vec<Hash> = miners.iter().map(|(id, _)| *id).collect();
+        drawn.dedup();
+        let req = self.pending.get_mut(rh).unwrap();
+        req.service_draw = Some(ServiceDraw { checked: true, round: 1, drawn });
+        let key = req.key.as_mut().unwrap();
+        (key.round, key.awaited, key.block) = (1, Some((daa, miners)), Some(block));
     }
 
     /// Identities whose open audits and unanswered requests leave no room inside
@@ -3268,8 +3584,13 @@ impl ServiceLedger {
             }
         }
         for (_, other) in self.pending.iter().filter(|(h, _)| *h != rh) {
-            let Some(audit) = other.audit.as_ref() else { continue };
             let work = other.reference_work(self.lineup_at(other.accepted_daa));
+            if let Some((_, miners)) = other.key.as_ref().and_then(|key| key.awaited.as_ref()) {
+                for keys in miners.chunk_by(|a, b| a.0 == b.0) {
+                    load.entry(keys[0].0).or_default().1 += OPEN_AUDIT_WORK_PASSES * work;
+                }
+            }
+            let Some(audit) = other.audit.as_ref() else { continue };
             for id in audit.cohort.iter().filter(|id| !audit.responded.contains(id)) {
                 load.entry(*id).or_default().1 += OPEN_AUDIT_WORK_PASSES * work;
             }
@@ -3355,6 +3676,7 @@ impl ServiceLedger {
     fn trace_response_known(&self, ev: &TraceResponseEvent) -> bool {
         self.pending.get(&ev.request_hash).is_some_and(|r| {
             (r.recipients.is_empty() || r.recipients.contains(&ev.responder))
+                && (r.audit.is_some() || r.key.as_ref().is_none_or(|key| key.awaits(&ev.responder)))
                 && (r.service_draw.is_none() || r.audit.as_ref().is_none_or(|a| a.delegations.iter().any(|(e, _)| *e == ev.responder)))
         })
     }
@@ -3415,6 +3737,10 @@ pub struct ServiceLedgerSnapshot {
     pub tier_reserve: Option<crate::coinbase::TierReserve>,
     /// KRX rates published up to the snapshot block, from H19.
     pub krx_rates: Option<crate::krx_rate::KrxRates>,
+    /// Reward grids published up to the snapshot block, from Ignition.
+    pub reward_grids: Option<crate::reward_grid::RewardGrids>,
+    /// Models published up to the snapshot block, committed by `reward_grids`.
+    pub models: Option<&'static crate::model_schedule::ModelSchedule>,
 }
 
 const SNAPSHOT_ENCODING_VERSION: u8 = 1;
@@ -3487,6 +3813,14 @@ const SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS: u8 = 19;
 /// Sections of version 19 (possibly empty) followed by the KRX rates (`[n: u8] n × [hour: u64]
 /// [rate: u64]`, oldest first).
 const SNAPSHOT_ENCODING_VERSION_KRX_RATES: u8 = 20;
+/// Sections of version 20 (`0xff` in place of the count without rates) followed by the pending
+/// keyless requests (`[n: u32] n × [request_hash: 32] [commitment: 66] [round: u8] [released: u8]
+/// [block: 32 when released] [awaited: u8] when awaited ([since: u64] [k: u32] k × [identity: 32]
+/// [escrow key: 32])`, pending order), not empty.
+const SNAPSHOT_ENCODING_VERSION_KEYS: u8 = 21;
+/// Sections of version 21 (the keyless requests possibly empty) followed by the reward grids
+/// (`RewardGrids::to_bytes`).
+const SNAPSHOT_ENCODING_VERSION_GRIDS: u8 = 22;
 /// Children an attention phase may commit.
 const MAX_ATTN_CHILDREN: u64 = 1 << 16;
 
@@ -3583,7 +3917,12 @@ impl ServiceLedgerSnapshot {
             self.pending.iter().filter_map(|(rh, r)| r.service_draw.as_ref().map(|d| (rh, d))).collect();
         let split: Vec<(&[u8; 32], &PromptParts)> = self.pending.iter().filter_map(|(rh, r)| r.parts.as_ref().map(|p| (rh, p))).collect();
         let sized: Vec<(&[u8; 32], u32)> = self.pending.iter().filter(|(_, r)| r.prompt_tokens > 0).map(|(rh, r)| (rh, r.prompt_tokens)).collect();
-        let version = if self.krx_rates.is_some() {
+        let keyed: Vec<(&[u8; 32], &RequestKey)> = self.pending.iter().filter_map(|(rh, r)| r.key.as_ref().map(|k| (rh, k))).collect();
+        let version = if self.reward_grids.is_some() {
+            SNAPSHOT_ENCODING_VERSION_GRIDS
+        } else if !keyed.is_empty() {
+            SNAPSHOT_ENCODING_VERSION_KEYS
+        } else if self.krx_rates.is_some() {
             SNAPSHOT_ENCODING_VERSION_KRX_RATES
         } else if !split.is_empty() || !sized.is_empty() {
             SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
@@ -3917,6 +4256,35 @@ impl ServiceLedgerSnapshot {
                 out.extend_from_slice(&hour.to_le_bytes());
                 out.extend_from_slice(&rate.to_le_bytes());
             }
+        } else if version >= SNAPSHOT_ENCODING_VERSION_KEYS {
+            out.push(0xff);
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_KEYS {
+            out.extend_from_slice(&(keyed.len() as u32).to_le_bytes());
+            for (rh, key) in keyed {
+                out.extend_from_slice(rh);
+                out.extend_from_slice(&key.commitment);
+                out.push(key.round);
+                out.push(key.block.is_some() as u8);
+                if let Some(block) = &key.block {
+                    out.extend_from_slice(&block.as_bytes());
+                }
+                out.push(key.awaited.is_some() as u8);
+                if let Some((since, miners)) = &key.awaited {
+                    out.extend_from_slice(&since.to_le_bytes());
+                    out.extend_from_slice(&(miners.len() as u32).to_le_bytes());
+                    for (id, escrow) in miners {
+                        out.extend_from_slice(&id.as_bytes());
+                        out.extend_from_slice(&escrow.as_bytes());
+                    }
+                }
+            }
+        }
+        if let Some(grids) = &self.reward_grids {
+            out.extend_from_slice(&grids.to_bytes());
+            let models = self.models.map_or(&[][..], |m| m.to_bytes());
+            out.extend_from_slice(&(models.len() as u32).to_le_bytes());
+            out.extend_from_slice(models);
         }
         out
     }
@@ -3946,6 +4314,8 @@ impl ServiceLedgerSnapshot {
                 | SNAPSHOT_ENCODING_VERSION_SERVICE_DRAW
                 | SNAPSHOT_ENCODING_VERSION_PROMPT_PARTS
                 | SNAPSHOT_ENCODING_VERSION_KRX_RATES
+                | SNAPSHOT_ENCODING_VERSION_KEYS
+                | SNAPSHOT_ENCODING_VERSION_GRIDS
         ) {
             return Err("unsupported snapshot encoding".into());
         }
@@ -4011,6 +4381,7 @@ impl ServiceLedgerSnapshot {
                 draw: None,
                 service_draw: None,
                 parts: None,
+                key: None,
                 prompt_tokens: 0,
             };
             if snap.pending.insert(rh, req).is_some() {
@@ -4447,11 +4818,63 @@ impl ServiceLedgerSnapshot {
         }
         if version >= SNAPSHOT_ENCODING_VERSION_KRX_RATES {
             let n = r.u8()? as usize;
-            let mut hours = Vec::with_capacity(n);
-            for _ in 0..n {
-                hours.push((r.u64()?, r.u64()?));
+            if version < SNAPSHOT_ENCODING_VERSION_KEYS || n != 0xff {
+                let mut hours = Vec::with_capacity(n);
+                for _ in 0..n {
+                    hours.push((r.u64()?, r.u64()?));
+                }
+                snap.krx_rates = Some(crate::krx_rate::KrxRates::from_hours(hours).ok_or("malformed KRX rate section")?);
             }
-            snap.krx_rates = Some(crate::krx_rate::KrxRates::from_hours(hours).ok_or("malformed KRX rate section")?);
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_KEYS {
+            let n = r.u32()?;
+            if n == 0 && version == SNAPSHOT_ENCODING_VERSION_KEYS {
+                return Err("empty request key section".into());
+            }
+            for _ in 0..n {
+                let rh = r.key()?;
+                let commitment: KeyCommitmentBytes = r.take(66)?.try_into().unwrap();
+                let round = r.u8()?;
+                let flag = |r: &mut Reader| match r.u8()? {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ => Err(String::from("malformed request key section")),
+                };
+                let block = if flag(&mut r)? { Some(r.hash()?) } else { None };
+                let awaited = if flag(&mut r)? {
+                    let since = r.u64()?;
+                    let k = r.u32()? as usize;
+                    if k == 0 || k > KEY_RELEASE_MAX_ESCROWS {
+                        return Err("malformed request key section".into());
+                    }
+                    let miners = (0..k).map(|_| Ok((r.hash()?, r.hash()?))).collect::<Result<Vec<_>, String>>()?;
+                    Some((since, miners))
+                } else {
+                    None
+                };
+                let ok = round <= SERVICE_DRAW_ROUNDS
+                    && (round > 0 || (block.is_none() && awaited.is_none()))
+                    && awaited.as_ref().is_none_or(|(_, miners)| miners.is_sorted_by(|a, b| a < b));
+                match snap.pending.get_mut(&rh) {
+                    Some(p) if ok && p.key.is_none() => p.key = Some(RequestKey { commitment, round, awaited, block }),
+                    _ => return Err("malformed request key section".into()),
+                }
+            }
+        }
+        if version >= SNAPSHOT_ENCODING_VERSION_GRIDS {
+            let mut rest = &bytes[r.pos..];
+            let grids = crate::reward_grid::RewardGrids::read(&mut rest).ok_or("malformed reward grid section")?;
+            let len = rest.split_off(..4).ok_or("malformed model section")?;
+            let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+            let models = rest.split_off(..len).ok_or("malformed model section")?;
+            if len > 0 {
+                snap.models = Some(crate::model_schedule::ModelSchedule::intern(models).ok_or("malformed model section")?);
+            }
+            if snap.models.map_or(keryx_hashes::ZERO_HASH, |m| m.hash()) != grids.models {
+                return Err("published models do not match the reward grids".into());
+            }
+            snap.reward_grids = Some(grids);
+            r.pos = bytes.len() - rest.len();
         }
         if r.pos != bytes.len() {
             return Err("trailing bytes".into());
@@ -4720,6 +5143,8 @@ impl ServiceLedger {
             held_draws: self.held_draws.clone(),
             tier_reserve: None,
             krx_rates: None,
+            reward_grids: None,
+            models: None,
         }
     }
 
@@ -4744,6 +5169,43 @@ impl ServiceLedger {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn snapshot_carries_the_reward_grids_only_when_set() {
+        use super::{SNAPSHOT_ENCODING_VERSION_GRIDS, SNAPSHOT_ENCODING_VERSION_KRX_RATES, ServiceLedgerSnapshot};
+        use crate::reward_grid::{HOLDER_GRID_INITIAL, Publication, RewardGridParams, RewardGrids, TIER_GRID_INITIAL};
+        let params = RewardGridParams { key: Default::default(), tier_notice: 10, holder_notice: 20, model_notice: 0, model_lock: 0 };
+        let priced = ServiceLedgerSnapshot { tier_reserve: Some(Default::default()), krx_rates: Some(Default::default()), ..super::ServiceLedger::default().snapshot() };
+        assert_eq!(priced.to_bytes()[0], SNAPSHOT_ENCODING_VERSION_KRX_RATES);
+        let mut grids = RewardGrids::default();
+        let mut hashes = std::collections::HashSet::from([priced.hash()]);
+        let model = crate::model_schedule::h19_model(5).unwrap();
+        let models = crate::model_schedule::ModelSchedule::record(None, 5, &params, &model).unwrap();
+        let mut with_models = RewardGrids::default();
+        with_models.models = models.hash();
+        let committed = ServiceLedgerSnapshot {
+            reward_grids: Some(with_models),
+            models: Some(models),
+            ..priced.clone()
+        };
+        let back = ServiceLedgerSnapshot::from_bytes(&committed.to_bytes()).unwrap();
+        assert_eq!((back.models, back.hash()), (Some(models), committed.hash()));
+        for broken in [ServiceLedgerSnapshot { models: None, ..committed.clone() }, ServiceLedgerSnapshot { reward_grids: Some(Default::default()), ..committed }] {
+            assert!(ServiceLedgerSnapshot::from_bytes(&broken.to_bytes()).is_err());
+        }
+        for step in 0..4u64 {
+            for base in [priced.clone(), ServiceLedgerSnapshot { krx_rates: None, ..priced.clone() }] {
+                let snap = ServiceLedgerSnapshot { reward_grids: Some(grids), ..base };
+                let bytes = snap.to_bytes();
+                assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_GRIDS);
+                assert_eq!(ServiceLedgerSnapshot::from_bytes(&bytes).unwrap(), snap);
+                assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+                assert!(ServiceLedgerSnapshot::from_bytes(&[&bytes[..], &[0]].concat()).is_err());
+                assert!(hashes.insert(snap.hash()));
+            }
+            grids.record(step * 30, &params, if step % 2 == 0 { Publication::Tiers(TIER_GRID_INITIAL) } else { Publication::Holder(HOLDER_GRID_INITIAL) });
+        }
+    }
 
     #[test]
     fn snapshot_carries_the_krx_rates_only_when_set() {
@@ -6325,6 +6787,10 @@ mod tests {
                     split_prompts: &[],
                     prompt_parts: &[],
                     prompt_tokens: &[],
+                    key_requests: &[],
+                    named: &[],
+                    key_releases: &[],
+                    key_release_valid: &|_, _| false,
                     untraced_silence: false,
                     own_shape: self.own_shape,
                     one_miss: false,
@@ -6968,6 +7434,10 @@ mod tests {
                     split_prompts: &[],
                     prompt_parts: &[],
                     prompt_tokens: &[],
+                    key_requests: &[],
+                    named: &[],
+                    key_releases: &[],
+                    key_release_valid: &|_, _| false,
                     untraced_silence: false,
                     own_shape: false,
                     one_miss: false,
@@ -7890,6 +8360,13 @@ mod tests {
             prompt_parts: Vec<PromptPartEvent>,
             /// Tokens the requests announce.
             prompt_tokens: Vec<([u8; 32], u32)>,
+            /// Commitments of the keyless requests; a release is valid when its block starts with
+            /// the same byte.
+            key_requests: Vec<([u8; 32], KeyCommitmentBytes)>,
+            /// Keys given by the requests themselves.
+            named: Vec<([u8; 32], Vec<Hash>, Hash)>,
+            /// Releases accepted by the next folds.
+            key_releases: Vec<KeyReleaseEvent>,
             /// Tier of the requests.
             tier: u8,
         }
@@ -7920,6 +8397,9 @@ mod tests {
                     split_prompts: Vec::new(),
                     prompt_parts: Vec::new(),
                     prompt_tokens: Vec::new(),
+                    key_requests: Vec::new(),
+                    named: Vec::new(),
+                    key_releases: Vec::new(),
                     tier: 0,
                 }
             }
@@ -7987,6 +8467,10 @@ mod tests {
                     split_prompts: &self.split_prompts,
                     prompt_parts: &self.prompt_parts,
                     prompt_tokens: &self.prompt_tokens,
+                    key_requests: &self.key_requests,
+                    named: &self.named,
+                    key_releases: &self.key_releases,
+                    key_release_valid: &|commitment, i| commitment[0] == self.key_releases[i].block.as_bytes()[0],
                     untraced_silence: self.untraced_silence,
                     own_shape: self.own_shape,
                     one_miss: self.one_miss,
@@ -8658,6 +9142,313 @@ mod tests {
             assert_eq!(net.ledger.pending_len(), 0);
         }
 
+        fn keyless_net(n: u8) -> Net {
+            let mut net = draw_net(n);
+            net.key_requests = vec![(RH, [7; 66])];
+            net
+        }
+
+        fn release(net: &Net, valid: bool) -> KeyReleaseEvent {
+            let key = net.ledger.awaited_key(&RH).unwrap();
+            KeyReleaseEvent { request_hash: RH, round: key.round, escrows: key.escrows, block: Hash::from_bytes([if valid { 7 } else { 8 }; 32]) }
+        }
+
+        #[test]
+        fn a_keyless_request_is_armed_by_the_release_of_its_key() {
+            for n in [2u8, 10] {
+                let mut net = keyless_net(n);
+                net.fold(100, chain(1), &[(RH, 256)], &[]);
+                assert_eq!(net.ledger.awaited_key(&RH), None, "drawn by a later block");
+                (101..=111).for_each(|daa| { net.fold(daa, chain(2), &[], &[]); });
+                let key = net.ledger.awaited_key(&RH).unwrap();
+                assert_eq!((key.round, key.escrows.len()), (1, (n as usize).min(SERVICE_DRAW_MINERS)));
+                assert!(cohort(&net, &RH).is_empty());
+                assert_eq!(net.ledger.key_release_block(&RH), None);
+
+                // Neither an invalid release, nor one of another round or set, arms it.
+                let good = release(&net, true);
+                let mut refused = vec![release(&net, false), KeyReleaseEvent { round: 2, ..good.clone() }];
+                refused.push(KeyReleaseEvent { escrows: good.escrows[1..].to_vec(), ..good.clone() });
+                refused.push(KeyReleaseEvent { escrows: (1..=n + 1).map(id).collect(), ..good.clone() });
+                net.key_releases = refused;
+                net.fold(200, chain(3), &[], &[]);
+                assert_eq!(net.ledger.awaited_key(&RH), Some(key.clone()));
+
+                net.key_releases = vec![release(&net, false), good.clone(), good.clone()];
+                net.fold(300, chain(4), &[], &[]);
+                assert_eq!(cohort(&net, &RH), key.escrows);
+                assert!(net.window_end(&RH) > 300, "the window starts at the release");
+                assert_eq!(net.ledger.awaited_key(&RH), None);
+                assert_eq!(net.ledger.key_release_block(&RH), Some((1, good.block)));
+                assert_eq!(net.ledger.key_release_awaited(&RH, 1, &good.escrows), Some(false));
+            }
+        }
+
+        fn weighted(n: u8) -> Vec<(Hash, Hash, u64)> {
+            (1..=n).map(|i| (id(i), id(i), 1)).collect()
+        }
+
+        /// Names the miners ranked `at` for the next request of `net`.
+        fn name(net: &mut Net, n: u8, at: &[usize]) -> Vec<Hash> {
+            let ranked = rank_named_miners(&[0; 36], &weighted(n));
+            let mut named: Vec<Hash> = at.iter().map(|i| ranked[*i]).collect();
+            named.sort_unstable();
+            net.recipients = Vec::new();
+            net.named = vec![(RH, named.clone(), Hash::from_bytes([7; 32]))];
+            named
+        }
+
+        #[test]
+        fn a_named_request_is_armed_by_the_next_block_whatever_its_hash() {
+            for hash in [2u8, 3, 4] {
+                let mut net = keyless_net(10);
+                let named = name(&mut net, 10, &[0, 1, 2]);
+                net.fold(100, chain(hash), &[(RH, 256)], &[]);
+                assert_eq!(net.ledger.awaited_key(&RH), None, "nothing to release");
+                assert_eq!(net.ledger.next_key_round(&RH), None);
+                let pending = net.ledger.pending.clone();
+                let snap = ServiceLedgerSnapshot::from_bytes(&net.ledger.snapshot().to_bytes()).unwrap();
+                net.ledger.restore_snapshot(&snap);
+                assert_eq!(net.ledger.pending, pending);
+                net.named.clear();
+                net.fold(101, chain(hash + 10), &[], &[]);
+                assert_eq!(cohort(&net, &RH), named);
+                assert_eq!(net.ledger.key_release_block(&RH), None);
+                // Nobody answers: other miners are drawn, and await their key.
+                let mut daa = net.window_end(&RH) + 1;
+                assert_eq!(Net::struck(&net.fold(daa, chain(hash), &[], &[])), named);
+                while net.ledger.awaited_key(&RH).is_none() {
+                    daa += 1;
+                    net.fold(daa, chain(hash), &[], &[]);
+                }
+                let next = net.ledger.awaited_key(&RH).unwrap();
+                assert_eq!(next.round, 2);
+                assert!(next.escrows.iter().all(|e| !named.contains(e)));
+            }
+        }
+
+        #[test]
+        fn a_list_its_requester_may_not_name_is_left_to_the_draw() {
+            // Two of three, or others of the first ranks, still stand.
+            for (at, stands) in [
+                (&[0usize, 1][..], true),
+                (&[1, 4, 5], true),
+                (&[0], false),
+                (&[0, 1, 9], false),
+                (&[0, 1, 2, 3], false),
+            ] {
+                let mut net = keyless_net(10);
+                let named = name(&mut net, 10, at);
+                net.fold(100, chain(2), &[(RH, 256)], &[]);
+                net.named.clear();
+                net.fold(101, chain(3), &[], &[]);
+                assert_eq!(cohort(&net, &RH), if stands { named } else { Vec::new() }, "{at:?}");
+                (102..=112).for_each(|daa| { net.fold(daa, chain(3), &[], &[]); });
+                assert_eq!(net.ledger.awaited_key(&RH).map(|k| k.round), (!stands).then_some(1), "{at:?}");
+            }
+        }
+
+        #[test]
+        fn a_named_miner_answers_for_every_key_it_was_named_with_only() {
+            let seed = [1; 36];
+            let mut pool = weighted(6);
+            pool.push((id(1), id(101), 9));
+            pool.push((id(2), id(102), 9));
+            let named = named_miners(&seed, &pool);
+            let mut escrows: Vec<Hash> = named.iter().map(|(_, e)| *e).collect();
+            escrows.sort_unstable();
+            assert_eq!(accepted_named_miners(&seed, pool.clone(), &escrows), Some(named.clone()));
+            // A miner with a key left out is not bound; with two left out the list falls.
+            let twofold = vec![(id(1), id(1), 50), (id(1), id(101), 50), (id(2), id(2), 50), (id(3), id(3), 50)];
+            let without = |gone: &[Hash]| {
+                let mut kept: Vec<Hash> = twofold.iter().map(|p| p.1).filter(|e| !gone.contains(e)).collect();
+                kept.sort_unstable();
+                accepted_named_miners(&seed, twofold.clone(), &kept)
+            };
+            assert_eq!(without(&[]).unwrap().len(), 4);
+            assert_eq!(without(&[id(101)]), Some(vec![(id(2), id(2)), (id(3), id(3))]));
+            assert_eq!(without(&[id(101), id(2)]), None);
+        }
+
+        #[test]
+        fn the_rank_follows_the_blocks_produced_and_moves_little() {
+            let pool: Vec<(Hash, Hash, u64)> = vec![(id(1), id(1), 300), (id(2), id(2), 100), (id(3), id(3), 100), (id(4), id(4), 100)];
+            let grown: Vec<(Hash, Hash, u64)> = pool.iter().map(|(a, b, n)| (*a, *b, n + 3)).collect();
+            let split: Vec<(Hash, Hash, u64)> = pool.iter().flat_map(|(a, b, n)| [(*a, *b, n / 2), (*a, id(99), n - n / 2)]).collect();
+            let (mut first, mut moved) = (0, 0);
+            for i in 0..600u32 {
+                let mut seed = [0u8; 36];
+                seed[..4].copy_from_slice(&i.to_le_bytes());
+                let ranked = rank_named_miners(&seed, &pool);
+                first += (ranked[0] == id(1)) as u32;
+                moved += (ranked != rank_named_miners(&seed, &grown)) as u32;
+                assert_eq!(ranked, rank_named_miners(&seed, &split), "keys do not add weight");
+            }
+            assert!((240..360).contains(&first), "{first}");
+            assert!(moved < 60, "{moved}");
+        }
+
+        #[test]
+        fn a_busy_miner_is_not_bound_by_its_name() {
+            let mut net = keyless_net(10);
+            let named = name(&mut net, 10, &[0, 1, 2]);
+            let held: Vec<[u8; 32]> = (1..=SERVICE_DRAW_BUSY_REQUESTS as u8).map(|i| [0xB0 + i; 32]).collect();
+            for rh in &held {
+                let audit = Audit { cohort: vec![named[0]], delegations: vec![(named[0], named[0])], responded: vec![], window_end_daa: 1_000, v3: None };
+                net.fold(99, chain(1), &[(*rh, 256)], &[]);
+                net.ledger.pending.get_mut(rh).unwrap().audit = Some(audit);
+            }
+            net.fold(100, chain(2), &[(RH, 256)], &[]);
+            net.named.clear();
+            net.fold(101, chain(3), &[], &[]);
+            assert_eq!(cohort(&net, &RH), named[1..]);
+        }
+
+        #[test]
+        fn nobody_is_struck_when_the_key_is_never_released() {
+            let mut net = keyless_net(10);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            let mut struck = 0;
+            for daa in 101..=100 + SERVICE_DRAW_DELAY_DAA + KEY_RELEASE_WINDOW_DAA + 5 {
+                struck += net.fold(daa, chain(2), &[], &[]).misses.len();
+            }
+            assert_eq!((struck, net.ledger.pending_len()), (0, 0));
+        }
+
+        #[test]
+        fn a_silent_round_awaits_the_key_for_other_miners() {
+            let mut net = keyless_net(10);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            let (mut daa, mut seen) = (101, std::collections::BTreeSet::new());
+            for round in 1..=SERVICE_DRAW_ROUNDS {
+                while net.ledger.awaited_key(&RH).is_none() {
+                    net.fold(daa, chain(round), &[], &[]);
+                    daa += 1;
+                }
+                let good = release(&net, true);
+                assert_eq!(good.round, round);
+                assert!(good.escrows.iter().all(|e| seen.insert(*e)), "never drawn twice");
+                net.key_releases = vec![good.clone()];
+                net.fold(daa, chain(round), &[], &[]);
+                net.key_releases.clear();
+                assert_eq!(cohort(&net, &RH), good.escrows);
+                daa = net.window_end(&RH) + 1;
+                assert_eq!(Net::struck(&net.fold(daa, chain(round), &[], &[])), good.escrows);
+                daa += 1;
+            }
+            assert_eq!(net.ledger.pending_len(), 0);
+        }
+
+        #[test]
+        fn a_keyless_control_request_awaits_its_key_for_the_whole_cohort() {
+            let mut net = keyless_net(10);
+            net.control = vec![RH];
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            net.fold(101, chain(2), &[], &[]);
+            assert_eq!(net.ledger.awaited_key(&RH).unwrap().escrows, (1..=10).map(id).collect::<Vec<_>>());
+            net.key_releases = vec![release(&net, true)];
+            net.fold(102, chain(2), &[], &[]);
+            assert_eq!(cohort(&net, &RH).len(), 10);
+        }
+
+        #[test]
+        fn a_keyless_request_resumes_from_a_snapshot_at_every_step() {
+            let reserve = Some(crate::coinbase::TierReserve { reserve: 1, ask_average: 1 });
+            let (mut net, mut other) = (keyless_net(20), keyless_net(20));
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            let mut daa = 100;
+            let (mut awaited, mut armed) = (0, 0);
+            for step in 0..60u8 {
+                let rates = (step % 2 == 0).then(crate::krx_rate::KrxRates::default);
+                let snap = ServiceLedgerSnapshot { tier_reserve: reserve, krx_rates: rates, ..net.ledger.snapshot() };
+                let bytes = snap.to_bytes();
+                let parsed = ServiceLedgerSnapshot::from_bytes(&bytes).unwrap();
+                assert_eq!(parsed, snap);
+                if net.ledger.pending_len() > 0 {
+                    assert_eq!(bytes[0], SNAPSHOT_ENCODING_VERSION_KEYS);
+                    (1..60).for_each(|cut| assert!(ServiceLedgerSnapshot::from_bytes(&bytes[..bytes.len() - cut]).is_err()));
+                }
+                other.ledger.restore_snapshot(&parsed);
+                let releases = net.ledger.awaited_key(&RH).map(|_| release(&net, true));
+                awaited += releases.is_some() as u32;
+                net.key_releases = releases.into_iter().collect();
+                other.key_releases = net.key_releases.clone();
+                daa = net.ledger.pending.get(&RH).and_then(|r| r.audit.as_ref()).map_or(daa + 4, |a| { armed += 1; a.window_end_daa + 1 });
+                let (a, b) = (net.fold(daa, chain(step), &[], &[]), other.fold(daa, chain(step), &[], &[]));
+                assert_eq!(Net::struck(&a), Net::struck(&b));
+                assert_eq!(net.ledger.pending, other.ledger.pending);
+            }
+            assert_eq!((net.ledger.pending_len(), awaited, armed), (0, 3, 3));
+        }
+
+        #[test]
+        fn an_awaited_key_keeps_the_audit_room_of_its_miners() {
+            let taken = |keyless: bool| {
+                let mut net = draw_net(3);
+                (net.tier, net.prompt_len) = (5, Some(60_000));
+                let requests: Vec<([u8; 32], u32)> = (1..=60u8).map(|i| ([i; 32], 4_096)).collect();
+                if keyless {
+                    net.key_requests = requests.iter().map(|(rh, _)| (*rh, [7; 66])).collect();
+                }
+                net.fold(100, chain(1), &requests, &[]);
+                (101..=100 + SERVICE_DRAW_DELAY_DAA + 5).for_each(|daa| { net.fold(daa, chain(2), &[], &[]); });
+                requests.iter().filter(|(rh, _)| if keyless { net.ledger.awaited_key(rh).is_some() } else { !cohort(&net, rh).is_empty() }).count()
+            };
+            let armed = taken(false);
+            assert!(armed > 0 && armed < 60, "{armed}");
+            assert_eq!(taken(true), armed);
+        }
+
+        #[test]
+        fn only_the_miners_awaited_may_answer_before_the_key_is_taken() {
+            let mut net = keyless_net(10);
+            net.fold(100, chain(1), &[(RH, 256)], &[]);
+            let strangers: Vec<Answer> = (50..=250).map(|i| (RH, id(i), Some((10, 200)))).collect();
+            net.fold(101, chain(2), &[], &strangers);
+            (102..=111).for_each(|daa| { net.fold(daa, chain(2), &[], &[]); });
+            let drawn = net.ledger.awaited_key(&RH).unwrap().escrows;
+            net.fold(112, chain(2), &[], &strangers);
+            assert!(net.ledger.pending[&RH].early_responders.is_empty() && net.ledger.trace_audits.is_empty());
+
+            net.key_releases = vec![release(&net, true)];
+            net.fold(113, chain(2), &[], &[(RH, drawn[0], Some((10, 200)))]);
+            assert_eq!(net.ledger.pending[&RH].audit.as_ref().unwrap().responded, vec![drawn[0]], "one block carries the key and the answer");
+        }
+
+        #[test]
+        fn a_release_never_goes_past_its_escrow_keys() {
+            let key = |i: u16, k: u16| Hash::from_u64_word(((i as u64) << 32) | k as u64 + 1);
+            let pool = |ids: u16, keys: u16| -> Vec<(Hash, Hash, u64)> {
+                (0..ids).flat_map(|i| (0..keys).map(move |k| (key(i, 9_999), key(i, k), k as u64))).collect()
+            };
+            assert_eq!(key_holders(pool(3, 5)).len(), 15);
+            let kept = key_holders(pool(3, 200));
+            assert_eq!(kept.len(), 126);
+            assert!((0..3).all(|i| kept.contains(&(key(i, 9_999), key(i, 199))) && !kept.contains(&(key(i, 9_999), key(i, 0)))));
+            assert_eq!(key_holders(pool(200, 2)).len(), KEY_RELEASE_MAX_ESCROWS);
+            assert!(key_holders(Vec::new()).is_empty());
+            for n in [0, 3, 128] {
+                assert_eq!(control_key_holders(&RH, pool(n, 2)), key_holders(pool(n, 2)));
+            }
+        }
+
+        #[test]
+        fn control_requests_reach_every_miner_of_a_large_tier() {
+            let mut seen: std::collections::BTreeSet<Hash> = Default::default();
+            for r in 1..=40u8 {
+                let rh = [r; 32];
+                let mut net = draw_net(200);
+                net.key_requests = vec![(rh, [7; 66])];
+                net.control = vec![rh];
+                net.fold(100, chain(r), &[(rh, 256)], &[]);
+                net.fold(101, chain(r + 1), &[], &[]);
+                let escrows = net.ledger.awaited_key(&rh).unwrap().escrows;
+                assert_eq!(escrows.len(), KEY_RELEASE_MAX_ESCROWS);
+                seen.extend(escrows);
+            }
+            assert_eq!(seen.len(), 200);
+        }
+
         #[test]
         fn a_warmup_fold_draws_the_same_miners() {
             let (mut live, mut warm) = (draw_net(20), draw_net(20));
@@ -8846,6 +9637,34 @@ mod tests {
                 answer_root: None,
             };
             net.ledger.trace_audits.insert([key; 32], audit);
+        }
+
+        #[test]
+        fn a_request_answered_before_its_model_changes_is_still_paid() {
+            use crate::model_schedule::{ModelSchedule, h19_model};
+            let params = crate::reward_grid::RewardGridParams { key: Default::default(), tier_notice: 0, holder_notice: 0, model_notice: 4, model_lock: 0 };
+            let mut model = h19_model(0).unwrap();
+            model.model_id = [0xa1; 32];
+            let schedule = ModelSchedule::record(None, 100, &params, &model);
+            let (a, b) = (id(1), id(2));
+            for answered in [false, true] {
+                let mut net = Net::new(true, true, vec![a, b]);
+                net.ledger.set_h19_activation(0);
+                net.ledger.set_models(schedule);
+                net.fold(100, chain(0), &[(RH, 256)], &[]);
+                net.fold(101, chain(0), &[], &[]);
+                let answers = [(RH, a, None), (RH, b, None)];
+                net.fold(102, chain(0), &[], if answered { &answers } else { &[] });
+                let close = net.ledger.pending.get(&RH).unwrap().draw.as_ref().map_or(200, |d| d.close_daa);
+                assert!(close > 104);
+                assert!(net.fold(104, chain(9), &[], &[]).rewards.is_empty());
+                assert!(!net.ledger.pending.contains_key(&RH));
+                assert_eq!(net.ledger.held_draws.len(), answered as usize);
+                assert!(net.fold(close - 1, chain(9), &[], &[]).rewards.is_empty());
+                let out = net.fold(close, chain(9), &[], &[]);
+                assert_eq!(out.rewards.iter().map(|r| r.amount).collect::<Vec<_>>(), if answered { vec![REWARD] } else { vec![] });
+                assert!(net.ledger.held_draws.is_empty());
+            }
         }
 
         #[test]

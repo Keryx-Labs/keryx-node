@@ -27,6 +27,8 @@ use crate::{
         smt_metadata::DbSmtMetadataStore,
         statuses::DbStatusesStore,
         krx_rates::DbKrxRatesStore,
+        model_schedules::DbModelSchedulesStore,
+        reward_grids::DbRewardGridsStore,
         tier_reserve::DbTierReserveStore,
         tips::DbTipsStore,
         utxo_diffs::DbUtxoDiffsStore,
@@ -76,6 +78,10 @@ pub struct ConsensusStorage {
     pub pom_tier_store: Arc<DbPomTierStore>,
     pub tier_reserve_store: Arc<DbTierReserveStore>,
     pub krx_rates_store: Arc<DbKrxRatesStore>,
+    pub reward_grids_store: Arc<DbRewardGridsStore>,
+    pub model_schedules_store: Arc<DbModelSchedulesStore>,
+    /// Models published on the chain of this consensus.
+    pub live_models: Arc<keryx_consensus_core::model_schedule::LiveModels>,
     pub pom_proof_store: Arc<DbPomProofStore>,
     pub pruning_samples_store: Arc<DbPruningSamplesStore>,
 
@@ -265,6 +271,8 @@ impl ConsensusStorage {
         let pom_tier_store = Arc::new(DbPomTierStore::new(db.clone(), header_data_builder.build()));
         let tier_reserve_store = Arc::new(DbTierReserveStore::new(db.clone(), block_data_builder.build()));
         let krx_rates_store = Arc::new(DbKrxRatesStore::new(db.clone(), block_data_builder.build()));
+        let model_schedules_store = Arc::new(DbModelSchedulesStore::new(db.clone()));
+        let reward_grids_store = Arc::new(DbRewardGridsStore::new(db.clone(), block_data_builder.build()));
         let pom_proof_store = Arc::new(if config.pom_proof_ring_file {
             DbPomProofStore::open_file(db.path(), ring_capacity_from_env(DEFAULT_FILE_RING_BYTES))
                 .expect("open the PoM proof ring next to the consensus database")
@@ -382,6 +390,9 @@ impl ConsensusStorage {
             pom_tier_store,
             tier_reserve_store,
             krx_rates_store,
+            reward_grids_store,
+            model_schedules_store,
+            live_models: Default::default(),
             pom_proof_store,
             pruning_samples_store,
             utxo_diffs_store,

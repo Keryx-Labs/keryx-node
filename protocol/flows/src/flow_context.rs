@@ -1,7 +1,7 @@
 use crate::flowcontext::{
     orphans::{OrphanBlocksPool, OrphanOutput},
     process_queue::ProcessQueue,
-    transactions::TransactionsSpread,
+    transactions::{MAX_REQUEST_PARTS_REBROADCAST, TransactionsSpread},
 };
 use crate::pom_rebuild::PomRebuilder;
 use crate::user_agent_rule::{UserAgentRuleRejectReason, UserAgentRuleSet};
@@ -110,8 +110,8 @@ struct CountdownActivation {
 }
 
 impl CountdownActivation {
-    fn toccata(toccata_activation: ForkActivation) -> Self {
-        Self { name: "Toccata", activation: toccata_activation }
+    fn ignition(ignition_activation: ForkActivation) -> Self {
+        Self { name: "Ignition", activation: ignition_activation }
     }
 }
 
@@ -530,7 +530,7 @@ impl FlowContext {
                 tick_service,
                 notification_root,
                 user_agent_rules,
-                block_event_logger: Some(BlockEventLogger::new(bps, CountdownActivation::toccata(config.toccata_activation))),
+                block_event_logger: Some(BlockEventLogger::new(bps, CountdownActivation::ignition(config.ignition_activation))),
                 bps,
                 orphan_resolution_range,
                 max_orphans,
@@ -750,6 +750,7 @@ impl FlowContext {
         block: Block,
         virtual_state_task: BlockValidationFuture,
     ) {
+        keryx_consensus_core::pom::set_published_models(consensus.published_models());
         let hash = block.hash();
         let mut blocks = self.unorphan_blocks(consensus, hash).await;
 
@@ -787,6 +788,10 @@ impl FlowContext {
         }
 
         // TODO: Throttle these transactions as well if needed
+        if self.transactions_spread.write().await.should_rebroadcast_request_parts() {
+            let parts = self.mining_manager().clone().awaited_request_parts(consensus, MAX_REQUEST_PARTS_REBROADCAST).await;
+            transactions_to_broadcast.enqueue_chunk(parts);
+        }
         self.broadcast_transactions(transactions_to_broadcast, false).await;
 
         if self.should_run_mempool_scanning_task().await {
@@ -948,6 +953,8 @@ const MINIMUM_KERYXD_PEER_VERSION_H17: (u32, u32, u32) = (1, 6, 8);
 const MINIMUM_KERYXD_PEER_VERSION_H18: (u32, u32, u32) = (1, 6, 9);
 /// Minimum peer version once First Contact is active on the local virtual chain.
 const MINIMUM_KERYXD_PEER_VERSION_H19: (u32, u32, u32) = (1, 7, 0);
+/// Minimum peer version once Ignition is active on the local virtual chain.
+const MINIMUM_KERYXD_PEER_VERSION_IGNITION: (u32, u32, u32) = (1, 7, 2);
 
 /// Extracts the advertised keryxd version from a p2p user-agent string, e.g.
 /// `/keryxd:1.3.42/keryx-labs:0.1/` -> `(1, 3, 42)`. Returns None for non-keryxd agents
@@ -1011,7 +1018,9 @@ impl ConnectionInitializer for FlowContext {
         // Handshake version gate (local peering policy): reject builds too old to follow our chain
         // before registering any flow — they would only churn IBD noise.
         let virtual_daa = self.consensus().unguarded_session_blocking().get_virtual_daa_score();
-        let min_version = if self.config.h19_activation.is_active(virtual_daa) {
+        let min_version = if self.config.ignition_activation.is_active(virtual_daa) {
+            MINIMUM_KERYXD_PEER_VERSION_IGNITION
+        } else if self.config.h19_activation.is_active(virtual_daa) {
             MINIMUM_KERYXD_PEER_VERSION_H19
         } else if self.config.h18_activation.is_active(virtual_daa) {
             MINIMUM_KERYXD_PEER_VERSION_H18

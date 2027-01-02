@@ -233,13 +233,34 @@ impl ConsensusSessionOwned {
         self.consensus.awaited_requests(escrow_pubkey, request_hashes)
     }
 
+    /// The key of a pending keyless request, as far as it was released.
+    pub async fn async_get_request_key(&self, request_hash: [u8; 32]) -> Option<keryx_consensus_core::collateral::RequestKeyInfo> {
+        self.clone().spawn_blocking(move |c| c.request_key(&request_hash)).await
+    }
+
     /// The sealed prompt of a pending request sent in parts.
     pub async fn async_get_request_prompt(&self, request_hash: [u8; 32]) -> Option<keryx_consensus_core::collateral::RequestPrompt> {
         self.clone().spawn_blocking(move |c| c.request_prompt(&request_hash)).await
     }
 
+    pub fn published_models(&self) -> Option<&'static keryx_consensus_core::model_schedule::ModelSchedule> {
+        self.consensus.published_models()
+    }
+
+    pub fn get_reward_grids(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<keryx_consensus_core::reward_grid::RewardGrids>)> {
+        self.consensus.reward_grids(hash)
+    }
+
     pub fn get_krx_rate(&self, hash: Option<Hash>) -> ConsensusResult<(Hash, u64, Option<(u64, u64)>)> {
         self.consensus.krx_rate(hash)
+    }
+
+    /// The finalized reward wins of the given requests.
+    pub async fn async_get_inference_rewards(
+        &self,
+        request_hashes: Vec<[u8; 32]>,
+    ) -> Vec<([u8; 32], keryx_consensus_core::collateral::RewardEntry)> {
+        self.clone().spawn_blocking(move |c| c.inference_rewards(&request_hashes)).await
     }
 
     pub fn get_tier_reserve(

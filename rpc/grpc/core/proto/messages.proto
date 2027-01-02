@@ -77,6 +77,9 @@ message KaspadRequest {
     GetSeqCommitLaneProofRequestMessage getSeqCommitLaneProofRequest = 1132;
     GetRequestPromptRequestMessage getRequestPromptRequest = 1134;
     GetKrxRateRequestMessage getKrxRateRequest = 1136;
+    GetRequestKeyRequestMessage getRequestKeyRequest = 1138;
+    GetInferenceRewardsRequestMessage getInferenceRewardsRequest = 1140;
+    GetRewardGridsRequestMessage getRewardGridsRequest = 1142;
   }
 }
 
@@ -154,6 +157,9 @@ message KaspadResponse {
     GetSeqCommitLaneProofResponseMessage getSeqCommitLaneProofResponse = 1133;
     GetRequestPromptResponseMessage getRequestPromptResponse = 1135;
     GetKrxRateResponseMessage getKrxRateResponse = 1137;
+    GetRequestKeyResponseMessage getRequestKeyResponse = 1139;
+    GetInferenceRewardsResponseMessage getInferenceRewardsResponse = 1141;
+    GetRewardGridsResponseMessage getRewardGridsResponse = 1143;
   }
 }
 

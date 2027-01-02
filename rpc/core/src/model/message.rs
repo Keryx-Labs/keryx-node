@@ -2041,6 +2041,10 @@ pub struct RpcServiceProvider {
     /// The x-only escrow pubkey the miner announces: what a private request is sealed to and
     /// what signs its V2 responses.
     pub escrow_pubkey: RpcHash,
+    /// Blocks of the window announcing this key; zero unless the request asks for them.
+    #[borsh(skip)]
+    #[serde(default)]
+    pub blocks: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2049,12 +2053,16 @@ pub struct GetServiceProvidersRequest {
     /// Widens the eligibility window (DAA), bounded by the node; `None` = the eligibility window.
     #[serde(default)]
     pub window_daa: Option<u64>,
+    /// Also return the blocks of each provider.
+    #[serde(default)]
+    pub with_blocks: bool,
 }
 
 impl Serializer for GetServiceProvidersRequest {
     fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        store!(u16, &2, writer)?;
+        store!(u16, &3, writer)?;
         store!(Option<u64>, &self.window_daa, writer)?;
+        store!(bool, &self.with_blocks, writer)?;
         Ok(())
     }
 }
@@ -2063,7 +2071,8 @@ impl Deserializer for GetServiceProvidersRequest {
     fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
         let version = load!(u16, reader)?;
         let window_daa = if version > 1 { load!(Option<u64>, reader)? } else { None };
-        Ok(Self { window_daa })
+        let with_blocks = if version > 2 { load!(bool, reader)? } else { false };
+        Ok(Self { window_daa, with_blocks })
     }
 }
 
@@ -2076,18 +2085,28 @@ pub struct GetServiceProvidersResponse {
 
 impl Serializer for GetServiceProvidersResponse {
     fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        store!(u16, &1, writer)?;
+        // The blocks follow only when asked for: an older client reads the first version alone.
+        let blocks: Vec<u64> = self.providers.iter().map(|p| p.blocks).collect();
+        let with_blocks = blocks.iter().any(|n| *n > 0);
+        store!(u16, &(1 + with_blocks as u16), writer)?;
         store!(u64, &self.virtual_daa_score, writer)?;
         store!(Vec<RpcServiceProvider>, &self.providers, writer)?;
+        if with_blocks {
+            store!(Vec<u64>, &blocks, writer)?;
+        }
         Ok(())
     }
 }
 
 impl Deserializer for GetServiceProvidersResponse {
     fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
-        let _version = load!(u16, reader)?;
+        let version = load!(u16, reader)?;
         let virtual_daa_score = load!(u64, reader)?;
-        let providers = load!(Vec<RpcServiceProvider>, reader)?;
+        let mut providers = load!(Vec<RpcServiceProvider>, reader)?;
+        if version > 1 {
+            let blocks = load!(Vec<u64>, reader)?;
+            providers.iter_mut().zip(blocks).for_each(|(p, n)| p.blocks = n);
+        }
         Ok(Self { virtual_daa_score, providers })
     }
 }
@@ -2193,6 +2212,168 @@ impl Deserializer for GetAwaitedOpeningsResponse {
         };
         let undrawn_requests = if version >= 3 { load!(Vec<RpcHash>, reader)? } else { Vec::new() };
         Ok(Self { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked, undrawn_requests })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRewardGridsRequest {
+    /// The sink when `None`.
+    pub block_hash: Option<RpcHash>,
+}
+
+impl Serializer for GetRewardGridsRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(Option<RpcHash>, &self.block_hash, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRewardGridsRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(Option<RpcHash>, reader)?;
+        Ok(Self { block_hash })
+    }
+}
+
+/// A model published on chain.
+#[derive(Clone, Debug, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcPublishedModel {
+    pub tier: u32,
+    /// DAA score the tier serves it from.
+    pub from_daa: u64,
+    pub name: String,
+    pub model_id: RpcHash,
+    /// Payload of the publication, in hex.
+    pub payload: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRewardGridsResponse {
+    /// Chain block the grids are read after.
+    pub block_hash: RpcHash,
+    pub daa_score: u64,
+    /// Whether publications change the grids yet.
+    pub active: bool,
+    /// Tier rewards in force, in bps by tier.
+    pub tier_bps: Vec<u64>,
+    /// Days of production held that enter each holder bracket.
+    pub holder_days: Vec<u64>,
+    /// Holder reward of each bracket, in bps.
+    pub holder_bps: Vec<u64>,
+    /// DAA score the next tier rewards take effect at, 0 when none is published.
+    pub next_tiers_daa: u64,
+    pub next_tier_bps: Vec<u64>,
+    /// DAA score the next holder reward takes effect at, 0 when none is published.
+    pub next_holder_daa: u64,
+    pub next_holder_days: Vec<u64>,
+    pub next_holder_bps: Vec<u64>,
+    /// Models published on the chain of the sink, oldest first.
+    pub models: Vec<RpcPublishedModel>,
+}
+
+impl Serializer for GetRewardGridsResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.block_hash, writer)?;
+        store!(u64, &self.daa_score, writer)?;
+        store!(bool, &self.active, writer)?;
+        store!(Vec<u64>, &self.tier_bps, writer)?;
+        store!(Vec<u64>, &self.holder_days, writer)?;
+        store!(Vec<u64>, &self.holder_bps, writer)?;
+        store!(u64, &self.next_tiers_daa, writer)?;
+        store!(Vec<u64>, &self.next_tier_bps, writer)?;
+        store!(u64, &self.next_holder_daa, writer)?;
+        store!(Vec<u64>, &self.next_holder_days, writer)?;
+        store!(Vec<u64>, &self.next_holder_bps, writer)?;
+        store!(Vec<RpcPublishedModel>, &self.models, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRewardGridsResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(RpcHash, reader)?;
+        let daa_score = load!(u64, reader)?;
+        let active = load!(bool, reader)?;
+        let tier_bps = load!(Vec<u64>, reader)?;
+        let holder_days = load!(Vec<u64>, reader)?;
+        let holder_bps = load!(Vec<u64>, reader)?;
+        let next_tiers_daa = load!(u64, reader)?;
+        let next_tier_bps = load!(Vec<u64>, reader)?;
+        let next_holder_daa = load!(u64, reader)?;
+        let next_holder_days = load!(Vec<u64>, reader)?;
+        let next_holder_bps = load!(Vec<u64>, reader)?;
+        let models = load!(Vec<RpcPublishedModel>, reader)?;
+        Ok(Self { block_hash, daa_score, active, tier_bps, holder_days, holder_bps, next_tiers_daa, next_tier_bps, next_holder_daa, next_holder_days, next_holder_bps, models })
+    }
+}
+
+/// The finalized reward win of a request.
+#[derive(Clone, Debug, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcInferenceReward {
+    pub request_hash: RpcHash,
+    /// Identity of the winner.
+    pub winner: RpcHash,
+    /// In sompi.
+    pub amount: u64,
+    /// DAA score of the win; the coinbase pays it once finality-deep.
+    pub won_daa: u64,
+    /// Whether the reward stays burned, the winner having no known payout script.
+    pub burned: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetInferenceRewardsRequest {
+    pub request_hashes: Vec<RpcHash>,
+}
+
+impl Serializer for GetInferenceRewardsRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(Vec<RpcHash>, &self.request_hashes, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetInferenceRewardsRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let request_hashes = load!(Vec<RpcHash>, reader)?;
+        Ok(Self { request_hashes })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetInferenceRewardsResponse {
+    pub virtual_daa_score: u64,
+    /// The queried requests with a finalized win.
+    pub rewards: Vec<RpcInferenceReward>,
+}
+
+impl Serializer for GetInferenceRewardsResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(u64, &self.virtual_daa_score, writer)?;
+        store!(Vec<RpcInferenceReward>, &self.rewards, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetInferenceRewardsResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let virtual_daa_score = load!(u64, reader)?;
+        let rewards = load!(Vec<RpcInferenceReward>, reader)?;
+        Ok(Self { virtual_daa_score, rewards })
     }
 }
 
@@ -2313,6 +2494,72 @@ impl Deserializer for GetKrxRateResponse {
         let rate = load!(u64, reader)?;
         let accepted_rate = load!(u64, reader)?;
         Ok(Self { block_hash, daa_score, active, rate, accepted_rate })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRequestKeyRequest {
+    /// Transaction id of the request.
+    pub request_hash: RpcHash,
+}
+
+impl Serializer for GetRequestKeyRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.request_hash, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRequestKeyRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let request_hash = load!(RpcHash, reader)?;
+        Ok(Self { request_hash })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRequestKeyResponse {
+    /// Whether the node holds the request, pending and sealed without recipients.
+    pub pending: bool,
+    /// Round the key is awaited for; zero when it is not.
+    pub awaited_round: u32,
+    /// Escrow keys to release the key to, ascending.
+    pub awaited_escrows: Vec<RpcHash>,
+    pub deadline_daa: u64,
+    /// Round of the last accepted release; zero before.
+    pub released_round: u32,
+    /// Payload of that release.
+    #[serde(with = "hex::serde")]
+    pub release: Vec<u8>,
+}
+
+impl Serializer for GetRequestKeyResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(bool, &self.pending, writer)?;
+        store!(u32, &self.awaited_round, writer)?;
+        store!(Vec<RpcHash>, &self.awaited_escrows, writer)?;
+        store!(u64, &self.deadline_daa, writer)?;
+        store!(u32, &self.released_round, writer)?;
+        store!(Vec<u8>, &self.release, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetRequestKeyResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let pending = load!(bool, reader)?;
+        let awaited_round = load!(u32, reader)?;
+        let awaited_escrows = load!(Vec<RpcHash>, reader)?;
+        let deadline_daa = load!(u64, reader)?;
+        let released_round = load!(u32, reader)?;
+        let release = load!(Vec<u8>, reader)?;
+        Ok(Self { pending, awaited_round, awaited_escrows, deadline_daa, released_round, release })
     }
 }
 

@@ -1,23 +1,25 @@
 use crate::imports::*;
 use keryx_consensus_core::collateral::{
-    PrivateCohortSeed, private_cohort_rank, private_cohort_seed, private_target_cohort,
+    KEY_RELEASE_WINDOW_DAA, PrivateCohortSeed, SERVICE_DRAW_ROUNDS, named_miners, private_cohort_rank, private_cohort_seed, private_target_cohort,
 };
 use keryx_consensus_core::config::params::{
     CERNO_27B_MODEL_ID, GEMMA_4_26B_A4B_SMALL_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID, QWEN4_35B_A3B_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, GEMMA_4_12B_ABLITERATED_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID, GLM_4_9B_0414_MODEL_ID,
     GLM_5_3_FLASH_MODEL_ID, INFERENCE_PRICE_MIN_TOKENS_H19, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, INFERENCE_REWARD_MINIMUMS_V2_H6,
-    inference_price_h19, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
+    inference_price_h19, inference_price_ignition, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, KIMI_LINEAR_48B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params,
     QWEN3_5_9B_ABLITERATED_MODEL_ID, QWEN3_6_27B_MODEL_ID, QWEN3_8_27B_MODEL_ID, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
     max_split_prompt_len_h19, safe_prompt_len, service_tiers,
 };
+use keryx_consensus_core::model_schedule::ModelSchedule;
 use keryx_consensus_core::constants::{SOMPI_PER_KASPA, TX_VERSION};
 use keryx_consensus_core::sign::{Signed, sign_with_multiple_v2};
 use keryx_consensus_core::subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART, SUBNETWORK_ID_AI_RESPONSE};
 use keryx_consensus_core::tx::{
     MutableTransaction, ScriptPublicKey, Transaction, TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry,
 };
+use keryx_inference::key_release::ReleaseContext;
 use keryx_inference::{
-    AiRequestPart, AiResponsePayload, INFERENCE_REWARD_TOKEN_STEP, INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
-    PrivateRequestSecret, open_response, seal_request, seal_request_h19, seal_request_v1,
+    AiKeyRelease, AiRequestPart, AiResponsePayload, INFERENCE_REWARD_TOKEN_STEP, INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
+    PrivateRequestSecret, max_named_prompt_len, open_response, seal_request, seal_request_h19, seal_request_keyless, seal_request_named, seal_request_v1,
 };
 use keryx_rpc_core::{RpcHash, RpcTransaction};
 use keryx_txscript::pay_to_address_script;
@@ -54,11 +56,16 @@ const MODEL_NAMES: [([u8; 32], &str); 19] = [
 /// A request always leaves at least this much change: a tiny change output makes the KIP-9
 /// storage mass of the transaction exceed the standard limit and the mempool rejects it.
 const MIN_CHANGE_SOMPI: u64 = SOMPI_PER_KASPA;
+
+/// Attempts at sending one part of a prompt.
+const PART_SUBMIT_TRIES: usize = 10;
 const MAX_INPUTS: usize = 32;
 const DEFAULT_MAX_TOKENS: u32 = 256;
 /// Tokens the template of a decision adds to each option, at most.
 const OPTION_TOKENS: u32 = 8;
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
+/// DAA score a draw is left to settle for before the key is released to it.
+const KEY_RELEASE_DEPTH_DAA: u64 = 20;
 /// Window of the providers a request is sealed to beyond the current cohort (~30 min at 10 BPS),
 /// so miners that return before the request arms can read it too.
 const SEAL_WINDOW_DAA: u64 = 18_000;
@@ -122,9 +129,11 @@ impl Inference {
         };
         let resp = ctx.wallet().rpc_api().get_service_providers(None).await?;
         tprintln!(ctx, "Service-eligible responders at DAA {} (tier, model, escrow key, identity):", resp.virtual_daa_score);
+        let published = published_models(ctx).await?;
         let mut shown = 0;
         for p in resp.providers.iter().filter(|p| tier_filter.is_none_or(|t| t == p.tier)) {
-            let name = MODEL_NAMES.iter().find(|(id, _)| *id == p.model_id.as_bytes()).map_or("?", |(_, n)| *n);
+            let known = MODEL_NAMES.iter().find(|(id, _)| *id == p.model_id.as_bytes()).map(|(_, n)| *n);
+            let name = known.or_else(|| published.iter().find(|m| m.model_id == p.model_id).map(|m| m.name.as_str())).unwrap_or("?");
             tprintln!(ctx, "  tier {} {:<18} escrow {}  identity {}", p.tier, name, p.escrow_pubkey, p.identity);
             shown += 1;
         }
@@ -174,8 +183,8 @@ impl Inference {
         };
         let request = parse_decision(options.kind.as_deref(), state, &options.words.join(" "))?;
         let plain = request.encode();
-        let (body, limit) = if lineup == Lineup::H19 {
-            (deflate_if_shorter(plain), max_split_prompt_len_h19(&model_id).unwrap_or_default())
+        let (body, limit) = if lineup.from_h19() {
+            (deflate_if_shorter(plain), max_split_prompt_len_h19(&model_id, lineup).unwrap_or_default())
         } else {
             let tier = service_tiers(true, lineup).iter().position(|t| t.model_id == model_id).unwrap_or_default() as u8;
             (plain, safe_prompt_len(tier, 0, lineup).unwrap_or_default() as usize)
@@ -190,7 +199,7 @@ impl Inference {
     async fn resolve_model(&self, ctx: &Arc<KaspaCli>, options: &RequestOptions) -> Result<([u8; 32], u64, Lineup)> {
         let params = Params::from(ctx.wallet().network_id()?);
         let daa = ctx.wallet().rpc_api().get_service_providers(None).await?.virtual_daa_score;
-        let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
+        let lineup = lineup_of_node(ctx, &params, daa).await?;
         let model_id = match (options.model, options.tier) {
             (Some(m), _) => m,
             (None, Some(t)) => {
@@ -216,7 +225,8 @@ impl Inference {
     ) -> Result<()> {
         let params = Params::from(ctx.wallet().network_id()?);
         let h19 = params.h19_activation.is_active(daa);
-        let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
+        let ignition = params.ignition_activation.is_active(daa);
+        let lineup = lineup_of_node(ctx, &params, daa).await?;
         let estimate = match decision {
             Some(request) => decision_token_estimate(request, model_id == CERNO_27B_MODEL_ID),
             None => token_estimate(&String::from_utf8_lossy(plain)),
@@ -232,7 +242,11 @@ impl Inference {
             if !rate.active {
                 return Err(Error::custom("the node has no KRX rate yet: try again in a moment"));
             }
-            inference_price_h19(&model_id, plain.len(), prompt_tokens, max_tokens, rate.rate)
+            if ignition {
+                inference_price_ignition(&model_id, plain.len(), prompt_tokens, max_tokens, rate.rate, lineup)
+            } else {
+                inference_price_h19(&model_id, plain.len(), prompt_tokens, max_tokens, rate.rate)
+            }
         } else {
             None
         };
@@ -295,18 +309,29 @@ impl Inference {
             )));
         }
         let seed = private_cohort_seed(&TransactionOutpoint::from(&selected[0].outpoint));
-        let recipients = cohort_recipients(ctx, &model_id, &seed).await?;
+        let keyless = params.key_release_activation.is_active(daa);
+        let recipients = if keyless { Vec::new() } else { cohort_recipients(ctx, &model_id, &seed).await? };
+        // Without miners to name, or with a prompt too long to name them, the key waits for the draw.
+        let mut named = if keyless { miners_to_name(ctx, &model_id, &seed).await? } else { Vec::new() };
+        if plain.len() > max_named_prompt_len(named.len()) {
+            named.clear();
+        }
 
-        // Seal the prompt: only the tier's escrow keys can open it, and only this secret opens the answers.
+        // Seal the prompt: only the escrow keys it is sealed to, or released to once drawn, can open
+        // it, and only this secret opens the answers.
         let seal = if params.verifiable_inference_activation.is_active(daa) { seal_request } else { seal_request_v1 };
-        let (payload, parts, secret) = if h19 {
+        let (payload, parts, secret) = if !named.is_empty() {
+            seal_request_named(model_id, max_tokens, reward, fee, plain, prompt_tokens, &seed, &named)
+                .map(|(payload, secret)| (payload, Vec::new(), secret))
+        } else if keyless {
+            seal_request_keyless(model_id, max_tokens, reward, fee, plain, prompt_tokens, &seed)
+        } else if h19 {
             seal_request_h19(model_id, max_tokens, reward, fee, plain, prompt_tokens, &recipients)
         } else {
             seal(model_id, max_tokens, reward, fee, plain, &recipients).map(|(payload, secret)| (payload, Vec::new(), secret))
         }
         .map_err(|e| Error::custom(e.to_string()))?;
 
-        let change = total - reward - fee;
         let change_address = account.change_address()?;
         let mut addresses: Vec<Address> = selected.iter().filter_map(|u| u.address.clone()).collect();
         addresses.sort();
@@ -316,19 +341,23 @@ impl Inference {
 
         let inputs: Vec<TransactionInput> =
             selected.iter().map(|u| TransactionInput::new(TransactionOutpoint::from(&u.outpoint), vec![], 0, 1)).collect();
-        let outputs = vec![
-            TransactionOutput::new(change, pay_to_address_script(&change_address)),
-            TransactionOutput::new(reward, ScriptPublicKey::new(0, INFERENCE_VAULT_SCRIPT.to_vec().into())),
-        ];
         let entries: Vec<UtxoEntry> =
             selected.iter().map(|u| UtxoEntry::new(u.amount, u.script_public_key.clone(), u.block_daa_score, u.is_coinbase, u.covenant_id)).collect();
-        let tx = Transaction::new_non_finalized(TX_VERSION, inputs, outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload);
-
-        let mut tx = match sign_with_multiple_v2(MutableTransaction::with_entries(tx, entries), &keys) {
-            Signed::Fully(mtx) => mtx.tx,
-            Signed::Partially(_) => return Err(Error::custom("could not sign every input with the account keys")),
+        let signed = |fee: u64| -> Result<Transaction> {
+            let change = total.checked_sub(reward + fee).filter(|c| *c > 0).ok_or_else(|| Error::custom("insufficient mature funds for the network fee"))?;
+            let outputs = vec![
+                TransactionOutput::new(change, pay_to_address_script(&change_address)),
+                TransactionOutput::new(reward, ScriptPublicKey::new(0, INFERENCE_VAULT_SCRIPT.to_vec().into())),
+            ];
+            let tx = Transaction::new_non_finalized(TX_VERSION, inputs.clone(), outputs, 0, SUBNETWORK_ID_AI_REQUEST, 0, payload.clone());
+            let mut tx = match sign_with_multiple_v2(MutableTransaction::with_entries(tx, entries.clone()), &keys) {
+                Signed::Fully(mtx) => mtx.tx,
+                Signed::Partially(_) => return Err(Error::custom("could not sign every input with the account keys")),
+            };
+            tx.finalize();
+            Ok(tx)
         };
-        tx.finalize();
+        let tx = signed(fee)?;
         let request_id = tx.id();
 
         let rpc = ctx.wallet().rpc_api();
@@ -347,21 +376,36 @@ impl Inference {
             sompi_to_kaspa_string(reward),
             sompi_to_kaspa_string(fee)
         );
-        tprintln!(ctx, "  sealed to  : {} escrow keys of the tier cohort", recipients.len());
+        if !named.is_empty() {
+            tprintln!(ctx, "  sealed to  : {} escrow keys of the miners named", named.len());
+        } else if !keyless {
+            tprintln!(ctx, "  sealed to  : {} escrow keys of the tier cohort", recipients.len());
+        }
         tprintln!(ctx, "  since block: {since}");
         let parts_total = parts.len();
         for (index, data) in parts.into_iter().enumerate() {
             let payload = AiRequestPart { request_txid: request_id.as_bytes(), index: index as u8, data }.serialize();
             let part = Transaction::new(0, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, payload);
-            rpc.submit_transaction((&part).into(), false).await?;
+            let mut tries = 0;
+            while let Err(e) = rpc.submit_transaction((&part).into(), false).await {
+                tries += 1;
+                if tries == PART_SUBMIT_TRIES {
+                    tprintln!(ctx, "  prompt     : part {} of {parts_total} was refused ({e})", index + 1);
+                    break;
+                }
+                sleep(Duration::from_secs(1)).await;
+            }
         }
         if parts_total > 0 {
             tprintln!(ctx, "  prompt     : sent in {parts_total} parts");
         }
         tprintln!(ctx, "");
+        if keyless {
+            tprintln!(ctx, "Keep this command running until the answer: it sends the key to any miners drawn later.");
+        }
         tprintln!(ctx, "Fetch the answer later with: inference fetch {request_id} {} --since {since}", secret.to_hex());
 
-        if let Some(timeout) = options.wait {
+        if let Some(timeout) = options.wait.or(keyless.then_some(DEFAULT_TIMEOUT_SECS)) {
             tprintln!(ctx, "");
             self.wait_for_answer(ctx, request_id.as_bytes(), &secret, since, timeout, decision).await?;
         }
@@ -426,6 +470,34 @@ impl Inference {
         self.wait_for_answer(ctx, request_hash, &secret, since, timeout, None).await
     }
 
+    /// Releases the key of a request sealed without recipients to the miners it awaits, if any.
+    /// The list of miners is the node's: use a node you trust. Returns whether it still holds the
+    /// request.
+    async fn release_key(&self, ctx: &Arc<KaspaCli>, request_id: RpcHash, secret: &PrivateRequestSecret) -> Result<bool> {
+        let rpc = ctx.wallet().rpc_api();
+        let key = rpc.get_request_key(request_id).await?;
+        if key.awaited_round == 0 {
+            return Ok(key.pending);
+        }
+        let round = u8::try_from(key.awaited_round).ok().filter(|r| *r <= SERVICE_DRAW_ROUNDS).ok_or_else(|| Error::custom("unknown draw"))?;
+        // A draw this recent can still change with the chain.
+        let drawn_daa = key.deadline_daa.saturating_sub(KEY_RELEASE_WINDOW_DAA);
+        if rpc.get_server_info().await?.virtual_daa_score < drawn_daa + KEY_RELEASE_DEPTH_DAA {
+            return Ok(true);
+        }
+        let context = ReleaseContext { request_txid: request_id.as_bytes(), round };
+        let escrows: Vec<[u8; 32]> = key.awaited_escrows.iter().map(|e| e.as_bytes()).collect();
+        let release = secret.release_key(&context, &escrows).map_err(|e| Error::custom(e.to_string()))?;
+        let payload = AiKeyRelease { context, release }.serialize();
+        let tx = Transaction::new(0, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, payload);
+        // It stays awaited until a block carries it.
+        if rpc.get_mempool_entry(tx.id(), false, false).await.is_err() {
+            rpc.submit_transaction((&tx).into(), false).await?;
+            tprintln!(ctx, "  key        : sent to {} miners (draw {round})", escrows.len());
+        }
+        Ok(true)
+    }
+
     /// Polls the mempool and every block past `since` for a signed `AiResponse` to
     /// `request_hash`, and decrypts the first inline body that opens with `secret`.
     async fn wait_for_answer(
@@ -442,17 +514,42 @@ impl Inference {
         let mut low = since;
         let mut reported: Vec<RpcHash> = Vec::new();
         tprintln!(ctx, "Waiting up to {timeout}s for a sealed answer to {}...", hex::encode(request_hash));
+        let mut key_error = String::new();
+        let mut held = false;
         loop {
+            if secret.is_keyless() {
+                let error = match self.release_key(ctx, RpcHash::from_bytes(request_hash), secret).await {
+                    Ok(pending) => {
+                        if held && !pending {
+                            tprintln!(ctx, "The request is over: answered, or expired without its key or an answer.");
+                        }
+                        held = pending;
+                        String::new()
+                    }
+                    Err(e) => e.to_string(),
+                };
+                if !error.is_empty() && error != key_error {
+                    tprintln!(ctx, "  key        : not sent yet ({error}), trying again");
+                }
+                key_error = error;
+            }
             let mut candidates: Vec<RpcTransaction> = Vec::new();
-            for entry in rpc.get_mempool_entries(false, false).await? {
-                candidates.push(entry.transaction);
+            match rpc.get_mempool_entries(false, false).await {
+                Ok(entries) => candidates.extend(entries.into_iter().map(|entry| entry.transaction)),
+                Err(e) if !secret.is_keyless() => return Err(e.into()),
+                Err(_) => {}
             }
-            let blocks = rpc.get_blocks(Some(low), true, true).await?;
-            for block in blocks.blocks {
-                candidates.extend(block.transactions);
-            }
-            if let Some(last) = blocks.block_hashes.last() {
-                low = *last;
+            match rpc.get_blocks(Some(low), true, true).await {
+                Ok(blocks) => {
+                    for block in blocks.blocks {
+                        candidates.extend(block.transactions);
+                    }
+                    if let Some(last) = blocks.block_hashes.last() {
+                        low = *last;
+                    }
+                }
+                Err(e) if !secret.is_keyless() => return Err(e.into()),
+                Err(_) => {}
             }
             for tx in candidates {
                 if tx.subnetwork_id != SUBNETWORK_ID_AI_RESPONSE {
@@ -517,7 +614,7 @@ impl Inference {
                 );
                 return Ok(());
             }
-            sleep(Duration::from_secs(2)).await;
+            sleep(Duration::from_millis(if secret.is_keyless() { 500 } else { 2_000 })).await;
         }
     }
 
@@ -646,6 +743,24 @@ fn inflate_answer(body: &[u8]) -> Vec<u8> {
 /// Letters and digits past which a run without a break is not read as words.
 const LONG_RUN: usize = 30;
 
+/// Models published on chain; none when the node does not serve them.
+async fn published_models(ctx: &Arc<KaspaCli>) -> Result<Vec<keryx_rpc_core::RpcPublishedModel>> {
+    Ok(ctx.wallet().rpc_api().get_reward_grids(None).await.map(|grids| grids.models).unwrap_or_default())
+}
+
+/// Lineup at `daa`, with the models published on chain.
+async fn lineup_of_node(ctx: &Arc<KaspaCli>, params: &Params, daa: u64) -> Result<Lineup> {
+    let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
+    if !params.ignition_activation.is_active(daa) {
+        return Ok(lineup);
+    }
+    let models = ctx.wallet().rpc_api().get_reward_grids(None).await?.models;
+    let payloads = models.iter().map(|m| Ok((m.from_daa, Vec::from_hex(&m.payload)?))).collect::<Result<Vec<_>>>()?;
+    let schedule = ModelSchedule::from_publications(payloads.iter().map(|(from, p)| (*from, &p[..])))
+        .ok_or_else(|| Error::custom("this wallet cannot read the models of the node: update it"))?;
+    Ok(lineup.published(Some(schedule), daa))
+}
+
 /// Tokens `text` takes with any model of the lineup, rounded up by a fifth. MUST match the web
 /// wallet's `tokenEstimate`.
 fn token_estimate(text: &str) -> u32 {
@@ -732,14 +847,29 @@ fn option_label(kind: QuestionType, option: &DecisionOption) -> String {
     }
 }
 
+/// The escrow keys of the miners a request seeded with `seed` names, ascending.
+async fn miners_to_name(ctx: &Arc<KaspaCli>, model_id: &[u8; 32], seed: &PrivateCohortSeed) -> Result<Vec<[u8; 32]>> {
+    let request = keryx_rpc_core::GetServiceProvidersRequest { window_daa: None, with_blocks: true };
+    let resp = ctx.wallet().rpc_api().get_service_providers_call(None, request).await?;
+    let pool: Vec<(RpcHash, RpcHash, u64)> = resp
+        .providers
+        .iter()
+        .filter(|p| p.model_id.as_bytes() == *model_id && p.blocks > 0)
+        .map(|p| (p.identity, p.escrow_pubkey, p.blocks))
+        .collect();
+    let mut escrows: Vec<[u8; 32]> = named_miners(seed, &pool).iter().map(|(_, escrow)| escrow.as_bytes()).collect();
+    escrows.sort_unstable();
+    Ok(escrows)
+}
+
 /// The escrow keys a request for `model_id` seeded with `seed` is sealed to: the target cohort of
 /// its tier, completed by rank with the tier's providers of the last `SEAL_WINDOW_DAA` up to the
 /// recipient cap.
 async fn cohort_recipients(ctx: &Arc<KaspaCli>, model_id: &[u8; 32], seed: &PrivateCohortSeed) -> Result<Vec<[u8; 32]>> {
-    if !MODEL_NAMES.iter().any(|(id, _)| id == model_id) {
+    let rpc = ctx.wallet().rpc_api();
+    if !MODEL_NAMES.iter().any(|(id, _)| id == model_id) && !published_models(ctx).await?.iter().any(|m| m.model_id.as_bytes() == *model_id) {
         return Err(Error::custom("unknown model: no tier serves it"));
     }
-    let rpc = ctx.wallet().rpc_api();
     let keys_of = |resp: &keryx_rpc_core::GetServiceProvidersResponse| -> Vec<[u8; 32]> {
         let mut keys: Vec<[u8; 32]> = resp.providers.iter().filter(|p| p.model_id.as_bytes() == *model_id).map(|p| p.escrow_pubkey.as_bytes()).collect();
         keys.sort_unstable();

@@ -17,7 +17,8 @@ use keryx_consensus_core::{
     tx::{MutableTransaction, Transaction, TransactionId, TransactionOutpoint, UtxoEntry},
 };
 use keryx_core::{debug, info};
-use keryx_inference::{AiChallengePayload, AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, part_hash};
+use keryx_consensus_core::collateral::KeyReleaseUse;
+use keryx_inference::{AiChallengePayload, AiKeyRelease, AiRequestPart, AiRequestPayload, AiResponsePayload, PrivateRequestEnvelope, part_hash};
 use keryx_verifiable_inference::opening::{SignedPayload, attn_path, seed_block};
 use rand::{Rng, seq::SliceRandom};
 use std::sync::Arc;
@@ -107,6 +108,14 @@ impl Mempool {
             if let Some(stale) = ai_opening_key(&transaction.tx.payload).and_then(|key| self.ai_opening_index.get(&key).copied()) {
                 self.remove_transaction(&stale, true, TxRemovalReason::Muted, "")?;
             }
+        }
+
+        match self.held_release(consensus, &transaction.tx) {
+            Some((stale, true)) => {
+                self.remove_transaction(&stale, true, TxRemovalReason::Muted, "")?;
+            }
+            Some(_) => return Err(RuleError::RejectAiRequestPartNotAwaited(transaction_id)),
+            None => {}
         }
 
         // Check double spends and try to remove them if the RBF policy requires it
@@ -273,7 +282,7 @@ impl Mempool {
 
     /// Admission policy for inline response bodies (private inference): an AiResponse carrying
     /// one is accepted only from a responder its request was sealed to, while that request is
-    /// pending here or in the service ledger. Policy only — a block
+    /// pending here or in the service ledger, or one the ledger awaits. Policy only — a block
     /// that includes such a response is judged by consensus alone.
     fn validate_ai_response_body(&self, consensus: &dyn ConsensusApi, transaction: &MutableTransaction) -> RuleResult<()> {
         if !transaction.tx.is_ai_response() {
@@ -289,6 +298,7 @@ impl Mempool {
                 .map(|keys| keys.contains(&r.escrow_pubkey))
                 .or_else(|| consensus.private_request_recipients(&resp.request_hash).map(|keys| keys.contains(&r.escrow_pubkey)))
                 .unwrap_or(false)
+                || consensus.awaited_response_deadline(&resp.request_hash, &r.escrow_pubkey).is_some()
         });
         if !named {
             return Err(RuleError::RejectAiResponseBody(hex::encode(resp.request_hash)));
@@ -366,15 +376,36 @@ impl Mempool {
         if !self.request_part_wanted(consensus, &transaction.tx) {
             return Err(RuleError::RejectAiRequestPartNotAwaited(id));
         }
+        if self.held_release(consensus, &transaction.tx).is_some_and(|(_, replaceable)| !replaceable) {
+            return Err(RuleError::RejectAiRequestPartNotAwaited(id));
+        }
         Ok(())
     }
 
     fn request_part_wanted(&self, consensus: &dyn ConsensusApi, tx: &Transaction) -> bool {
+        if AiKeyRelease::is_release(&tx.payload) {
+            return consensus.key_release_use(&tx.payload).is_some();
+        }
         let Some(part) = AiRequestPart::deserialize(&tx.payload) else { return false };
         let hash = part_hash(&part.data);
         consensus.prompt_part_awaited(&part.request_txid, part.index, &hash).unwrap_or_else(|| {
             self.ai_split_requests.get(&part.request_txid).is_some_and(|(parts, _)| parts.get(part.index as usize) == Some(&hash))
         })
+    }
+
+    /// The other release of the request and round of `tx` in the mempool, if any, and whether
+    /// `tx` takes its place: it is awaited and the held one is not.
+    fn held_release(&self, consensus: &dyn ConsensusApi, tx: &Transaction) -> Option<(TransactionId, bool)> {
+        if !tx.is_ai_request_part() || !AiKeyRelease::is_release(&tx.payload) {
+            return None;
+        }
+        let held = self
+            .ai_request_parts
+            .iter()
+            .filter(|id| **id != tx.id())
+            .filter_map(|id| self.transaction_pool.get(id))
+            .find(|other| other.mtx.tx.payload.get(..33) == tx.payload.get(..33))?;
+        Some((held.id(), self.ai_tx_awaited(consensus, tx) && !self.ai_tx_awaited(consensus, &held.mtx.tx)))
     }
 
     /// Request parts in the mempool that are of no use anymore.
@@ -386,11 +417,26 @@ impl Mempool {
             .collect()
     }
 
-    /// A random request part the ledger misses.
+    /// The request part to lead a template: the awaited key release due first, else a random part
+    /// the ledger misses.
     fn leading_request_part(&self, consensus: &dyn ConsensusApi) -> Option<&MempoolTransaction> {
-        let mut ids: Vec<&TransactionId> = self.ai_request_parts.iter().collect();
-        ids.shuffle(&mut rand::thread_rng());
-        ids.into_iter().filter_map(|id| self.transaction_pool.get(id)).find(|tx| self.ai_tx_awaited(consensus, &tx.mtx.tx))
+        let mut parts: Vec<&MempoolTransaction> = self.ai_request_parts.iter().filter_map(|id| self.transaction_pool.get(id)).collect();
+        parts.shuffle(&mut rand::thread_rng());
+        parts.sort_by_cached_key(|tx| {
+            let payload = &tx.mtx.tx.payload;
+            AiKeyRelease::is_release(payload)
+                .then(|| consensus.get_awaited_key(&payload[..32].try_into().unwrap()))
+                .flatten()
+                .map_or(u64::MAX, |key| key.deadline_daa)
+        });
+        parts.into_iter().find(|tx| self.ai_tx_awaited(consensus, &tx.mtx.tx))
+    }
+
+    /// Request parts in the mempool the ledger awaits, the first `max` of them.
+    pub(crate) fn awaited_request_parts(&self, consensus: &dyn ConsensusApi, max: usize) -> Vec<TransactionId> {
+        let mut parts: Vec<&MempoolTransaction> = self.ai_request_parts.iter().filter_map(|id| self.transaction_pool.get(id)).collect();
+        parts.sort_by_key(|tx| !AiKeyRelease::is_release(&tx.mtx.tx.payload));
+        parts.into_iter().filter(|tx| self.ai_tx_awaited(consensus, &tx.mtx.tx)).map(|tx| tx.id()).take(max).collect()
     }
 
     /// Key of `tx` when an opening still awaited already holds it in the mempool.
@@ -487,6 +533,9 @@ impl Mempool {
             return self.opening_awaited(consensus, tx);
         }
         if tx.is_ai_request_part() {
+            if AiKeyRelease::is_release(&tx.payload) {
+                return consensus.key_release_use(&tx.payload) == Some(KeyReleaseUse::Awaited);
+            }
             return AiRequestPart::deserialize(&tx.payload)
                 .is_some_and(|p| consensus.prompt_part_awaited(&p.request_txid, p.index, &part_hash(&p.data)) == Some(true));
         }
@@ -556,6 +605,9 @@ impl Mempool {
         let Ok(envelope) = PrivateRequestEnvelope::parse(&req.prompt) else { return Ok(()) };
         if cohort.is_empty() {
             return Err(RuleError::RejectPrivateRequestEmptyCohort);
+        }
+        if envelope.keyless.is_some() {
+            return Ok(());
         }
         let missing =
             cohort.iter().filter(|key| envelope.recipients.binary_search_by(|r| r.escrow_pubkey.cmp(key)).is_err()).count();

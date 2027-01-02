@@ -555,12 +555,42 @@ async fn sanity_test() {
                 })
             }
 
+            KaspadPayloadOps::GetRequestKey => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    let response = rpc_client.get_request_key_call(None, GetRequestKeyRequest::default()).await.unwrap();
+                    assert!(!response.pending && response.awaited_escrows.is_empty() && response.release.is_empty());
+                })
+            }
+
             KaspadPayloadOps::GetRequestPrompt => {
                 let rpc_client = client.clone();
                 tst!(op, {
                     let response = rpc_client.get_request_prompt_call(None, GetRequestPromptRequest::default()).await.unwrap();
                     assert_eq!(response.parts_total, 0);
                     assert!(response.sealed_prompt.is_empty());
+                })
+            }
+
+            KaspadPayloadOps::GetRewardGrids => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    let response = rpc_client.get_reward_grids_call(None, GetRewardGridsRequest::default()).await.unwrap();
+                    assert!(!response.active);
+                    assert_eq!(response.tier_bps, keryx_consensus_core::config::params::TIER_REWARD_BPS_H19);
+                    assert_eq!(response.holder_bps.len(), 13);
+                    assert_eq!((response.next_tiers_daa, response.next_holder_daa), (0, 0));
+                })
+            }
+
+            KaspadPayloadOps::GetInferenceRewards => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    let request = GetInferenceRewardsRequest { request_hashes: vec![RpcHash::from_bytes([7; 32])] };
+                    let response = rpc_client.get_inference_rewards_call(None, request).await.unwrap();
+                    assert!(response.rewards.is_empty());
+                    let request = GetInferenceRewardsRequest { request_hashes: vec![RpcHash::from_bytes([7; 32]); 1_025] };
+                    assert!(rpc_client.get_inference_rewards_call(None, request).await.is_err());
                 })
             }
 

@@ -310,7 +310,8 @@ impl PomRebuilder {
 /// Tiers of every lineup the v5 walk runs on.
 fn pinned_tiers() -> impl Iterator<Item = &'static PomTier> {
     use keryx_consensus_core::config::params::Lineup;
-    [Lineup::H14, Lineup::H18, Lineup::H19].into_iter().flat_map(|l| l.tiers())
+    let published = keryx_consensus_core::pom::published_models().into_iter().flat_map(|s| s.lineups());
+    [Lineup::H14, Lineup::H18, Lineup::H19].into_iter().flat_map(|l| l.tiers()).chain(published.flat_map(|l| l.tiers()))
 }
 
 fn find_models(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> io::Result<()> {

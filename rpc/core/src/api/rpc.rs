@@ -477,7 +477,7 @@ pub trait RpcApi: Sync + Send + AnySync {
     /// Service-eligible responders per tier at the current sink: identity and escrow key — the
     /// keys a private-inference request is sealed to. `window_daa` widens the eligibility window.
     async fn get_service_providers(&self, window_daa: Option<u64>) -> RpcResult<GetServiceProvidersResponse> {
-        self.get_service_providers_call(None, GetServiceProvidersRequest { window_daa }).await
+        self.get_service_providers_call(None, GetServiceProvidersRequest { window_daa, with_blocks: false }).await
     }
     async fn get_service_providers_call(
         &self,
@@ -495,6 +495,27 @@ pub trait RpcApi: Sync + Send + AnySync {
         connection: Option<&DynRpcConnection>,
         request: GetAwaitedOpeningsRequest,
     ) -> RpcResult<GetAwaitedOpeningsResponse>;
+
+    /// The tier rewards and the holder reward in force after a chain block, the sink when `None`,
+    /// and the ones published for later.
+    async fn get_reward_grids(&self, block_hash: Option<RpcHash>) -> RpcResult<GetRewardGridsResponse> {
+        self.get_reward_grids_call(None, GetRewardGridsRequest { block_hash }).await
+    }
+    async fn get_reward_grids_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetRewardGridsRequest,
+    ) -> RpcResult<GetRewardGridsResponse>;
+
+    /// The finalized reward wins among `request_hashes`: winner identity, amount and DAA score.
+    async fn get_inference_rewards(&self, request_hashes: Vec<RpcHash>) -> RpcResult<GetInferenceRewardsResponse> {
+        self.get_inference_rewards_call(None, GetInferenceRewardsRequest { request_hashes }).await
+    }
+    async fn get_inference_rewards_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetInferenceRewardsRequest,
+    ) -> RpcResult<GetInferenceRewardsResponse>;
 
     /// The tier reserve after chain block `block_hash` (the sink when `None`).
     async fn get_tier_reserve(&self, block_hash: Option<RpcHash>) -> RpcResult<GetTierReserveResponse> {
@@ -515,6 +536,16 @@ pub trait RpcApi: Sync + Send + AnySync {
         connection: Option<&DynRpcConnection>,
         request: GetKrxRateRequest,
     ) -> RpcResult<GetKrxRateResponse>;
+
+    /// The key of the pending request `request_hash`, when it is sealed without recipients.
+    async fn get_request_key(&self, request_hash: RpcHash) -> RpcResult<GetRequestKeyResponse> {
+        self.get_request_key_call(None, GetRequestKeyRequest { request_hash }).await
+    }
+    async fn get_request_key_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetRequestKeyRequest,
+    ) -> RpcResult<GetRequestKeyResponse>;
 
     /// The sealed prompt of the pending request `request_hash`, when it is sent in parts.
     async fn get_request_prompt(&self, request_hash: RpcHash) -> RpcResult<GetRequestPromptResponse> {

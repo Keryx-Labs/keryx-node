@@ -341,6 +341,43 @@ try_from! ( args: GetAwaitedOpeningsResponse, IGetAwaitedOpeningsResponse, {
 });
 
 declare! {
+    IGetRequestKeyRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRequestKeyRequest {
+        requestHash: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: IGetRequestKeyRequest, GetRequestKeyRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetRequestKeyResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRequestKeyResponse {
+        pending: boolean;
+        awaitedRound: number;
+        awaitedEscrows: HexString[];
+        deadlineDaa: bigint;
+        releasedRound: number;
+        release: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: GetRequestKeyResponse, IGetRequestKeyResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+declare! {
     IGetRequestPromptRequest,
     r#"
     /**
@@ -371,6 +408,93 @@ declare! {
 }
 
 try_from! ( args: GetRequestPromptResponse, IGetRequestPromptResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+declare! {
+    IGetRewardGridsRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRewardGridsRequest {
+        blockHash?: HexString;
+    }
+    "#,
+}
+
+try_from! ( args: IGetRewardGridsRequest, GetRewardGridsRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetRewardGridsResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetRewardGridsResponse {
+        blockHash: HexString;
+        daaScore: bigint;
+        active: boolean;
+        tierBps: bigint[];
+        holderDays: bigint[];
+        holderBps: bigint[];
+        nextTiersDaa: bigint;
+        nextTierBps: bigint[];
+        nextHolderDaa: bigint;
+        nextHolderDays: bigint[];
+        nextHolderBps: bigint[];
+        models: { tier: number; fromDaa: bigint; name: string; modelId: HexString; payload: HexString }[];
+    }
+    "#,
+}
+
+try_from! ( args: GetRewardGridsResponse, IGetRewardGridsResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+declare! {
+    IGetInferenceRewardsRequest,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IGetInferenceRewardsRequest {
+        requestHashes: HexString[];
+    }
+    "#,
+}
+
+try_from! ( args: IGetInferenceRewardsRequest, GetInferenceRewardsRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetInferenceRewardsResponse,
+    r#"
+    /**
+     * @category Node RPC
+     */
+    export interface IInferenceReward {
+        requestHash: HexString;
+        winner: HexString;
+        amount: bigint;
+        wonDaa: bigint;
+        burned: boolean;
+    }
+
+    /**
+     * @category Node RPC
+     */
+    export interface IGetInferenceRewardsResponse {
+        virtualDaaScore: bigint;
+        rewards: IInferenceReward[];
+    }
+    "#,
+}
+
+try_from! ( args: GetInferenceRewardsResponse, IGetInferenceRewardsResponse, {
     Ok(to_value(&args)?.into())
 });
 

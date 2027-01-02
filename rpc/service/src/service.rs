@@ -1137,6 +1137,7 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                     model_id: RpcHash::from_bytes(p.model_id),
                     identity: p.identity,
                     escrow_pubkey: RpcHash::from_bytes(p.escrow_pubkey),
+                    blocks: if request.with_blocks { p.blocks } else { 0 },
                 })
                 .collect(),
         })
@@ -1190,6 +1191,80 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         Ok(GetAwaitedOpeningsResponse { virtual_daa_score, openings, awaited_requests, closed_requests, requests_checked, undrawn_requests })
     }
 
+    async fn get_reward_grids_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetRewardGridsRequest,
+    ) -> RpcResult<GetRewardGridsResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let (block_hash, daa_score, published) = session.get_reward_grids(request.block_hash)?;
+        let grids = published.unwrap_or_default();
+        let tier_bps = if published.is_some() { grids.tiers(daa_score).0 } else { keryx_consensus_core::config::params::TIER_REWARD_BPS_H19 };
+        let holder = grids.holder(daa_score);
+        let ignition = self.config.params.ignition_activation;
+        let next_tiers = match published {
+            Some(_) => grids.next_tiers(daa_score),
+            None => (ignition != keryx_consensus_core::config::params::ForkActivation::never()).then(|| (ignition.daa_score(), keryx_consensus_core::reward_grid::TIER_GRID_INITIAL)),
+        };
+        let next_holder = grids.next_holder(daa_score);
+        Ok(GetRewardGridsResponse {
+            block_hash,
+            daa_score,
+            active: published.is_some(),
+            tier_bps: tier_bps.to_vec(),
+            holder_days: holder.days.to_vec(),
+            holder_bps: holder.bps.to_vec(),
+            next_tiers_daa: next_tiers.map_or(0, |(from, _)| from),
+            next_tier_bps: next_tiers.map_or(vec![], |(_, grid)| grid.0.to_vec()),
+            next_holder_daa: next_holder.map_or(0, |(from, _)| from),
+            next_holder_days: next_holder.map_or(vec![], |(_, grid)| grid.days.to_vec()),
+            next_holder_bps: next_holder.map_or(vec![], |(_, grid)| grid.bps.to_vec()),
+            models: session
+                .published_models()
+                .map_or(&[][..], |s| s.entries())
+                .iter()
+                .map(|(from_daa, m)| RpcPublishedModel {
+                    tier: m.tier as u32,
+                    from_daa: *from_daa,
+                    name: m.name.clone(),
+                    model_id: RpcHash::from_bytes(m.model_id),
+                    payload: keryx_utils::hex::ToHex::to_hex(&m.encode().unwrap_or_default()),
+                })
+                .collect(),
+        })
+    }
+
+    async fn get_inference_rewards_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetInferenceRewardsRequest,
+    ) -> RpcResult<GetInferenceRewardsResponse> {
+        const MAX_REQUESTS: usize = 1_024;
+        if request.request_hashes.len() > MAX_REQUESTS {
+            return Err(RpcError::General(format!("at most {MAX_REQUESTS} request hashes per call")));
+        }
+        let lookups = AWAITED_LOOKUPS_PER_CALL + request.request_hashes.len() as u32;
+        if !self.awaited_lookups.try_take(connection.and_then(|c| c.peer_ip()), lookups) {
+            return Err(RpcError::General("too many lookups from this address, retry later".to_string()));
+        }
+        let hashes = request.request_hashes.iter().map(|h| h.as_bytes()).collect();
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let virtual_daa_score = session.get_virtual_daa_score();
+        let rewards = session
+            .async_get_inference_rewards(hashes)
+            .await
+            .into_iter()
+            .map(|(request_hash, reward)| RpcInferenceReward {
+                request_hash: RpcHash::from_bytes(request_hash),
+                winner: reward.winner,
+                amount: reward.amount,
+                won_daa: reward.daa,
+                burned: reward.spk.is_none(),
+            })
+            .collect();
+        Ok(GetInferenceRewardsResponse { virtual_daa_score, rewards })
+    }
+
     async fn get_tier_reserve_call(
         &self,
         _connection: Option<&DynRpcConnection>,
@@ -1216,6 +1291,27 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         let (block_hash, daa_score, rates) = session.get_krx_rate(request.block_hash)?;
         let (rate, accepted_rate) = rates.unwrap_or_default();
         Ok(GetKrxRateResponse { block_hash, daa_score, active: rates.is_some(), rate, accepted_rate })
+    }
+
+    async fn get_request_key_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetRequestKeyRequest,
+    ) -> RpcResult<GetRequestKeyResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let Some(key) = session.async_get_request_key(request.request_hash.as_bytes()).await else {
+            return Ok(GetRequestKeyResponse::default());
+        };
+        let (awaited_round, awaited_escrows, deadline_daa) =
+            key.awaited.map_or((0, Vec::new(), 0), |a| (a.round as u32, a.escrows, a.deadline_daa));
+        Ok(GetRequestKeyResponse {
+            pending: true,
+            awaited_round,
+            awaited_escrows,
+            deadline_daa,
+            released_round: key.released_round as u32,
+            release: key.release,
+        })
     }
 
     async fn get_request_prompt_call(
