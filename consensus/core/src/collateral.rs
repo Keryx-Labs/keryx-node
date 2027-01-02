@@ -1190,6 +1190,8 @@ pub fn draw_service_miners(
 pub const NAMED_MINERS_SLACK: usize = 2 * SERVICE_DRAW_MINERS;
 /// Domain separator of the rank of the miners a requester names.
 pub const NAMED_MINERS_DOMAIN: &[u8] = b"KeryxNamedMinersV1";
+/// Domain separator of the rank of the miners given the key of a control request.
+const CONTROL_KEY_HOLDERS_DOMAIN: &[u8] = b"KeryxControlKeyHoldersV1";
 
 /// The identities of `pool` by rank for a request seeded with `seed`: each takes the lowest of one
 /// hash per block it produced.
@@ -1512,6 +1514,24 @@ fn key_holders(mut pool: Vec<(Hash, Hash, u64)>) -> Vec<(Hash, Hash)> {
         .collect();
     kept.sort_unstable();
     kept
+}
+
+/// The escrow keys of `pool` the key of control request `rh` is released to. Above
+/// [`KEY_RELEASE_MAX_ESCROWS`] identities, each request ranks them anew.
+fn control_key_holders(rh: &[u8; 32], mut pool: Vec<(Hash, Hash, u64)>) -> Vec<(Hash, Hash)> {
+    let identities: std::collections::BTreeSet<Hash> = pool.iter().map(|(id, _, _)| *id).collect();
+    if identities.len() > KEY_RELEASE_MAX_ESCROWS {
+        let rank = |id: &Hash| {
+            let mut state = blake2b_simd::Params::new().hash_length(32).to_state();
+            state.update(CONTROL_KEY_HOLDERS_DOMAIN).update(rh).update(&id.as_bytes());
+            <[u8; 32]>::try_from(state.finalize().as_bytes()).unwrap()
+        };
+        let mut ranked: Vec<([u8; 32], Hash)> = identities.iter().map(|id| (rank(id), *id)).collect();
+        ranked.sort_unstable();
+        let kept: std::collections::BTreeSet<Hash> = ranked.into_iter().take(KEY_RELEASE_MAX_ESCROWS).map(|(_, id)| id).collect();
+        pool.retain(|(id, _, _)| kept.contains(id));
+    }
+    key_holders(pool)
 }
 
 /// The accepted parts of a long prompt.
@@ -2534,7 +2554,7 @@ impl ServiceLedger {
                             } else {
                                 // A control request awaits its key for the whole cohort.
                                 let set = drawn.unwrap_or_else(|| {
-                                    key_holders(traces.and_then(|tr| tr.service_draw).map(|pool| pool(miss_tier)).unwrap_or_default())
+                                    control_key_holders(&rh, traces.and_then(|tr| tr.service_draw).map(|pool| pool(miss_tier)).unwrap_or_default())
                                 });
                                 if !set.is_empty() {
                                     key.round += 1;
@@ -9407,6 +9427,26 @@ mod tests {
             assert!((0..3).all(|i| kept.contains(&(key(i, 9_999), key(i, 199))) && !kept.contains(&(key(i, 9_999), key(i, 0)))));
             assert_eq!(key_holders(pool(200, 2)).len(), KEY_RELEASE_MAX_ESCROWS);
             assert!(key_holders(Vec::new()).is_empty());
+            for n in [0, 3, 128] {
+                assert_eq!(control_key_holders(&RH, pool(n, 2)), key_holders(pool(n, 2)));
+            }
+        }
+
+        #[test]
+        fn control_requests_reach_every_miner_of_a_large_tier() {
+            let mut seen: std::collections::BTreeSet<Hash> = Default::default();
+            for r in 1..=40u8 {
+                let rh = [r; 32];
+                let mut net = draw_net(200);
+                net.key_requests = vec![(rh, [7; 66])];
+                net.control = vec![rh];
+                net.fold(100, chain(r), &[(rh, 256)], &[]);
+                net.fold(101, chain(r + 1), &[], &[]);
+                let escrows = net.ledger.awaited_key(&rh).unwrap().escrows;
+                assert_eq!(escrows.len(), KEY_RELEASE_MAX_ESCROWS);
+                seen.extend(escrows);
+            }
+            assert_eq!(seen.len(), 200);
         }
 
         #[test]
